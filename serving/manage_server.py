@@ -1152,24 +1152,28 @@ GROUP_SWEEP_GRACE_SECONDS = 10.0
 GROUP_SWEEP_KILL_WAIT_SECONDS = 10.0
 
 
-def group_members(process_group: int) -> list[dict[str, object]]:
-    """Every process of PROCESS_GROUP in /proc, zombies included: pid, ppid, state and command line (a zombie's, which
-    has none, is its [comm]), by pid."""
+def group_members(process_group: int, proc_root: Path = Path("/proc")) -> list[dict[str, object]]:
+    """Every process of PROCESS_GROUP under PROC_ROOT (this PID namespace), zombies included, by pid: pid, ppid,
+    state, comm and command line (arguments joined by spaces, as pgrep -f reads it; "" for a zombie or an unreadable
+    one). The one reader of a group's members: group_processes, _group_members and the group sweep use it."""
     found = []
-    for entry in Path("/proc").iterdir():
+    for entry in proc_root.iterdir():
         if not entry.name.isdigit():
             continue
         try:
             raw = (entry / "stat").read_text(encoding="utf-8")
+            head, separator, suffix = raw.rpartition(") ")
+            fields = suffix.split() if separator else []
+            if len(fields) < 3 or int(fields[2]) != process_group:
+                continue
+            ppid = int(fields[1])
+        except (OSError, ValueError):
+            continue
+        cmdline = ""
+        with contextlib.suppress(OSError):
             cmdline = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        head, separator, suffix = raw.rpartition(") ")
-        fields = suffix.split() if separator else []
-        if len(fields) < 3 or int(fields[2]) != process_group:
-            continue
-        found.append({"pid": int(entry.name), "ppid": int(fields[1]), "state": fields[0],
-                      "cmdline": cmdline[:400] or "[" + head.partition("(")[2] + "]"})
+        found.append({"pid": int(entry.name), "ppid": ppid, "state": fields[0], "comm": head.partition("(")[2],
+                      "cmdline": cmdline[:400]})
     return sorted(found, key=lambda member: member["pid"])
 
 
@@ -1242,22 +1246,10 @@ def _proc_stat_fields(pid: int) -> list[str] | None:
 
 def group_processes(process_group: int, pattern: str) -> list[dict[str, object]]:
     """The live processes of PROCESS_GROUP whose cmdline (arguments joined by spaces, as pgrep -f reads it) matches
-    PATTERN, by pid."""
-    found = []
+    PATTERN, by pid (group_members)."""
     regex = re.compile(pattern)
-    for entry in Path("/proc").iterdir():
-        if not entry.name.isdigit():
-            continue
-        fields = _proc_stat_fields(int(entry.name))
-        if not fields or fields[0] == "Z" or int(fields[2]) != process_group:
-            continue
-        try:
-            cmdline = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
-        except (FileNotFoundError, ProcessLookupError):
-            continue
-        if regex.search(cmdline):
-            found.append({"pid": int(entry.name), "cmdline": cmdline[:200]})
-    return sorted(found, key=lambda rank: rank["pid"])
+    return [{"pid": member["pid"], "cmdline": str(member["cmdline"])[:200]} for member in group_members(process_group)
+            if member["state"] != "Z" and regex.search(str(member["cmdline"]))]
 
 
 def _process_gone(pid: int) -> bool:
@@ -2118,15 +2110,8 @@ def group_resident_bytes(process_group: int, proc_root: Path = Path("/proc")) ->
 
 
 def _group_members(process_group: int, proc_root: Path) -> list[int]:
-    """The PIDs (this namespace) whose process group is ``process_group``."""
-    members = []
-    for entry in proc_root.iterdir():
-        if entry.name.isdigit():
-            with contextlib.suppress(OSError, ValueError, IndexError):
-                stat = (entry / "stat").read_text(encoding="utf-8")
-                if int(stat[stat.rindex(")") + 2 :].split()[2]) == process_group:
-                    members.append(int(entry.name))
-    return members
+    """The PIDs (this namespace) whose process group is ``process_group`` (group_members)."""
+    return [int(member["pid"]) for member in group_members(process_group, proc_root)]
 
 
 def startup_exception(log: Path, offset: int) -> str | None:
