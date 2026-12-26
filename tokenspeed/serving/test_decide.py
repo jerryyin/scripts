@@ -5,15 +5,22 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import subprocess
+import sys
 import tempfile
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 import decide as dc
 
+# every fixture's directory lies in this one, removed when the process ends (r3-rebuilt: each write's
+# tempfile.mkdtemp() was left behind, about 170 directories an owner-test run)
+FIXTURES = tempfile.TemporaryDirectory(prefix="test_decide-")
+
 
 def write(name: str, text: str) -> Path:
-    path = Path(tempfile.mkdtemp()) / name
+    path = Path(tempfile.mkdtemp(dir=FIXTURES.name)) / name
     path.write_text(text)
     return path
 
@@ -240,6 +247,17 @@ def test_decide_markdown_and_errors() -> None:
     else:
         raise AssertionError("a repeated repetition index must be refused")
 
+
+def test_decide_tests_leave_no_temporary_directory() -> None:
+    """This file's tests, run as a script with TMPDIR an empty directory, leave it empty."""
+    if os.environ.get("TEST_DECIDE_CHILD"):  # the child run itself
+        return
+    with tempfile.TemporaryDirectory(dir=FIXTURES.name) as name:
+        done = subprocess.run([sys.executable, str(Path(__file__).resolve())], cwd=Path(__file__).resolve().parent,
+                              env={**os.environ, "TMPDIR": name, "TEST_DECIDE_CHILD": "1",
+                                   "PYTHONDONTWRITEBYTECODE": "1"}, capture_output=True, text=True)
+        assert done.returncode == 0 and done.stdout.endswith("ok\n"), done.stderr[-2000:]
+        assert sorted(p.name for p in Path(name).iterdir()) == []
 
 
 if __name__ == "__main__":
