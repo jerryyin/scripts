@@ -1,11 +1,13 @@
 """The toolkit kv-capacity layouts of campaign dsv41-mi355-dep8-rebuild-on-main's rebuilt configuration on the
 reworked TokenSpeed branch (the dispatch rework: every carried kernel and table by default in its region, no
 TOKENSPEED_* variable set), with 32 redundant experts under live rebalancing (r3-place's l2 settings) or the offline
-plan: ...-gate16-c1024-vllm-baseline-r32-live-minload-rebuilt and -r32-offline-minload-rebuilt. No start of either is
-measured, so each holds a prediction and no expected entry: kv_layout finds the layout from the C=1024 configuration's
-recipe_env and the start's --recipe-env, kv_expected gives no-expected-value with the prediction, and
+plan: ...-gate16-c1024-vllm-baseline-r32-live-minload-rebuilt and -r32-offline-minload-rebuilt. kv_layout finds the
+layout from the C=1024 configuration's recipe_env and the start's --recipe-env. The live layout holds the measured
+pools of r3-final's F (3a44f5be) and r3-final2's F (50361f2e), each its own commit; elsewhere it gives
+no-expected-value. The offline layout is not measured: kv_expected gives no-expected-value with the prediction, and
 kv_capacity_check keeps it beside the start's pool (KV_CAPACITY_RULE: never pass by default). The prediction's
-arithmetic is re-derived here from the measured parents it cites. No GPU."""
+arithmetic, and why the live layout's came 37.5-39.0 GiB low, are re-derived here from the measured values the table
+cites. No GPU."""
 
 from __future__ import annotations
 
@@ -45,7 +47,16 @@ OFFLINE_PLAN = {"RECIPE_EXPERT_PLACEMENT": "/c/r7-rep/plan-2d-r32.pt", "RECIPE_E
 REWORKED = "9aab78e1232bdc0f1600ad0f99308207b4bd9546"  # a commit of the reworked branch (r3-rw-merge)
 # measured parents a rank the prediction cites (each kept start's server-capacity.json, all 8 DP ranks equal)
 PARENTS = {"gall2": (20622, E4M3), "all-b": (21391, E4M3), "ref-g": (43180, V41), "gl": (38496, V41),
-           "l2": (38500, V41), "gl2": (38333, V41), "o1": (39148, V41)}
+           "l2": (38500, V41), "gl2": (38333, V41), "o1": (39148, V41), "F": (27292, E4M3), "F2": (26918, E4M3)}
+F_COMMIT = "3a44f5be75c9a0afe45c3484dc78772edb6cd7d0"  # r3-final's F
+F2_COMMIT = "50361f2e6663ec981628be969320f0bdba0cd1b5"  # r3-final2's F
+# the region tables' forcing switches on the reworked branch (3a44f5be and 50361f2e), none of which F or F2 served
+FORCING = ("TOKENSPEED_DSV41_MXFP8_DEP8", "TOKENSPEED_DSV41_KV_E4M3", "TOKENSPEED_DSV41_DECODE_INDEX",
+           "TOKENSPEED_DSV41_PREFILL_INDEX", "TOKENSPEED_DSV41_ENGRAM_IRIS_SHARDS", "TOKENSPEED_PETIT_DECODE_MODES",
+           "TOKENSPEED_PETIT_SHARE_W2")
+# server-capacity.json, DP rank 0: free GiB after the main model's and the draft model's weights
+# (load_weight_begin_avail_gb[0], load_weight_end_avail_gb[8]) and the KV pool
+FREE = {"gall2": (282.5, 188.96, 87.32), "l2": (281.83, 176.21, 115.657), "F": (282.46, 176.46, 115.563)}
 
 
 def load_module(name: str, path: Path):
@@ -90,8 +101,41 @@ class RebuiltKvTest(unittest.TestCase):
             with self.subTest(extra=extra):
                 self.assertNotIn(self.layout(START, LIVE2, extra), (LIVE, OFFLINE))
 
+    def test_the_live_layout_holds_the_two_measured_f_starts(self) -> None:
+        """r3-final's F and r3-final2's F (unguarded, admissible load windows, no TOKENSPEED_* served) are the live
+        layout's expected pools at their own commits: each start's pool matches its own entry and not the other's
+        (1.584 GiB apart, above tolerance_gib); a start serving a forcing switch, or another reworked commit, reads
+        no-expected-value."""
+        for name, commit, other in (("F", F_COMMIT, F2_COMMIT), ("F2", F2_COMMIT, F_COMMIT)):
+            pool = {"cache_profiles": [{"parent_bytes": E4M3, "P": 256, "parents": PARENTS[name][0]}] * 8}
+            with self.subTest(start=name):
+                expected = self.g.kv_expected(self.table, LIVE, "unguarded", commit, None, {})
+                self.assertEqual(expected["status"], "expected")
+                self.assertAlmostEqual(expected["kv_pool_gib_per_rank"], gib(name), places=3)
+                self.assertEqual(sorted(expected["entry"]["served_env"]), sorted(FORCING))
+                self.assertEqual(self.g.kv_capacity_check(pool, expected)["status"], "match")
+                elsewhere = self.g.kv_expected(self.table, LIVE, "unguarded", other, None, {})
+                self.assertEqual(self.g.kv_capacity_check(pool, elsewhere)["status"], "mismatch")
+                forced = self.g.kv_expected(self.table, LIVE, "unguarded", commit, None,
+                                            {"TOKENSPEED_DSV41_MXFP8_DEP8": "main"})
+                self.assertEqual(forced["status"], "no-expected-value")
+        self.assertEqual(self.g.kv_expected(self.table, LIVE, "unguarded", REWORKED, None, {})["status"],
+                         "no-expected-value")
+
+    def test_why_the_live_prediction_was_low(self) -> None:
+        """The prediction's base starts (the retired switch set) held about 41 GiB a rank outside the KV pool that F
+        does not; F holds what the live reference l2 holds; the placement term matched F's extra weights."""
+        live = self.table["layouts"][LIVE]["predicted"]["unguarded"]
+        self.assertAlmostEqual(gib("F") - live["kv_pool_gib_per_rank_high"], 39.046, places=3)
+        self.assertAlmostEqual(gib("F2") - live["kv_pool_gib_per_rank_high"], 37.462, places=3)
+        outside = {name: free - kv for name, (_, free, kv) in FREE.items()}
+        self.assertAlmostEqual(outside["gall2"] - outside["F"], 40.74, places=2)
+        self.assertLess(abs(outside["F"] - outside["l2"]), 0.5)
+        weights = {name: begin - free for name, (begin, free, _) in FREE.items()}
+        self.assertAlmostEqual(weights["F"] - weights["gall2"], 12.46, places=2)
+
     def test_a_start_reads_no_expected_value_with_the_prediction(self) -> None:
-        for layout in (LIVE, OFFLINE):
+        for layout in (OFFLINE,):
             for commit in (REWORKED, "a937d3a1d2cf632283240fd1bf2567a9f81573a4"):
                 with self.subTest(layout=layout, commit=commit):
                     expected = self.g.kv_expected(self.table, layout, "unguarded", commit, None, {})
