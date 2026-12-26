@@ -183,6 +183,17 @@
 #                          RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL) and is refused with a --disaggregation-mode other
 #                          than null (the server refuses it in both cases). Named prefill_chunk_balance=VALUE after
 #                          the gate's items
+#   RECIPE_PREFILL_HOLD_MS default | MS | MS@FLOOR (toolkit port only) -> --prefill-hold-ms VALUE (server default:
+#                          off): a time hold at the attention-DP prefill-delay gate, which opens a prefill window only
+#                          when at least FLOOR rounds and MS of the DP group's time have passed since the last prefill
+#                          round, so the windows come at an even spacing instead of a spread one (candidate S5 of
+#                          dsv41-mi355-dep8-catch-up-vllm, request r2-s5; batch_log.py itl-budget --hold-replay
+#                          LABEL=MS@FLOOR replays it). MS a decimal > 0, FLOOR a whole number > 0. Refused without
+#                          attention DP (--data-parallel-size > 1) and with a --disaggregation-mode other than null
+#                          (the server refuses it in both cases); it neither needs nor excludes the count gate
+#                          (RECIPE_PREFILL_ATTEMPT_INTERVAL) or RECIPE_PREFILL_CHUNK_BALANCE. Its flag follows the
+#                          gate's flags and --prefill-chunk-balance; named prefill_hold_ms=VALUE after the gate's items
+#                          and prefill_chunk_balance
 #   RECIPE_SHORT_PREFILL_FIRST off (default) | on -> --enable-short-prefill-first (store_true,
 #                          default False): new prompts with less uncached work first, with
 #                          oldest-request starvation protection
@@ -1046,6 +1057,17 @@ recipe_apply_scheduler_variant() {
     [[ "${disagg}" == null ]] ||
       recipe_die "RECIPE_PREFILL_CHUNK_BALANCE=${balance}: --disaggregation-mode ${disagg}: the server refuses --prefill-chunk-balance with disaggregation (the prefill gate is a fused engine's)"
   fi
+  local hold="${RECIPE_PREFILL_HOLD_MS:-default}"
+  if [[ "${hold}" != default ]]; then
+    [[ "${hold}" =~ ^([0-9]+(\.[0-9]+)?)(@([0-9]+))?$ ]] &&
+      awk -v ms="${BASH_REMATCH[1]}" -v floor="${BASH_REMATCH[4]:-1}" 'BEGIN { exit !(ms + 0 > 0 && floor + 0 >= 1) }' ||
+      recipe_die "RECIPE_PREFILL_HOLD_MS=${hold}: expected 'default', MS or MS@FLOOR (MS a decimal > 0, FLOOR a whole number > 0)"
+    (($(recipe_dp_size) > 1)) ||
+      recipe_die "RECIPE_PREFILL_HOLD_MS=${hold}: the prefill hold is the attention-DP prefill gate's; this layout has no --data-parallel-size > 1 (the server refuses --prefill-hold-ms without attention DP)"
+    disagg="$(recipe_get --disaggregation-mode)" || disagg=null
+    [[ "${disagg}" == null ]] ||
+      recipe_die "RECIPE_PREFILL_HOLD_MS=${hold}: --disaggregation-mode ${disagg}: the server refuses --prefill-hold-ms with disaggregation (the prefill gate is a fused engine's)"
+  fi
   case "${short}" in off | on) ;; *) recipe_die "RECIPE_SHORT_PREFILL_FIRST=${short}: expected off or on" ;; esac
   if [[ "${min}" != default ]]; then
     flags+=(--prefill-decode-min-interval "${min}")
@@ -1087,6 +1109,10 @@ recipe_apply_scheduler_variant() {
       flags+=(--prefill-chunk-balance "${balance}")
       RECIPE_VARIANT_SCHED+=("prefill_chunk_balance=${balance}")
     fi
+  fi
+  if [[ "${hold}" != default ]]; then
+    flags+=(--prefill-hold-ms "${hold}")
+    RECIPE_VARIANT_SCHED+=("prefill_hold_ms=${hold}")
   fi
   if [[ "${short}" == on ]]; then
     flags+=(--enable-short-prefill-first)
