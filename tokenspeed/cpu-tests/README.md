@@ -44,7 +44,8 @@ tokenspeed/cpu-tests/run_cpu_tests.sh "$TREE" OFF "TOKENSPEED_PETIT_TRACE=1"
 same `no-gpu-run` and platform plugin, each once per switch set given (pass `OFF` alone for a file
 the switches do not affect). Paths are relative to `TREE`, separated by whitespace (spaces, tabs or
 newlines: a list written one path a line works) and never globbed, so a node ID keeps its `[param]`; a word starting with `-` is a pytest option given to
-every pytest (one word: `-x`, `--maxfail=1`, `-kname`). Paths under `tokenspeed-kernel/` run in one
+every pytest (one word: `-x`, `--maxfail=1`, `-kname`; an option with a value is written `OPT=VALUE`).
+`CPU_TESTS_SELECT="EXPR"` passes `-k "EXPR"` to every pytest, spaces included (`'e4m3 or prefill_fp8'`). Paths under `tokenspeed-kernel/` run in one
 pytest from `tokenspeed-kernel` (as the kernel set does), the others in one from `TREE`: TokenSpeed's
 two test trees are both packages named `test` and cannot share one pytest. One line per set and
 directory (`(exit N)` appended when pytest fails); with `CPU_TESTS_PER_FILE=1`, one pytest and one line per

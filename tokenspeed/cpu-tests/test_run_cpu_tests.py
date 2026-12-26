@@ -426,6 +426,24 @@ def test_log_dir_keeps_each_pytests_whole_output(tmp_path):
     assert "AssertionError" in kernel.read_text() and "1 failed" in kernel.read_text()
 
 
+def test_select_passes_a_k_expression_with_spaces_to_every_pytest(tmp_path):
+    """r2-port-attn-fix, r2-eplb-dev2: CPU_TESTS_ONLY splits on whitespace, so a -k expression with spaces could
+    not be passed."""
+    tree = fake_tree(tmp_path / "tree", packages=True)
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_ONLY="test/runtime/test_param.py",
+               CPU_TESTS_SELECT="test_p and not 2")
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tree)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "1 passed" in r.stdout and "1 deselected" in r.stdout, r.stdout
+
+
+def test_usage_prints_the_whole_header(tmp_path):
+    r = subprocess.run([str(RUN)], capture_output=True, text=True)
+    assert r.returncode == 2
+    assert "CPU_TESTS_SELECT" in r.stderr and "run them as a GPU job" in r.stderr
+    assert "set -euo pipefail" not in r.stderr
+
+
 def test_log_dir_keeps_one_log_per_file_under_a_long_switch_set(tmp_path):
     """r2c-woa-fix: with CPU_TESTS_PER_FILE=1 under a four-switch set, the log names were cut at 200 characters
     before the part naming the file, and each file's log overwrote the one before."""
