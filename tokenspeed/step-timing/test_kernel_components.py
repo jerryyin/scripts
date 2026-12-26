@@ -4410,3 +4410,64 @@ def test_prefill_index_call_ms_splits_the_radix_select_route():
                                  "radix route >= 288 rows, block select": 0.011,
                                  "radix route >= 288 rows, candidates": 0.013,
                                  "topk_select window < 288 rows": 0.003})
+
+
+def _straddle_trace(path, rows=(300, 300, 600, 600, 600)):
+    """Two ranks, one Petit-shaped layer a step: the shared expert's GEMM1 (queue 4, 100 workgroups) runs into the
+    fused MoE launch (queue 1) by 2 x step us on Agent 1 (the last arriver, 1 us after Agent 2) and not at all on
+    Agent 2; each launch ends 20 us after the last arrival plus the last arriver's straddle (slope 1); a
+    one-workgroup-a-row mark (zero) before the launch carries the step's rows."""
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["Kind", "Agent_Id", "Queue_Id", "Stream_Id", "Kernel_Name", "Start_Timestamp", "End_Timestamp",
+                    "Workgroup_Size_X", "Grid_Size_X"])
+        out = []
+        for step in range(len(rows) + 1):
+            t = 1_000_000_000 + step * 100_000
+            r = rows[step] if step < len(rows) else rows[-1]
+            x = 2_000 * step
+            for agent, start, straddle in (("Agent 1", 11_000, x), ("Agent 2", 10_000, 0)):
+                out += [(t, t + 1000, "prep", 4, agent, 256), (t + 2000, t + 4000, "quant", 4, agent, 256),
+                        (t + 4000, t + start + straddle, "gemm1", 4, agent, 100 * 256),
+                        (t + start - 3000, t + start - 1000, "zero", 1, agent, r * 256),
+                        (t + start, t + 11_000 + x + 20_000, "MegaMoEStage12", 1, agent, 256 * 256),
+                        (t + 40_000 + x, t + 45_000 + x, "reduce", 4, agent, 256)]
+        for s_, e, n, q, a, g in sorted(out):
+            w.writerow(["KERNEL_DISPATCH", a, q, 20, n, s_, e, 256, g])
+
+
+def test_launch_timeline_straddle_fits_the_anchor_against_the_part_running_into_it(tmp_path):
+    """--launch-timeline-straddle: X is how far GEMM1 runs into the launch (2 x step us on the last arriver, 0 on the
+    other rank), Y the launch's end minus the last arrival and Z the layer's section after the last arrival; Z rises
+    one for one with the last arriver's straddle (dZ/dX = 1) in each rows bin from the zero mark's workgroups, the
+    reaching launches' GEMM1 holds 100 workgroups; without the option the result is unchanged key for key."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "shared expert", "kernel": "^(quant|gemm1|reduce)$"},
+                      {"part": "moe", "kernel": "^MegaMoE|^zero$"}, {"part": "glue", "kernel": "^prep$"}],
+            "rows": ["shared expert", "moe", "glue"], "default": "other", "anchor": "^prep$"}
+    p = tmp_path / "1_kernel_trace.csv"
+    _straddle_trace(p)
+    args = ([str(p)], spec, "^MegaMoEStage12$")
+    plain = kc.launch_timeline(*args, marks=("^zero$",))
+    res = kc.launch_timeline(*args, marks=("^zero$",), straddle_rx="^gemm1$", rows_rx="^zero$", rows_edges=(512,))
+    assert "straddle" not in plain
+    assert json.dumps({k: v for k, v in res.items() if k != "straddle"}, sort_keys=True) == \
+        json.dumps(plain, sort_keys=True)
+    s = res["straddle"]
+    assert s["rule"] == kc.LAUNCH_TIMELINE_STRADDLE_RULE and s["rows_edges"] == [512]
+    b = s["types"]["decode-only"]["bins"]
+    assert sorted(b) == ["<512", ">=512", "all rows"]
+    lo, hi, al = b["<512"], b[">=512"], b["all rows"]
+    assert lo["launches"] == 4 and hi["launches"] == 6 and al["launches"] == 10   # steps 0-1 and 2-4, two ranks
+    assert lo["rows"] == pytest.approx(300.0) and hi["rows"] == pytest.approx(600.0)
+    assert al["z_fit"]["b"] == pytest.approx(1.0) and al["z_fit"]["a"] == pytest.approx(20.0)
+    assert al["last_arrivers"] == 5 and hi["z_fit"]["b"] == pytest.approx(1.0)
+    assert al["reaching_wg"] == pytest.approx(100.0) and al["reaching_share"] == pytest.approx(0.4)
+    # Y: the last arriver's own end minus its start (20 + X), the early rank's end minus the last arrival (20 + X too)
+    assert al["y_us"] == pytest.approx(20.0 + 4.0) and al["x_us"] == pytest.approx(2.0)
+    assert lo["z_fit"] is None   # two last arrivers: no fit
+    bins = {r["bin"]: r for r in al["x_bins"]}
+    assert bins["0-2"]["launches"] == 6 and bins["5-10"]["z_us"] == pytest.approx(27.0)
+    md = "\n".join(kc.launch_timeline_markdown(res))
+    assert "Straddle (" in md and "| all rows | 10 |" in md
+    assert "Straddle (" not in "\n".join(kc.launch_timeline_markdown(plain))
