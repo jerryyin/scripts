@@ -293,11 +293,14 @@ head's --outside prints when main's path is unchanged there. A tree without toke
 refused.
 compare (generic, any two AMDGCN listings): the instruction lines of the two files (no directives, labels,
 comments or debug lines), so e.g. two trees' switch-off kernels can be shown identical although their source
-paths and line numbers differ; exit 0 when identical, 1 otherwise.
+paths and line numbers differ; exit 0 when identical, 1 otherwise. Streams that differ only in the immediates
+carrying a tl.device_assert message's source path and line (ASSERT_SITE_RULE) print
+'identical=False verdict=same-but-assert-site assert_site_lines=N' (still exit 1: never identical).
 compare-dirs (generic): compare for every *.s file name in two directories (e.g. two trees' CPU_TESTS_ASM_DIR, or
-one switch set's subdirectory of each), recursively by relative path; prints each differing file and each file
-present on one side only, then one line 'compared N, identical M, differ D, only-old O, only-new W'; exit 0 when
-both directories hold the same names and every pair is identical, 1 otherwise.
+one switch set's subdirectory of each), recursively by relative path; prints each differing file, each
+same-but-assert-site file and each file present on one side only, then one line 'compared N, identical M, differ
+D, only-old O, only-new W' ('same-but-assert-site A, ' before 'differ' when A > 0, so a run without one prints
+what it did before); exit 0 when both directories hold the same names and every pair is identical, 1 otherwise.
 facts (generic, any AMDGCN listing with .loc lines, e.g. CPU_TESTS_ASM_DIR's): the kernel's resource metadata
 (VGPRs, AGPRs, total, SGPRs, VGPR/SGPR spills, scratch bytes, LDS bytes, occupancy in waves a SIMD, code bytes)
 and, for the whole kernel and each --region, the instruction mix: vector memory loads by kind and width
@@ -409,18 +412,107 @@ def instructions(asm: str) -> list[str]:
     return out
 
 
+# ASSERT_SITE_RULE: Triton lowers tl.device_assert to a call of __triton_assert_fail with the message "device assertion
+# failed: '<msg>', in <fn> at <path>:<line>", so the source path and line of the assert are code: the message's length
+# in the call's block, and, where LLVM folds the message's bytes into its printf, 4-byte chunks of it in
+# __triton_assert_fail (r3-offpath: "/b/t" against "/h/t" and "2018" against "2145" in v_mov immediates). Two listings
+# whose instruction streams differ only there are the same code at another assert site, verdict
+# same-but-assert-site: the streams have one length, and every differing line pair has one mnemonic and the same
+# operands but integer immediates, lies on the assert path on both sides (inside __triton_assert_fail, whose
+# immediates must then read as message text: printable ASCII or a newline, trailing NULs aside; or in a basic block
+# that calls it, where a constant may also be moved by another ASSERT_CONSTANT_MOVES instruction) and is never counted
+# identical.
+ASSERT_FAIL_FUNCTION = "__triton_assert_fail"
+# in a block that calls it, one constant may be written into one register by another of these (the message length
+# 0x102 as v_bfrev_b32_e32 4.0 in one listing, v_mov_b32_e32 0x160 in the other)
+ASSERT_CONSTANT_MOVES = {"v_mov_b32_e32", "v_bfrev_b32_e32", "s_mov_b32", "s_movk_i32", "s_brev_b32"}
+_IMMEDIATE = re.compile(r"-?(?:0x[0-9a-fA-F]+|[0-9]+)")
+_INLINE_FLOAT = re.compile(r"-?[0-9]+\.[0-9]+")
+
+
+def _instruction_sites(asm: str) -> list[tuple[str, str | None]]:
+    """instructions() with each one's assert site (ASSERT_SITE_RULE): "fail" inside __triton_assert_fail, "call" in a
+    basic block (from one .LBB or function label to the next) that references it, else None."""
+    functions = set(re.findall(r"^\s*\.type\s+([^,\s]+),\s*@function", asm, re.M))
+    rows, block, function = [], [], None
+
+    def close():
+        calls = any(ASSERT_FAIL_FUNCTION in x for x, _ in block)
+        rows.extend((x, "fail" if f == ASSERT_FAIL_FUNCTION else "call" if calls else None) for x, f in block)
+        block.clear()
+
+    for line in asm.splitlines():
+        label = re.match(r"^([A-Za-z_.$][\w.$]*):", line)
+        if label and (label.group(1) in functions or label.group(1).startswith(".LBB")):
+            close()
+            if label.group(1) in functions:
+                function = label.group(1)
+            continue
+        code = line.split(";")[0].rstrip()
+        if re.match(r"^\t[a-z_][a-z0-9_]*", code) and not code.lstrip().startswith("."):
+            block.append((code.strip(), function))
+    close()
+    return rows
+
+
+def _message_text(word: str) -> bool:
+    """An integer immediate whose little-endian bytes read as assert-message text (printable ASCII or a newline)."""
+    value = int(word, 0)
+    if value < 0 or value >= 1 << 64:
+        return False
+    data = value.to_bytes(8, "little").rstrip(b"\0")
+    return all(0x20 <= c < 0x7f or c == 0x0a for c in data)
+
+
+def assert_site_lines(a: str, b: str) -> list[tuple[str, str]] | None:
+    """The differing instruction pairs of two listings when each is an assert-site difference (ASSERT_SITE_RULE);
+    None when the streams differ anywhere else (or not at all: then the list is empty)."""
+    sa, sb = _instruction_sites(a), _instruction_sites(b)
+    if len(sa) != len(sb):
+        return None
+    pairs = []
+    for (x, site), (y, other) in zip(sa, sb):
+        if x == y:
+            continue
+        if site is None or site != other:
+            return None
+        wx, wy = re.split(r"[\s,]+", x), re.split(r"[\s,]+", y)
+        constant = lambda w: _IMMEDIATE.fullmatch(w) or _INLINE_FLOAT.fullmatch(w)  # noqa: E731
+        if (site == "call" and wx[0] != wy[0] and {wx[0], wy[0]} <= ASSERT_CONSTANT_MOVES and len(wx) == len(wy) == 3
+                and wx[1] == wy[1] and constant(wx[2]) and constant(wy[2])):
+            pairs.append((x, y))  # one constant into one register, materialized another way (e.g. v_bfrev_b32 4.0)
+            continue
+        if len(wx) != len(wy) or wx[0] != wy[0]:
+            return None
+        for u, v in zip(wx[1:], wy[1:]):
+            if u == v:
+                continue
+            if not (_IMMEDIATE.fullmatch(u) and _IMMEDIATE.fullmatch(v)):
+                return None
+            if site == "fail" and not (_message_text(u) and _message_text(v)):
+                return None
+        pairs.append((x, y))
+    return pairs
+
+
 def compare(a: str, b: str) -> dict:
     ia, ib = instructions(a), instructions(b)
     digest = lambda x: hashlib.sha256("\n".join(x).encode()).hexdigest()  # noqa: E731
-    return {"identical": ia == ib, "lines": (len(ia), len(ib)), "sha256": (digest(ia), digest(ib))}
+    sites = None if ia == ib else assert_site_lines(a, b)
+    verdict = "identical" if ia == ib else "same-but-assert-site" if sites else "differ"
+    return {"identical": ia == ib, "verdict": verdict, "assert_site_lines": len(sites or ()),
+            "lines": (len(ia), len(ib)), "sha256": (digest(ia), digest(ib))}
 
 
 def compare_dirs(old: Path, new: Path) -> dict:
-    """compare() over every *.s file of two directories, paired by relative path."""
+    """compare() over every *.s file of two directories, paired by relative path: differ and same-but-assert-site
+    (ASSERT_SITE_RULE) list the pairs of each verdict apart."""
     names = lambda root: {str(p.relative_to(root)) for p in root.rglob("*.s") if p.is_file()}  # noqa: E731
     a, b = names(old), names(new)
-    differ = sorted(n for n in a & b if not compare((old / n).read_text(), (new / n).read_text())["identical"])
-    return {"compared": len(a & b), "differ": differ, "only_old": sorted(a - b), "only_new": sorted(b - a)}
+    verdicts = {n: compare((old / n).read_text(), (new / n).read_text())["verdict"] for n in a & b}
+    return {"compared": len(a & b), "differ": sorted(n for n, v in verdicts.items() if v == "differ"),
+            "assert_site": sorted(n for n, v in verdicts.items() if v == "same-but-assert-site"),
+            "only_old": sorted(a - b), "only_new": sorted(b - a)}
 
 
 # What compile needs from TokenSpeed beyond upstream main: tokenspeed_kernel.ops.moe.gluon._megamoe_config,
@@ -2258,15 +2350,19 @@ def main(argv=None) -> int:
             if not root.is_dir():
                 ap.error(f"compare-dirs: {root} is not a directory")
         r = compare_dirs(a.old, a.new)
-        for kind, label in (("differ", "differ"), ("only_old", "only-old"), ("only_new", "only-new")):
+        for kind, label in (("differ", "differ"), ("assert_site", "same-but-assert-site"), ("only_old", "only-old"),
+                            ("only_new", "only-new")):
             for name in r[kind]:
                 print(f"{label} {name}")
-        print(f"compared {r['compared']}, identical {r['compared'] - len(r['differ'])}, differ {len(r['differ'])}, "
-              f"only-old {len(r['only_old'])}, only-new {len(r['only_new'])}")
-        return 0 if not (r["differ"] or r["only_old"] or r["only_new"]) else 1
+        sites = f"same-but-assert-site {len(r['assert_site'])}, " if r["assert_site"] else ""
+        print(f"compared {r['compared']}, identical {r['compared'] - len(r['differ']) - len(r['assert_site'])}, "
+              f"{sites}differ {len(r['differ'])}, only-old {len(r['only_old'])}, only-new {len(r['only_new'])}")
+        return 0 if not (r["differ"] or r["assert_site"] or r["only_old"] or r["only_new"]) else 1
     if a.cmd == "compare":
         r = compare(Path(a.a).read_text(), Path(a.b).read_text())
-        print(f"identical={r['identical']} lines={r['lines']} sha256={r['sha256']}")
+        sites = (f" verdict=same-but-assert-site assert_site_lines={r['assert_site_lines']}"
+                 if r["verdict"] == "same-but-assert-site" else "")
+        print(f"identical={r['identical']}{sites} lines={r['lines']} sha256={r['sha256']}")
         return 0 if r["identical"] else 1
     if a.kernel in CONFIG_INTS and (a.mnk is None or len(a.mnk) != 3):
         ap.error(f"--kernel {a.kernel} needs --mnk M,N,K")
