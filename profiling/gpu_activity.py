@@ -4,9 +4,11 @@
 Input: one or more samples.jsonl files of amd-tracking apps/shared/gpu_admission.py (one JSON object
 per ~0.5 s with t, utc, busy {gpu: DRM gpu_busy_percent}, kfd {KFD host PID: {gpu: vram, queues,
 cu_occupancy, sdma_us}} and own {PID: comm, pgid, kfd_open, drm_vram}), merged by time with duplicates
-dropped. The measured process's own KFD processes are the KFD PIDs whose VRAM on a GPU is within 5 %
-of the DRM VRAM of an own process with /dev/kfd open (own_kfd_pids: the first-pass match of
-gpu_admission.py, used here only to label; gpu_admission.py's own matching is the authority).
+dropped. The measured process's own KFD processes are, by default (--own-kfd auto, OWN_KFD_AUTO_RULE), those
+gpu_admission.py's placement attribution makes the server's ranks where a samples file has its window.json beside
+it, and every KFD process of a file without one; --own-kfd drm-vram (the earlier default) takes the KFD PIDs whose
+VRAM on a GPU is within 5 % of the DRM VRAM of an own process with /dev/kfd open (own_kfd_pids: the first-pass
+match of gpu_admission.py, used here only to label; gpu_admission.py's own matching is the authority).
 
 Per window (--window LABEL=START_UTC,END_UTC, trimmed by --margin s at both ends), per GPU: device
 busy (mean, max, share of samples > 0) and, summed over the own KFD processes there, cu_occupancy
@@ -61,7 +63,7 @@ the utilization mean (gpu-window's busy mean_pct) one to one; gpu-window's busy 
 tokenspeed/serving/e2e_decompose.py --samples applies the same windows around each stall it finds
 in a server log. Standard library only.
 """
-import argparse, datetime as dt, gzip, json, math, statistics
+import argparse, datetime as dt, gzip, json, math, statistics, sys
 
 
 def parse_iso(text):
@@ -94,7 +96,19 @@ def load_samples(paths):
     return [rows[t] for t in sorted(rows)]
 
 
-OWN_KFD_MODES = ("drm-vram", "all", "placement")
+OWN_KFD_MODES = ("auto", "drm-vram", "all", "placement")
+OWN_KFD_AUTO_RULE = (
+    "--own-kfd auto (the default): per --samples file, placement (OWN_KFD_PLACEMENT_RULE) where a window.json is "
+    "beside it, else all (every KFD process of that file's samples, as --own-kfd all: right for a window judged "
+    "admissible, where no foreign process was on the GPUs); recorded per file in own_kfd_auto. The earlier default "
+    "drm-vram (an own process's DRM VRAM within 5 %) attributes no rank of a TokenSpeed DEP8 server whose ranks map "
+    "peer GPUs' memory (dsv41-mi355-dep8-catch-up-vllm round 1: every GPU 'unobserved', every eviction read 0); it "
+    "stays as --own-kfd drm-vram")
+EVICTION_REFUSAL_RULE = (
+    "--eviction-timeline reports no evictions for a window none of whose samples holds an own KFD process (whatever "
+    "--own-kfd): its 'evictions' is {refused: reason, own_kfd_mode}, its line says REFUSED and stderr names it (the "
+    "exit status stays 0: the other windows are read), so an attribution that missed the server never reads as zero "
+    "evictions")
 OWN_KFD_PLACEMENT_RULE = (
     "--own-kfd placement: per --samples file, gpu_admission.py's placement attribution of the window it was "
     "recorded in (window.json beside it, the window judged with attribution placement): the own KFD PIDs it labels "
@@ -124,6 +138,25 @@ def placement_own_kfd(paths):
             elif str(how).startswith("placement-satellite"):
                 satellites.add(str(pid))
     return ranks, satellites - ranks
+
+
+def auto_own_kfd(paths):
+    """OWN_KFD_AUTO_RULE: (own, satellites, {path: 'placement' | 'all'}) over the --samples files `paths`."""
+    import os
+    own, satellites, how = set(), set(), {}
+    for path in paths:
+        if os.path.isfile(os.path.join(os.path.dirname(os.path.abspath(path)), "window.json")):
+            ranks, sats = placement_own_kfd([path])
+            own |= ranks; satellites |= sats; how[path] = "placement"
+        else:
+            own |= own_kfd_pids(load_samples([path]), mode="all"); how[path] = "all"
+    return own, satellites - own, how
+
+
+def own_seen(samples, t0, t1, own):
+    """Whether any sample in [t0, t1] holds a KFD row of a PID in `own` (EVICTION_REFUSAL_RULE)."""
+    return any(t0 <= s["t"] <= t1 and any(pid in own and row for pid, row in s.get("kfd", {}).items())
+               for s in samples)
 
 
 def own_kfd_pids(samples, tolerance=0.05, mode="drm-vram"):
@@ -285,18 +318,23 @@ def window_state(act, busy_share=0.5):
     return {"state": state, "busy_gpus": busy, "idle_gpus": idle, "per_gpu": per}
 
 
-def activity_windows(samples, specs, margin_s=0.0, own_mode="drm-vram", own=None, satellites=None):
+def activity_windows(samples, specs, margin_s=0.0, own_mode="drm-vram", own=None, satellites=None, auto=None):
     """Windows (LABEL, "START_UTC,END_UTC") of GPU activity (e.g. a stall a server log shows as a gap between
     two lines): per window, window_activity and window_state
     from START + margin to END - margin and window_timeline over [START, END]; plus 'observed', the state of
     every GPU over all samples, so a GPU no own KFD process was seen on is reported 'unobserved'. ``own`` (with
-    ``satellites``, listed apart): own KFD PIDs given by the caller (--own-kfd placement) instead of own_kfd_pids."""
+    ``satellites``, listed apart): own KFD PIDs given by the caller (--own-kfd placement or auto) instead of
+    own_kfd_pids; ``auto``: auto_own_kfd's attribution per samples file."""
     if own is None:
         own = own_kfd_pids(samples, mode=own_mode)
     out = {"own_kfd_pids": sorted(own), "own_kfd_mode": own_mode, "windows": []}
     if satellites is not None:
         out["own_kfd_satellites"] = sorted(satellites)
         out["own_kfd_rule"] = OWN_KFD_PLACEMENT_RULE
+    if auto is not None:
+        out["own_kfd_auto"] = auto
+        out["own_kfd_rule"] = OWN_KFD_AUTO_RULE + (("; " + OWN_KFD_PLACEMENT_RULE) if "placement" in auto.values()
+                                                   else "")
     if samples:
         whole = window_activity(samples, samples[0]["t"], samples[-1]["t"], own)
         out["observed"] = {**whole, **window_state(whole, busy_share=0.0)}
@@ -872,12 +910,16 @@ def main(argv=None):
                          "only these")
     ap.add_argument("--window", action="append", required=True, metavar="LABEL=START_UTC,END_UTC")
     ap.add_argument("--margin", type=float, default=1.0, help="seconds trimmed from each end of a window (default 1)")
-    ap.add_argument("--own-kfd", choices=OWN_KFD_MODES, default="drm-vram",
-                    help="which KFD processes are the server's: drm-vram (default; within 5 %% of an own process's "
-                         "DRM VRAM) or all (every KFD process sampled: an admissible placement window, when the "
+    ap.add_argument("--own-kfd", choices=OWN_KFD_MODES, default="auto",
+                    help="which KFD processes are the server's: auto (default; per samples file placement where a "
+                         "window.json is beside it, else all: OWN_KFD_AUTO_RULE), drm-vram (within 5 %% of an own "
+                         "process's DRM VRAM; the default before auto, which finds no rank of a TokenSpeed DEP8 "
+                         "server) or all (every KFD process sampled: an admissible placement window, when the "
                          "server maps peer GPUs' memory and its DRM VRAM exceeds the device, e.g. an Iris heap) or "
                          "placement (gpu_admission.py's placement attribution of each samples file's window, its "
-                         "window.json beside it: the ranks alone on their GPUs, satellites listed apart)")
+                         "window.json beside it: the ranks alone on their GPUs, satellites listed apart). With "
+                         "--eviction-timeline a window with no own KFD process gets no eviction report "
+                         "(EVICTION_REFUSAL_RULE)")
     ap.add_argument("--cache-listing", action="append", default=[], metavar="LISTING",
                     help="Triton cache listing (find DIR -type f -printf '%%T@ %%s %%p\\n', repeatable)")
     ap.add_argument("--vram-timeline", nargs="?", type=float, const=0.1, default=None, metavar="GIB",
@@ -936,13 +978,15 @@ def main(argv=None):
             ap.error(f"--window {w!r}: expected LABEL=START_UTC,END_UTC")
         specs.append((label, span))
     samples = load_samples(a.samples)
-    own = satellites = None
+    own = satellites = auto = None
     if a.own_kfd == "placement":
         try:
             own, satellites = placement_own_kfd(a.samples)
         except ValueError as exc:
             ap.error(str(exc))
-    res = activity_windows(samples, specs, a.margin, a.own_kfd, own, satellites)
+    elif a.own_kfd == "auto":
+        own, satellites, auto = auto_own_kfd(a.samples)
+    res = activity_windows(samples, specs, a.margin, a.own_kfd, own, satellites, auto)
     if a.vram_timeline is not None:
         for w in res["windows"]:
             w.update(vram_window(samples, parse_iso(w["start_utc"]), parse_iso(w["end_utc"]), a.vram_timeline))
@@ -950,7 +994,7 @@ def main(argv=None):
         listing = load_cache_listing(a.cache_listing)
         for w in res["windows"]:
             w["cache_writes"] = cache_writes(listing, parse_iso(w["start_utc"]), parse_iso(w["end_utc"]))
-    extra = []
+    extra, refused = [], []
     if a.eviction_timeline is not None:
         own = set(res["own_kfd_pids"])
         full = vram_full_bytes(samples, a.vram_full_gib)
@@ -966,6 +1010,13 @@ def main(argv=None):
                 pressure[label] = json.load(fh)
         host = load_host_mem(a.host_mem) if a.host_mem else None
         for w in res["windows"]:
+            if not own_seen(samples, parse_iso(w["start_utc"]), parse_iso(w["end_utc"]), own):
+                w["evictions"] = {"refused": f"--own-kfd {a.own_kfd} attributed no own KFD process in the window's "
+                                            f"samples: its evictions are not read as 0 (EVICTION_REFUSAL_RULE)",
+                                  "own_kfd_mode": a.own_kfd}
+                refused.append(w["label"])
+                extra.append(f"{w['label']} evictions REFUSED: {w['evictions']['refused']}")
+                continue
             w["evictions"] = eviction_report(samples, parse_iso(w["start_utc"]), parse_iso(w["end_utc"]), own,
                                              a.eviction_timeline, full, a.co_evict_gpus, 1.0, stalls, a.stall_lead,
                                              host, a.host_lead)
@@ -978,6 +1029,9 @@ def main(argv=None):
     with open(a.out_json, "w") as fh:
         json.dump(res, fh, indent=1)
     print("\n".join(activity_window_lines(res) + extra))
+    if refused:
+        print(f"gpu_activity.py: evictions refused for window(s) {', '.join(refused)}: no own KFD process "
+              f"(--own-kfd {a.own_kfd}; EVICTION_REFUSAL_RULE)", file=sys.stderr)
     return 0
 
 
