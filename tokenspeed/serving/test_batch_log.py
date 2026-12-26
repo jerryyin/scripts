@@ -3614,3 +3614,104 @@ def test_rank_main_writes_json(tmp_path) -> None:
                               "--books", str(tmp_path / "b2.json"), "--candidates", str(tmp_path / "c.json")],
                              capture_output=True, text=True)
         assert bad.returncode == 2 and why in bad.stderr and "Traceback" not in bad.stderr
+
+
+def _queue_passes(ext_tr, decode_n, ext_ms=500.0, dec_ms=100.0, rows=10, q_new=10):
+    """carried_view-style passes for hold_replay's per-rank queue (QUEUE_REPLAY_RULE): an extend pass per entry of
+    ext_tr (each rank's prompt tokens) at ext_ms, each followed (but the last) by decode_n decode-only passes of
+    dec_ms; every pass has `rows` decode rows split evenly, every extend pass q_new new rows and no queue."""
+    out, t = [], 0.0
+    nr = len(ext_tr[0])
+    for j, tr in enumerate(ext_tr):
+        out.append({"kind": "extend", "ms": ext_ms, "t0": t, "T": sum(tr), "Tmax": max(tr), "R": rows,
+                    "Rmax": rows / nr, "n": nr, "Tr": list(tr), "Rr": [rows / nr] * nr, "Q": q_new, "Qw": 0, "Qc": 0})
+        t += ext_ms / 1e3
+        if j + 1 < len(ext_tr):
+            for _ in range(decode_n):
+                out.append({"kind": "decode-only", "ms": dec_ms, "t0": t, "T": 0, "Tmax": 0, "R": rows,
+                            "Rmax": rows / nr, "n": nr, "Tr": [0] * nr, "Rr": [rows / nr] * nr, "Q": 0, "Qw": 0,
+                            "Qc": 0})
+                t += dec_ms / 1e3
+    return out
+
+
+def test_hold_replay_balanced_chunk_carries_the_excess_and_keep_bounds_it() -> None:
+    """QUEUE_REPLAY_RULE at the count gate: two ranks extend [3000, 1000] every 4 decode-only passes. Recorded (no
+    ALPHA) the replay is the record: busiest over mean 1.5, nothing carried. ALPHA 1: each pass's cap is the mean
+    chunk, rank 0 runs 2000, 2500, 2750, 2875 and carries 1000, 1500, 1750, 1875; the carried tokens wait one more
+    0.9 s interval each, (1000 + 1500 + 1750) x 0.9 / 16000 s token-weighted; the extend pass shortens by the busiest
+    slope x (Tmax' - Tmax). With three ranks [9000, 0, 0], KEEP 1 runs every token carried once (cap 5000 < the 6000
+    carried): the carry stays 9000 against 14444 without it."""
+    ps = _queue_passes([[3000, 1000]] * 5, 4)
+    hr = batch_log.hold_replay(ps, [("rec", None, None), ("a1", None, None, 1.0)], floor=4, mix_slope_ms=0.0,
+                               acceptance=3.5, cap=200000, max_slope_ms=0.1)
+    base, a1 = hr["count"], hr["holds"][1]
+    assert hr["holds"][0]["d_ms_per_token"] == 0.0 and base["carry_end"] == 0
+    assert abs(base["busiest_over_mean"] - 1.5) < 1e-12 and base["decode_only_between"] == 4
+    assert abs(a1["tokens_max_rank_mean"] - 2531.25) < 1e-9 and abs(a1["tokens_plain_mean"] - 3531.25) < 1e-9
+    assert abs(a1["busiest_over_mean"] - 2531.25 / (3531.25 / 2)) < 1e-12 and a1["carry_end"] == 1875
+    assert abs(a1["carry_wait_s"] - (1000 + 1500 + 1750) * 0.9 / 16000) < 1e-12
+    assert abs(a1["extend_ms_mean"] - (500 + 0.1 * (2531.25 - 3000))) < 1e-9 and a1["d_ms_per_token"] < 0
+    assert a1["releases"] == {"count": 4} and a1["carrying_share"] == 1.0
+    ps3 = _queue_passes([[9000, 0, 0]] * 5, 4)
+    hr3 = batch_log.hold_replay(ps3, [("a1", None, None, 1.0), ("a1k1", None, None, 1.0, 1)], floor=4,
+                                mix_slope_ms=0.0, acceptance=3.5, cap=300000, max_slope_ms=0.1)
+    free, keep = hr3["holds"]
+    assert free["carry_end"] == 14444 and keep["carry_end"] == 9000 and keep["keep"] == 1
+    assert keep["tokens_max_rank_mean"] == (3000 + 6000 + 9000 + 9000) / 4
+
+
+def test_hold_replay_cost_rule_releases_by_cost_or_deadline() -> None:
+    """vLLM's cost rule (QUEUE_REPLAY_RULE): two balanced ranks fill 10 tokens a ms each toward a 30,000 budget; with
+    F 100 ms and a negligible TTFT weight the stall cost 0.5 x D x F x (1 - S / sum B) reaches 0 only when both are
+    full, read at the gather of pass 26 (500 + 25 x 100 ms): a cost release after 26 decode-only passes, 1,000 tokens
+    a rank carried. A 1 s max wait releases at pass 11 (held 1.0 s), a huge weight at the floor; nnls3 finds a
+    planted (F, a, b) and clips a negative intercept."""
+    ps = _queue_passes([[15000, 15000]] * 2, 10)
+    cost = {"weight": 1e-9, "max_wait_s": 3.0, "model": (100.0, 10.0, 0.0)}
+    hr = batch_log.hold_replay(ps, [("cost", "cost", 1)], floor=10, mix_slope_ms=0.001, acceptance=3.5, cap=60000,
+                               cost=cost)
+    c = hr["holds"][0]
+    assert c["releases"] == {"cost": 1} and c["decode_only_between"] == 26 and c["carry_end"] == 2000
+    assert abs(c["seconds_between"]["mean"] - 3.1) < 1e-9 and abs(c["held_s_mean"] - 2.5) < 1e-9
+    assert hr["cost"]["model"]["source"] == "given" and hr["count"]["decode_only_between"] == 10
+    d = batch_log.hold_replay(ps, [("d", "cost", 1)], floor=10, mix_slope_ms=0.001, acceptance=3.5, cap=60000,
+                              cost=dict(cost, max_wait_s=1.0))["holds"][0]
+    assert d["releases"] == {"deadline": 1} and d["decode_only_between"] == 11
+    w = batch_log.hold_replay(ps, [("w", "cost", 1)], floor=10, mix_slope_ms=0.001, acceptance=3.5, cap=60000,
+                              cost=dict(cost, weight=1e6))["holds"][0]
+    assert w["releases"] == {"cost": 1} and w["decode_only_between"] == 1
+    xs = [(m, s) for m in (1.0, 2.0, 3.0, 4.0) for s in (2.0, 5.0, 9.0)]
+    f = batch_log.nnls3(xs, [5 + 2 * m + 0.5 * s for m, s in xs])
+    assert abs(f["F"] - 5) < 1e-6 and abs(f["a"] - 2) < 1e-6 and abs(f["b"] - 0.5) < 1e-6 and f["rms"] < 1e-6
+    g = batch_log.nnls3(xs, [-10 + 30 * m for m, _ in xs])
+    assert g["F"] == 0.0 and g["a"] > 0 and g["b"] >= 0.0
+
+
+def test_itl_budget_hold_replay_per_rank_on_the_cli() -> None:
+    """--hold-replay cost and count/ALPHA:KEEP with --hold-max-slope through itl-budget on the itl-budget fixture:
+    the per-rank queue is on (QUEUE_REPLAY_RULE in the JSON, its table rendered), the count gate is the record, the
+    cost model is the window's fit; a KEEP without ALPHA, an ALPHA below 1 and a zero --hold-mix-slope without
+    --hold-max-slope are refused."""
+    with tempfile.TemporaryDirectory() as d:
+        log, _, t = _itl_budget_fixture(Path(d))
+        cmd = [sys.executable, str(HERE / "batch_log.py"), "itl-budget", str(log), "--window", f"{T},{t[18]}",
+               "--acceptance", "3.5", "--timeline", "--carried-view", "--hold-floor", "4", "--hold-mix-slope", "0",
+               "--hold-max-slope", "100", "--hold-replay", "c=cost@1", "--hold-replay", "b=count/1.0:1"]
+        out = json.loads(subprocess.run(cmd + ["--json"], capture_output=True, text=True, check=True).stdout)
+        (hr,) = out["timeline"]["summary"]["carried_view"]["hold_replay"]
+        assert hr["queue_rule"] == batch_log.QUEUE_REPLAY_RULE and hr["cost"]["model"]["source"] == "window fit"
+        assert hr["count"]["carry_end"] == 0 and hr["count"]["decode_only_between"] == 4.0
+        c, b = hr["holds"]
+        assert c["hold_ms"] == "cost" and b["alpha"] == 1.0 and b["keep"] == 1
+        assert "extend_fit_sum_and_max" in out["timeline"]["summary"]
+        text = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
+        assert "per-rank queue (QUEUE_REPLAY_RULE)" in text and "| b (count, floor 4, chunk cap 1 x mean, carried at most 1) |" in text
+        base = cmd[:cmd.index("--hold-replay")]
+        for bad_args, why in ((["--hold-replay", "x=count:1"], "LABEL=MS"), (["--hold-replay", "x=count/0.5"], "ALPHA >= 1"),
+                              (["--hold-replay", "x=count@4:2"], "LABEL=MS")):
+            bad = subprocess.run(base + bad_args, capture_output=True, text=True)
+            assert bad.returncode == 2 and why in bad.stderr, (bad_args, bad.stderr)
+        i = base.index("--hold-max-slope")
+        bad = subprocess.run(base[:i] + base[i + 2:] + ["--hold-replay", "x=match"], capture_output=True, text=True)
+        assert bad.returncode == 2 and "--hold-mix-slope: each US above 0" in bad.stderr
