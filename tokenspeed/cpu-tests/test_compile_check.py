@@ -337,7 +337,8 @@ def test_dsv41_fp8_and_rope_fusion_options(tmp_path, monkeypatch, capsys):
 
 def test_dsv41_out_group32_option(tmp_path, monkeypatch):
     """--out-group32 (the FP8 wo_a's group-32 input in the attention's epilogue) applies to dsv41_selected's
-    eight-wave FP8 mode and the E4M3 prefill only, and reaches their compiles."""
+    eight-wave FP8 mode (--fp8, or --kv-e4m3 on a tree whose E4M3 rows choose it) and the E4M3 prefill only, and
+    reaches their compiles."""
     base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
     for argv in (["dsv41_selected", "--out-group32"], ["dsv41_selected", "--waves", "--out-group32"],
                  ["dsv41_dense_prefill", "--out-group32"], ["stage1", "--out-group32"]):
@@ -352,9 +353,12 @@ def test_dsv41_out_group32_option(tmp_path, monkeypatch):
     assert pcc.main(base + ["dsv41_selected", "--waves", "--fp8", "--query-rope", "--out-group32"]) == 0
     assert pcc.main(base + ["dsv41_dense_prefill", "--kv-fp8", "--qo-rope", "--out-group32"]) == 0
     assert pcc.main(base + ["dsv41_selected", "--waves", "--fp8"]) == 0
+    # a tree whose E4M3 rows choose the eight-wave kernel (no --fp8 switch): --kv-e4m3 instead
+    assert pcc.main(base + ["dsv41_selected", "--waves", "--kv-e4m3", "--out-group32"]) == 0
     assert seen[0][0]["out_group32"] is True and seen[0][1] is None
     assert seen[1][0] is None and seen[1][1]["out_group32"] is True and seen[1][1]["qo_rope"] is True
     assert "out_group32" not in seen[2][0]
+    assert seen[3][0]["out_group32"] is True and seen[3][0]["kv_e4m3"] is True and seen[3][0]["fp8"] is False
 
 FAKE_SELECTED_LIST = """\
 gluon_dsv41_selected_attention_plan_gfx950 = None
@@ -495,6 +499,12 @@ def test_dsv41_selected_waves_on_a_tree_that_chooses_by_the_rows(tmp_path, monke
     _, info = pcc._compile_dsv41_selected(rows=426, heads=64, waves=True, query_rope=True, kv_e4m3=True)
     assert info["name"] == "gluon_dsv41_selected_attention_waves_gfx950" and info["kv"] == "e4m3"
     assert sel.seen_keywords[-1] == ["query_cos_sin", "rope_cos_sin", "rope_positions"]
+    assert sel.seen_out[-1] is None
+    # --out-group32 on main's out_scales API: out as the E4M3 codes in q's shape, out_scales the UE8M0 bytes
+    _, info = pcc._compile_dsv41_selected(rows=426, heads=64, waves=True, query_rope=True, kv_e4m3=True,
+                                          out_group32=True)
+    assert info["name"] == "gluon_dsv41_selected_attention_waves_gfx950" and info["out_group32"] is True
+    assert sel.seen_out[-1] == ("torch.float8_e4m3fn", (426, 64, 512), "torch.uint8", (426, 1024))
     _, info = pcc._compile_dsv41_selected(rows=426, heads=64)
     assert info["name"] == "gluon_dsv41_selected_attention_gfx950"
     with pytest.raises(SystemExit, match="--waves needs --kv-e4m3"):
@@ -506,6 +516,7 @@ _E4M3_ROW_BYTES = 512
 gluon_dsv41_selected_attention_waves_gfx950 = None
 gluon_dsv41_selected_attention_gfx950 = None
 seen_keywords = []
+seen_out = []
 
 
 def launch_gluon_dsv41_selected_attention_gfx950(q, swa, swa_slots, swa_lens, glob, global_slots, global_lens,
@@ -515,6 +526,8 @@ def launch_gluon_dsv41_selected_attention_gfx950(q, swa, swa_slots, swa_lens, gl
     assert q.is_cuda  # the tool's CPU tensors pass the device check
     seen_keywords.append(sorted(k for k, v in (("rope_positions", rope_positions), ("rope_cos_sin", rope_cos_sin),
                                                ("query_cos_sin", query_cos_sin)) if v is not None))
+    seen_out.append(None if out is None else (str(out.dtype), tuple(out.shape), str(out_scales.dtype),
+                                              tuple(out_scales.shape)))
     if swa.shape[2] == _E4M3_ROW_BYTES:  # E4M3 rows: the eight-wave FP8 kernel
         gluon_dsv41_selected_attention_waves_gfx950[(q.shape[0],)](q)
     else:
