@@ -160,7 +160,10 @@ clock by position, their alone time before, during and after the launch, the tai
 resume gap, overall, by each rank's arrival wait at the launch and per rank (launch_timeline, LAUNCH_TIMELINE_RULE;
 --launch-timeline-mark REGEX places other kernels, e.g. a separate combine, on the same clock;
 --launch-timeline-part-window US books a part kernel issued up to US before a step's first anchor launch, e.g. in
-the previous step, to that launch).
+the previous step, to that launch; --launch-timeline-straddle REGEX adds the anchor's work after the last rank's
+arrival, and the layer's section after it, against how far the part kernels matching REGEX issued before the anchor
+run into it, per rows bin of --launch-timeline-rows-mark, with least-squares slopes: whether a kernel holding CUs at
+a persistent launch's start delays it, LAUNCH_TIMELINE_STRADDLE_RULE).
 --part-overlap PART=KERNEL_REGEX (with --trace) gives instead how much of PART's kernel time runs at the same time as
 kernels matching KERNEL_REGEX on its GPU, per step type, and the streams of both (part_overlap: e.g. whether the shared
 expert forked onto an aux stream runs beside Gluon Petit's MegaMoE launches).
@@ -6135,6 +6138,140 @@ LAUNCH_TIMELINE_PART_WINDOW_RULE = (
     "step.")
 
 
+LAUNCH_TIMELINE_STRADDLE_RULE = (
+    "--launch-timeline-straddle REGEX: per launch, the straddle X is how far the part kernels matching REGEX that "
+    "start before the anchor's start run into it (the largest min(end, anchor end) - anchor start among them, 0 when "
+    "none reaches it), with the largest workgroup count among those that reach it (the CUs a CU-filling kernel "
+    "holds while the anchor's blocks wait for them). The launch's own work Y is its end minus the last rank's start "
+    "at the launch (its duration less the arrival wait). Over the ranks' paired launches, the layer's critical "
+    "section Z is the last rank's end minus the last rank's start, set against the last arriver's straddle. Rows "
+    "come from a mark matching --launch-timeline-rows-mark (its workgroup count: a kernel of one workgroup a row, "
+    "e.g. _zero_padded_moe_rows_kernel), binned by --launch-timeline-rows-edges (one bin without them). Per step "
+    "type and rows bin: launches, means of X, Y and Z, the least-squares slopes dY/dX over every launch and dZ/dX "
+    "over the last arrivers with their standard errors, and Y and Z by X bin (--launch-timeline-straddle-bins, us), "
+    "over the launches that hold a part kernel (as the timeline's tables). "
+    "A slope near 1 says the launch ends a microsecond later for each microsecond the part holds CUs into it (its "
+    "blocks cannot start where the part runs, and its work waits for them); near 0, the launch absorbs it.")
+
+
+def _ols(xs, ys):
+    """Least-squares y = a + b x: (a, b, standard error of b, r^2), None where under three points or x is constant."""
+    n = len(xs)
+    if n < 3:
+        return None
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx <= 0:
+        return None
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    b = sxy / sxx
+    a = my - b * mx
+    sse = sum((y - a - b * x) ** 2 for x, y in zip(xs, ys))
+    syy = sum((y - my) ** 2 for y in ys)
+    se = (sse / (n - 2) / sxx) ** 0.5
+    return a, b, se, (1.0 - sse / syy) if syy > 0 else None
+
+
+def _launch_timeline_straddle(recs, steps, straddle_rx, rows_rx=None, rows_edges=(), x_bins=(0.0, 2.0, 5.0, 10.0,
+                                                                                            15.0, 20.0, 30.0)):
+    """--launch-timeline-straddle (LAUNCH_TIMELINE_STRADDLE_RULE) from launch_timeline's per-launch records (each with
+    its part kernels, marks, arrival wait and, when paired across ranks, its chain and last-arriver flag)."""
+    srx = re.compile(straddle_rx)
+    rrx = re.compile(rows_rx) if rows_rx else None
+    edges = sorted(rows_edges)
+
+    def rows_bin(rows):
+        if not edges:
+            return "all rows"
+        if rows is None:
+            return "rows unknown"
+        lo = None
+        for e in edges:
+            if rows < e:
+                return f"<{e}" if lo is None else f"{lo}-{e - 1}"
+            lo = e
+        return f">={edges[-1]}"
+
+    def x_bin(x):
+        lo = x_bins[0]
+        for b in x_bins[1:]:
+            if x < b:
+                return f"{lo:g}-{b:g}"
+            lo = b
+        return f">={x_bins[-1]:g}"
+
+    by = defaultdict(lambda: defaultdict(list))
+    for g in recs:
+        if not g["part"]:   # as the timeline's tables: a launch without a part kernel (e.g. a draft layer's) is left out
+            continue
+        a0, a1 = g["start"], g["end"]
+        reach = [p for p in g["part"] if p["start"] < a0 and srx.search(p["kernel"])]
+        x = max([max(0, min(p["end"], a1) - a0) for p in reach] + [0]) / 1e3
+        wg = max([p["k"].get("grid_wg", 0) for p in reach if p["end"] > a0] + [0])
+        rows = None
+        if rrx is not None:
+            rows = next((m["k"].get("grid_wg") for m in g["marks"] if rrx.search(m["kernel"])), None)
+        y = None if g["wait"] is None else (a1 - a0) / 1e3 - g["wait"]
+        row = dict(x=x, wg=wg, y=y, z=g.get("chain") if g.get("is_last") else None, rows=rows)
+        by[g["type"]][rows_bin(rows)].append(row)
+        if edges:   # every rows bin together too
+            by[g["type"]]["all rows"].append(row)
+
+    def summary(rows):
+        xs = [r["x"] for r in rows]
+        yv = [(r["x"], r["y"]) for r in rows if r["y"] is not None]
+        zv = [(r["x"], r["z"]) for r in rows if r["z"] is not None]
+        fy = _ols([p[0] for p in yv], [p[1] for p in yv])
+        fz = _ols([p[0] for p in zv], [p[1] for p in zv])
+        mean = lambda v: sum(v) / len(v) if v else None
+        bins = defaultdict(lambda: ([], [], []))
+        for r in rows:
+            b = bins[x_bin(r["x"])]
+            b[0].append(r["x"])
+            if r["y"] is not None:
+                b[1].append(r["y"])
+            if r["z"] is not None:
+                b[2].append(r["z"])
+        order = [x_bin(x) for x in x_bins]
+        return dict(
+            launches=len(rows), x_us=mean(xs), x_us_p10_p50_p90=[_pctl(xs, q) for q in (0.1, 0.5, 0.9)],
+            reaching_share=mean([float(x > 0) for x in xs]), reaching_wg=mean([r["wg"] for r in rows if r["x"] > 0]),
+            rows=mean([r["rows"] for r in rows if r["rows"] is not None]),
+            y_us=mean([p[1] for p in yv]), z_us=mean([p[1] for p in zv]), last_arrivers=len(zv),
+            y_fit=None if fy is None else dict(a=fy[0], b=fy[1], se=fy[2], r2=fy[3], n=len(yv)),
+            z_fit=None if fz is None else dict(a=fz[0], b=fz[1], se=fz[2], r2=fz[3], n=len(zv)),
+            x_bins=[dict(bin=k, launches=len(bins[k][0]), x_us=mean(bins[k][0]), y_us=mean(bins[k][1]),
+                         z_us=mean(bins[k][2]), last_arrivers=len(bins[k][2])) for k in order if k in bins])
+
+    out = dict(rule=LAUNCH_TIMELINE_STRADDLE_RULE, straddle=straddle_rx, rows_mark=rows_rx, rows_edges=list(edges),
+               x_bins_us=list(x_bins), types={})
+    for t in sorted(by):
+        out["types"][t] = dict(rank_steps=steps.get(t, 0),
+                               bins={k: summary(v) for k, v in sorted(by[t].items(), key=lambda kv: kv[0])})
+    return out
+
+
+def launch_timeline_straddle_markdown(res):
+    L = ["", f"Straddle ({res['rule']})", "",
+         f"straddle `{res['straddle']}`, rows mark `{res['rows_mark']}`, rows edges {res['rows_edges']}"]
+    for t, v in res["types"].items():
+        L += ["", f"#### {t} ({v['rank_steps']} rank-steps): the anchor's work against the part's straddle", "",
+              "| rows | launches | rows mean | X us (p10/p50/p90) | reaching share | reaching workgroups | Y us | "
+              "dY/dX (se, r2, n) | last arrivers | Z us | dZ/dX (se, r2, n) |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+        fit = lambda f: "-" if f is None else f"{f['b']:.3f} ({f['se']:.3f}, {_dash(f['r2'], 3)}, {f['n']})"
+        for k, r in v["bins"].items():
+            q = "/".join(_dash(x, 1) for x in r["x_us_p10_p50_p90"])
+            L.append(f"| {k} | {r['launches']} | {_dash(r['rows'], 1)} | {_dash(r['x_us'], 2)} ({q}) | "
+                     f"{_dash(r['reaching_share'], 3)} | {_dash(r['reaching_wg'], 1)} | {_dash(r['y_us'], 2)} | "
+                     f"{fit(r['y_fit'])} | {r['last_arrivers']} | {_dash(r['z_us'], 2)} | {fit(r['z_fit'])} |")
+        L += ["", "| rows | X bin us | launches | X us | Y us | last arrivers | Z us |", "|---|---|---|---|---|---|---|"]
+        for k, r in v["bins"].items():
+            for b in r["x_bins"]:
+                L.append(f"| {k} | {b['bin']} | {b['launches']} | {_dash(b['x_us'], 2)} | {_dash(b['y_us'], 2)} | "
+                         f"{b['last_arrivers']} | {_dash(b['z_us'], 2)} |")
+    return L
+
+
 def _alone_segments(idx, k):
     """The [start, end] segments (ns) of kernel k that no kernel of another lane of its GPU covers (_beside)."""
     iv = union_intervals((max(o["start"], k["start"]), min(o["end"], k["end"])) for o in _beside(idx, k))
@@ -6174,7 +6311,8 @@ def _arrival_bin(wait_us, bins):
 
 def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anchor=None, window_gap_s=1.0,
                     min_steps=3, windows=None, reach_us=100.0, tol_us=50.0, bins=(5.0, 20.0, 50.0), mark_classes=False,
-                    lanes=False, part_window_us=0.0):
+                    lanes=False, part_window_us=0.0, straddle_rx=None, rows_rx=None, rows_edges=(),
+                    straddle_bins=(0.0, 2.0, 5.0, 10.0, 15.0, 20.0, 30.0)):
     """--launch-timeline ANCHOR_REGEX (with --trace; LAUNCH_TIMELINE_RULE): per step type, the PART kernels of each
     anchor launch by position (start and end on the anchor's clock, alone time before, during and after it), and per
     launch the anchor's duration, the part's alone time, its tail past the anchor and the resume gap, overall, by the
@@ -6184,7 +6322,8 @@ def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anch
     LAUNCH_TIMELINE_LANES_RULE) adds resume_lanes: the resume kernel's lane and graph segment against the gate's.
     part_window_us (--launch-timeline-part-window, LAUNCH_TIMELINE_PART_WINDOW_RULE) moves the part kernels issued
     up to that long before a step's first anchor launch, in the previous step or unreached in its own, into its
-    group."""
+    group. straddle_rx (--launch-timeline-straddle, LAUNCH_TIMELINE_STRADDLE_RULE) adds straddle: the anchor's work
+    against how far the matching part kernels issued before it run into it, by rows (rows_rx, rows_edges)."""
     if part_window_us < 0:
         raise ValueError("--launch-timeline-part-window must be >= 0")
     per, _, _ = typed_steps(load_rocprof(paths), spec, anchor, window_gap_s, min_steps, "--launch-timeline", windows)
@@ -6293,10 +6432,16 @@ def launch_timeline(paths, spec, anchor_rx, part="shared expert", marks=(), anch
         for mem in _pair_launches({a: [(g["start"], g["end"]) for g in d[a]] for a in ags}, tol):
             last = max(d[a][x]["start"] for a, x in mem.items())
             last_end = max(d[a][x]["end"] for a, x in mem.items())
+            last_agent = max(mem, key=lambda a: d[a][mem[a]]["start"])
             for a, x in mem.items():
                 d[a][x]["wait"] = (last - d[a][x]["start"]) / 1e3
                 d[a][x]["end_wait"] = (last_end - d[a][x]["end"]) / 1e3
+                if straddle_rx:   # LAUNCH_TIMELINE_STRADDLE_RULE's Z: the layer's section after the last arrival
+                    d[a][x]["chain"] = (last_end - last) / 1e3
+                    d[a][x]["is_last"] = a == last_agent
     out = _launch_timeline_summary(recs, dict(steps), anchor_rx, part, marks, reach_us, tol_us, bins, mark_classes)
+    if straddle_rx:   # only then: a result without --launch-timeline-straddle stays the one it was
+        out["straddle"] = _launch_timeline_straddle(recs, dict(steps), straddle_rx, rows_rx, rows_edges, straddle_bins)
     if window > 0:   # only then: a result without --launch-timeline-part-window stays the one it was
         out["part_window_us"] = part_window_us
         out["part_window_rule"] = LAUNCH_TIMELINE_PART_WINDOW_RULE
@@ -6502,6 +6647,8 @@ def launch_timeline_markdown(res):
                 q = "/".join(_dash(x, 1) for x in r["resume_gap_us_p10_p50_p90"])
                 L.append(f"| `{_short(r['gate'])}` | `{_short(r['kernel'])}` | {r['share']:.3f} | "
                          f"{_dash(r['resume_gap_us'], 2)} | {q} |")
+    if res.get("straddle"):
+        L += launch_timeline_straddle_markdown(res["straddle"])
     return L
 
 
@@ -7468,6 +7615,18 @@ def main():
                     "the previous step or unreached by the step's anchors, joins that launch's group (e.g. the shared "
                     "expert forked before MegaMoEStage12 when that is the step anchor; "
                     "LAUNCH_TIMELINE_PART_WINDOW_RULE; default 0: none)")
+    ap.add_argument("--launch-timeline-straddle", metavar="REGEX",
+                    help="--launch-timeline: also the anchor's work against how far the part kernels matching REGEX "
+                    "issued before it run into it, per rows bin, with least-squares slopes (straddle, "
+                    "LAUNCH_TIMELINE_STRADDLE_RULE; e.g. the shared expert's gate/up GEMM into MegaMoEStage12)")
+    ap.add_argument("--launch-timeline-rows-mark", metavar="REGEX",
+                    help="--launch-timeline-straddle: a --launch-timeline-mark kernel of one workgroup a row whose "
+                    "workgroup count is the call's rows (e.g. '^_zero_padded_moe_rows_kernel$')")
+    ap.add_argument("--launch-timeline-rows-edges", default="",
+                    help="--launch-timeline-straddle: rows bin edges, comma-separated (e.g. 512: Petit's producer "
+                    "geometry changes there)")
+    ap.add_argument("--launch-timeline-straddle-bins", default="0,2,5,10,15,20,30",
+                    help="--launch-timeline-straddle: straddle bin edges (us, comma list, default 0,2,5,10,15,20,30)")
     ap.add_argument("--launch-timeline-tol-us", type=float, default=50.0,
                     help="--launch-timeline: the cross-rank pairing tolerance (us, default 50)")
     ap.add_argument("--launch-timeline-bins", default="5,20,50",
@@ -7885,12 +8044,19 @@ def main():
             ap.error("--launch-timeline needs --parts")
         if a.launch_timeline_part_window < 0:
             ap.error("--launch-timeline-part-window must be >= 0")
+        if a.launch_timeline_rows_mark and not a.launch_timeline_straddle:
+            ap.error("--launch-timeline-rows-mark needs --launch-timeline-straddle")
+        if a.launch_timeline_rows_mark and a.launch_timeline_rows_mark not in a.launch_timeline_mark:
+            ap.error("--launch-timeline-rows-mark must be one of the --launch-timeline-mark regexes")
         bins = tuple(float(x) for x in a.launch_timeline_bins.split(",") if x)
         res = launch_timeline(a.trace, spec, a.launch_timeline, a.launch_timeline_part, a.launch_timeline_mark,
                               a.anchor, a.window_gap, a.min_steps, window_set(a.aggregate_windows),
                               a.launch_timeline_reach_us, a.launch_timeline_tol_us, bins,
                               mark_classes=a.launch_timeline_mark_classes, lanes=a.launch_timeline_lanes,
-                              part_window_us=a.launch_timeline_part_window)
+                              part_window_us=a.launch_timeline_part_window,
+                              straddle_rx=a.launch_timeline_straddle, rows_rx=a.launch_timeline_rows_mark,
+                              rows_edges=tuple(int(x) for x in a.launch_timeline_rows_edges.split(",") if x),
+                              straddle_bins=tuple(float(x) for x in a.launch_timeline_straddle_bins.split(",") if x))
         if a.launch_timeline_json:
             with open(a.launch_timeline_json, "w") as f:
                 json.dump(res, f, indent=1)
