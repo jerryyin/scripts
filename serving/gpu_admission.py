@@ -3675,7 +3675,7 @@ def rejudge_window(directory: Path, samples_path: Path | None = None, attributio
         if own_vram_growth_mib:
             verdict = judge_gaps(verdict, samples, own_vram_growth_mib)
             rejudged["own_vram_growth_mib"] = own_vram_growth_mib
-        return {**verdict, "rejudged": rejudged}
+        return {**_with_load_judgement(verdict, samples), "rejudged": rejudged}
     if attribution is not None:
         return {"admissible": False, "violations": [{"kind": "no-samples", "detail": "--attribution needs samples"}],
                 "rejudged": {**source, "from": "nothing (no samples for --attribution)", "attribution": attribution}}
@@ -3685,7 +3685,18 @@ def rejudge_window(directory: Path, samples_path: Path | None = None, attributio
     verdict = judge_gaps(dict(stored), None, own_vram_growth_mib)
     if own_vram_growth_mib:
         source["own_vram_growth_mib"] = own_vram_growth_mib
-    return {**verdict, "rejudged": {**source, "from": "verdict.json (samples not kept)"}}
+    return {**_with_load_judgement(verdict, None), "rejudged": {**source, "from": "verdict.json (samples not kept)"}}
+
+
+def _with_load_judgement(verdict: dict, samples: list[dict] | None) -> dict:
+    """A load window's verdict with its LOAD_WINDOW_RULE judgement beside it (load_window_judgement: admissible,
+    tolerable with its gaps, or not-admissible). A load window is never admissible by SAMPLER_GAP_RULE, which
+    judges measurement windows; a gap-only load window is tolerable instead, and readers of rejudge --window took
+    its "admissible": false for a void (dsv41-mi355-dep8-rebuild-on-main r3-final, r3-final2). A measurement
+    window's verdict is returned unchanged."""
+    if not verdict.get("load_window"):
+        return verdict
+    return {**verdict, "load_window_judgement": load_window_judgement(verdict, samples)}
 
 
 JOB_CONFIG_HEADER = "# config: "  # manage_server.py JOB's header: "# config: <path> sha256 <hex>"
@@ -3940,8 +3951,9 @@ def rejudge_point(
 
 def window_summary(directory: Path, own_vram_growth_mib: float = 0.0) -> dict:
     """rejudge_window of one recorded window, summarized beside its stored verdict: admissibility, violation kinds
-    and own KFD PIDs (the attribution) of each, and the sampler-gap rule's judgement of the re-derived one
-    (``own_vram_growth_mib``: with sampler_gap_rule's option)."""
+    and own KFD PIDs (the attribution) of each, the sampler-gap rule's judgement of the re-derived one
+    (``own_vram_growth_mib``: with sampler_gap_rule's option) and, for a load window, its LOAD_WINDOW_RULE status
+    (load_window_status: admissible, tolerable or not-admissible; None for any other window)."""
     directory = Path(directory)
     verdict = rejudge_window(directory, own_vram_growth_mib=own_vram_growth_mib)
     stored_path = directory / "verdict.json"
@@ -3952,6 +3964,8 @@ def window_summary(directory: Path, own_vram_growth_mib: float = 0.0) -> dict:
         "violation_kinds": _violation_kinds(verdict),
         "own_kfd_pids": (verdict.get("own") or {}).get("kfd_pids"),
         "gap_rule_tolerated": (verdict.get("gap_rule") or {}).get("tolerated"),
+        # A load window is judged by LOAD_WINDOW_RULE, not SAMPLER_GAP_RULE: admissible, tolerable or not-admissible.
+        "load_window_status": (verdict.get("load_window_judgement") or {}).get("status"),
         "rejudged_from": (verdict.get("rejudged") or {}).get("from"),
         "stored": {
             "admissible": stored.get("admissible"),
@@ -3988,8 +4002,10 @@ def _rejudge_main(argv: list[str]) -> int:
     parser.add_argument("--window", type=Path, action="append", default=[],
                         help="any recorded window directory (a load, measurement or snapshot window; repeatable): "
                         "one JSON object each, its verdict re-derived by rejudge_window beside the stored one's "
-                        "admissibility and violation kinds and the own KFD PIDs of each; exit 3 when one is not "
-                        "admissible (toolkit port addition)")
+                        "admissibility and violation kinds and the own KFD PIDs of each, and a load window's "
+                        "LOAD_WINDOW_RULE status (load_window_status: a gap-only load window with no foreign process "
+                        "is tolerable, never admissible by the sampler-gap rule, which judges measurement windows); "
+                        "exit 3 when one is not admissible (toolkit port addition)")
     parser.add_argument("--measure", action="append", default=None,
                         help="measure NAME (default: every measure/NAME/admission of the point; repeatable)")
     parser.add_argument("--samples", action="append", default=[], metavar="NAME=FILE",

@@ -70,6 +70,20 @@ class LoadWindowRuleTest(unittest.TestCase):
             sample["kfd"][pid] = {"1": {"cu_occupancy": 0, "queues": 1, "sdma_us": 5, "vram": vram}}
         return samples
 
+    def test_rejudge_of_a_load_window_gives_its_load_window_status(self) -> None:
+        """dsv41-mi355-dep8-rebuild-on-main r3-final and r3-final2 read rejudge --window's admissible false and
+        gap_rule_tolerated null for a gap-only load window as a void; its LOAD_WINDOW_RULE status is beside them."""
+        verdict = self.g.rejudge_window(FIXTURE)
+        self.assertFalse(verdict["admissible"])
+        self.assertEqual(verdict["load_window_judgement"]["status"], "tolerable")
+        summary = self.g.window_summary(FIXTURE)
+        self.assertFalse(summary["admissible"])
+        self.assertIsNone(summary["gap_rule_tolerated"])
+        self.assertEqual(summary["load_window_status"], "tolerable")
+        # A measurement window's verdict carries no load-window judgement.
+        measured = self.g._with_load_judgement(self.measurement_verdict(self.samples), self.samples)
+        self.assertNotIn("load_window_judgement", measured)
+
     def test_gap_only_load_window_is_tolerable_with_its_gaps(self) -> None:
         verdict = self.load_verdict()
         self.assertFalse(verdict["admissible"])
