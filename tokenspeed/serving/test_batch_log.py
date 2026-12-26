@@ -3261,6 +3261,31 @@ def test_rebalance_table_reads_the_logged_cost_beside_the_round_excess() -> None
     assert "busiest rank received" not in batch_log.rebalance_markdown(plain)
 
 
+def test_rebalance_cost_lines_after_another_ranks_applied_copy_stay_in_their_rebalance() -> None:
+    """The ranks write their lines at their own pace: in r3-place's l2 log rank 1's 'applied' copy came before other
+    ranks' cost lines of the same rebalance, and each such line closed the group, so `rebalance` summed "135
+    rebalances" for 29, split a chunk's ranks over several logged rows and took a rebalance's interval from a group
+    with no window (its share k times too small). Here rebalance 1's last chunk_cost and chunk_balance lines follow its
+    first 'applied' copy: still two rebalances, each chunk one row of both ranks, the interval 1,000 forwards."""
+    stalls = {101: 5.0, 120: 2.0, 121: 30.0, 122: 20.0, 251: 0.0, 270: 0.0, 271: 40.0, 272: 10.0}
+    lines = _in_utc(lambda: log_fixtures.rebalance_log(T, rebalances=((100, 101, 120, 1000), (250, 251, 270, 2000)),
+                                                       stalls=stalls, cost_lines=True))
+    events = _in_utc(lambda: [batch_log.parse_rebalance_line(x) for x in lines])
+    first_applied = next(i for i, e in enumerate(events) if e and e["event"] == "applied")
+    late = [i for i, e in enumerate(events[:first_applied])
+            if e and e["event"] in ("chunk_cost", "chunk_balance") and e["k"] == 1][-2:]
+    assert len(late) == 2
+    moved = ([x for i, x in enumerate(lines[:first_applied + 1]) if i not in late] + [lines[i] for i in late]
+             + lines[first_applied + 1:])
+    res = _in_utc(lambda: batch_log.rebalance_table(moved, layers_per_chunk=2))
+    reference = _in_utc(lambda: batch_log.rebalance_table(lines, layers_per_chunk=2))
+    assert [r["k"] for r in res["rebalances"]] == [1, 2]
+    assert [c["ranks"] for r in res["rebalances"] for c in r["logged"]["target"]["chunks"]] == [2, 2, 2, 2]
+    assert [r["interval_forwards"] for r in res["rebalances"]] == [1000, 1000]
+    assert batch_log.rebalance_markdown(res) == batch_log.rebalance_markdown(reference)
+    assert "Summed cost of 2 rebalances:" in batch_log.rebalance_markdown(res)
+
+
 def test_rebalance_mode_cli_and_a_log_without_rebalances(tmp_path) -> None:
     log = tmp_path / "server.log"
     log.write_text("".join(_in_utc(_rebalance_fixture)))
