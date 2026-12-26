@@ -1043,3 +1043,9 @@ def test_drive_forms_a_gated_mixed_kind_with_prefill_gate_and_auto_inflight(tmp_
     res = json.loads((out / "proxy.json").read_text())["kinds"]["mix"]
     assert res["prefill_gate"] is True and res["gate_held_rounds"] > res["rounds"], res
     assert res["min_matched_rounds_per_rank"] >= 5 and res["matched_fraction"] > 0.8, res
+
+
+def test_the_route_phase_probes_well_past_the_counts_starts_needed() -> None:
+    """r2c-screens-s2: pr5-b's route phase stopped at the old 64 probes with 7 ranks of 8 and lost its start; the
+    reference starts needed 14 to 43."""
+    assert step_proxy.ROUTE_MAX_PROBES >= 4 * 64

@@ -1528,6 +1528,12 @@ def render_result(res):
     return "\n".join(lines)
 
 
+# The route phase stops at the first probe that gives the last rank its ID; this bounds only a failure. Starts of the
+# reference configuration needed 14 to 43 probes, and pr5-b's found 7 ranks of 8 in 64 and lost a 697 s start, its
+# rerun 8 in 28 (dsv41-mi355-dep8-rebuild-on-main r2c-screens-s2): 64 sat inside that spread.
+ROUTE_MAX_PROBES = 256
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="mode", required=True)
@@ -1581,7 +1587,8 @@ def main(argv=None):
                     help="tokens a block of an agentx prompt (AIPerf's weka default_block_size)")
     dr.add_argument("--context-tol", type=float, default=0.10)
     dr.add_argument("--peer-tol-ms", type=float, default=TOLERANCES["peer_tol_ms"])
-    dr.add_argument("--max-probes", type=int, default=64)
+    dr.add_argument("--max-probes", type=int, default=ROUTE_MAX_PROBES,
+                    help=f"route phase: probe requests sent until every rank has an ID (default {ROUTE_MAX_PROBES})")
     dr.add_argument("--fill-parallel", type=int, default=4, help="fill requests in flight per rank")
     dr.add_argument("--max-tokens", type=int, default=65536, help="max_tokens of a held decode request")
     dr.add_argument("--stream-inflight", type=inflight_arg, default=4, metavar="N|auto",
