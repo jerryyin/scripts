@@ -1291,6 +1291,114 @@ def test_mxfp8_large_compiles_on_the_tree_given(tmp_path):
     assert "mfma_op=v_mfma_scale_f32_16x16x128_f8f6f4" in done.stdout
 
 
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its MXFP8 "
+                    "large-tile GEMM")
+def test_mxfp8_large_config_holds_outside_the_dep8_tables_on_the_tree_given(tmp_path):
+    """--kernel mxfp8_large --config 128,256,1 at 32,768 rows of the shared expert's gate_up (4608 x 5120) on the
+    tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: rows where the DEP8 table runs main's tile with
+    its launch options (LAUNCH, not TABLES) still compile the requested 128x256 tile (r2-n1 got config=256,256,1,
+    grid=2304, exit 0 there, the 128x256 tile only with TOKENSPEED_DSV41_MXFP8_DEP8=1)."""
+    tree = Path(SELECTED_TREE).resolve()
+    if "def _native_launch_config" not in (tree / pcc.TREE_FILES["mxfp8_large"][0]).read_text():
+        pytest.skip(f"{tree}'s mm.py has no _native_launch_config: --kernel mxfp8_large takes no --config there")
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile",
+                           "--ts-src", str(tree), "--kernel", "mxfp8_large", "--mnk", "32768,4608,5120",
+                           "--config", "128,256,1", "--asm-out", str(tmp_path / "large.s")],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert " config=128,256,1 waves=2x4 scale_mode=async grid=4608 reduce=False " in done.stdout
+
+
+FAKE_MM = """\
+from collections import namedtuple
+
+import torch
+
+from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import dep8_regions
+
+_NativeLaunchConfig = namedtuple("_NativeLaunchConfig", "block_m block_n splits")
+_NATIVE_TUNED_CONFIGS = {}
+gluon_mm_mxfp8_gfx950 = None
+gluon_mm_mxfp8_reduce_gfx950 = None
+IGNORE_TABLE = False
+
+
+def growing_stream_scratch(key, numel, dtype, device):
+    raise AssertionError("the tool replaces the scratch")
+
+
+def _native_launch_config(m, n, k):
+    ranges = _NATIVE_TUNED_CONFIGS.get((n, k), ()) if dep8_regions.uses_tables(n, k, m) else ()
+    for first, last, config in ranges:
+        if first <= m <= last and not IGNORE_TABLE:
+            return config
+    return _NativeLaunchConfig(256, 256, 1)
+
+
+def launch_gluon_mm_mxfp8_gfx950(a, b, a_s, b_s, dtype, alpha=None, block_size=None, out=None):
+    assert a.is_cuda  # the tool's CPU tensors pass the device check
+    m, k = a.shape
+    n = b.shape[0]
+    c = _native_launch_config(m, n, k)
+    grid = ((m // c.block_m) * (n // c.block_n) * c.splits,)
+    gluon_mm_mxfp8_gfx950[grid](a, BLOCK_M=c.block_m, BLOCK_N=c.block_n, SPLITS=c.splits, WARPS_M=2, WARPS_N=4,
+                                SCALE_MODE=1)
+"""
+
+FAKE_DEP8_REGIONS = """\
+seen = []
+
+
+def uses_tables(n, k, rows):
+    seen.append((n, k, rows))
+    return rows <= 8192  # the TABLES rows; above them LAUNCH (main's tile)
+"""
+
+
+def test_mxfp8_large_config_is_the_compiled_tile_at_any_row(tmp_path, monkeypatch, capsys):
+    """--config at rows where the tree's mm.py reads _NATIVE_TUNED_CONFIGS only behind dep8_regions.uses_tables
+    (32,768 rows: the DEP8 table's LAUNCH rows) is still the compiled tile: uses_tables is forced for that launch's
+    N, K and M during the call, and the regions' function and the table are restored after. A launcher that still
+    compiles another tile is refused with exit 2 naming both (r2-n1: config=256,256,1 printed with exit 0)."""
+    pytest.importorskip("torch")
+    from types import SimpleNamespace
+    pkg = tmp_path / "tokenspeed_kernel_amd/ops/gfx950/gemm/mxfp8"
+    pkg.mkdir(parents=True)
+    for d in (pkg, *list(pkg.parents)[:4]):
+        (d / "__init__.py").touch()
+    (pkg / "mm.py").write_text(FAKE_MM)
+    (pkg / "dep8_regions.py").write_text(FAKE_DEP8_REGIONS)
+    for m in [m for m in sys.modules if m.split(".")[0] == "tokenspeed_kernel_amd"]:
+        monkeypatch.delitem(sys.modules, m)
+    monkeypatch.syspath_prepend(str(tmp_path))
+
+    class Kernel:
+        def warmup(self, *args, grid, **kwargs):
+            return SimpleNamespace(asm={"amdgcn": ASM_A}, metadata=SimpleNamespace(shared=4096))
+    mm = importlib.import_module("tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.mm")
+    regions = mm.dep8_regions
+    mm.gluon_mm_mxfp8_gfx950 = mm.gluon_mm_mxfp8_reduce_gfx950 = Kernel()
+    uses_tables = regions.uses_tables
+    _, info = pcc._compile_mxfp8_large(32768, 4608, 5120)
+    assert info["config"] == "256,256,1" and info["grid"] == 2304
+    _, info = pcc._compile_mxfp8_large(32768, 4608, 5120, (128, 256, 1))
+    assert info["config"] == "128,256,1" and info["grid"] == 4608
+    assert "uses_tables forced" in capsys.readouterr().err
+    assert regions.uses_tables is uses_tables and mm._NATIVE_TUNED_CONFIGS == {}
+    assert regions.uses_tables(4608, 5120, 32768) is False
+    _, info = pcc._compile_mxfp8_large(4096, 4608, 5120, (128, 128, 1))  # a TABLES row: nothing forced
+    assert info["config"] == "128,128,1" and "uses_tables forced" not in capsys.readouterr().err
+    mm.IGNORE_TABLE = True
+    with pytest.raises(SystemExit) as refused:
+        pcc._compile_mxfp8_large(32768, 4608, 5120, (128, 64, 1))
+    assert refused.value.code == pcc.CONFIG_MISMATCH_EXIT == 2
+    assert ("--config 128,64,1 was not compiled: the tree's launcher compiled config=256,256,1"
+            in capsys.readouterr().err)
+    assert regions.uses_tables is uses_tables and mm._NATIVE_TUNED_CONFIGS == {}
+
+
 def test_route_checks_its_options(tmp_path, capsys):
     """route takes --shape NAME=N,K (K a multiple of 32) and --rows LO-HI, and refuses a tree without mm.py before
     importing anything of it."""
