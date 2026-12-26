@@ -1279,6 +1279,9 @@ def rebalance_table(log_lines, layers_per_chunk=8, slot_bytes=EPLB_SLOT_BYTES, t
                  "s": sum(rounds_lag[i]["ms"] for i in gaps) / 1e3, "in_rebalance_blocks": len(in_blocks),
                  "in_rebalance_blocks_s": sum(rounds_lag[i]["ms"] for i in in_blocks) / 1e3,
                  "outside": [{"round": i, "ms": rounds_lag[i]["ms"]} for i in gaps if i not in in_blocks]}
+    # each gap's excess over the decode-only median, in and outside the rebalances' blocks (r1-books2)
+    host_gaps["excess_s"] = sum(rounds_lag[i]["ms"] - dmed for i in gaps) / 1e3 if gaps else 0.0
+    host_gaps["outside_excess_s"] = sum(x["ms"] - dmed for x in host_gaps["outside"]) / 1e3 if gaps else 0.0
     return {"slot_bytes": slot_bytes, "layers_per_chunk": layers_per_chunk, "rounds": len(rounds),
             "median_round_ms": median_ms, "staging": staging, "rebalances": out,
             "cost_ms": sum(rb["cost_ms"] for rb in out), "net_cost_ms": sum(nets), "net_rebalances": len(nets),
@@ -1296,7 +1299,25 @@ def rebalance_totals(rebalances, window=None, slot_bytes=EPLB_SLOT_BYTES):
         slots.append(model["commit"]["moved_slots"] if model else 0)
     nets = [rb["net_cost_ms"] for rb in rebalances if rb.get("net_cost_ms") is not None]
     span_ms = (window[1] - window[0]) * 1e3 if window is not None else None
-    return {"rebalances": len(rebalances),
+    # the expert balance each plan met and left (r1-books2): the live plan's balance on the window's routes at the
+    # snapshot (observed min / mean of 1 / (busiest over mean) per layer), the committed plan's expected balance, and the
+    # layers the gain gate kept (--eplb-min-balance-gain), medians over the kept rebalances
+    bal = {"snapshot_mean": [], "commit_mean": [], "snapshot_busiest_over_mean": [], "commit_busiest_over_mean": [],
+           "layers_kept": []}
+    for rb in rebalances:
+        model = rb["models"].get("target") or next(iter(rb["models"].values()), None)
+        if not model:
+            continue
+        for key, part, field in (("snapshot_mean", "snapshot", "mean"), ("commit_mean", "commit", "mean"),
+                                 ("snapshot_busiest_over_mean", "snapshot", "busiest_over_mean_of_mean"),
+                                 ("commit_busiest_over_mean", "commit", "busiest_over_mean_of_mean")):
+            v = (model.get(part) or {}).get(field)
+            if v is not None:
+                bal[key].append(v)
+        if model.get("hold"):
+            bal["layers_kept"].append(model["hold"]["kept"])
+    balance = {f"median_{k}": (statistics.median(v) if v else None) for k, v in bal.items()}
+    return {"rebalances": len(rebalances), **balance,
             "first_k": rebalances[0]["k"] if rebalances else None,
             "last_k": rebalances[-1]["k"] if rebalances else None,
             "moved_slots": sum(slots), "moved_gb": sum(slots) * slot_bytes / 1e9,
@@ -1362,12 +1383,21 @@ def rebalance_markdown(res):
                          f"over {t['net_rebalances']} (median {_rb_fmt(t['median_net_cost_ms'], '%.1f')} ms)"
                          + ("" if share is None else
                             f", {100 * share:.3f} % of the {t['window_ms'] / 1e3:.1f} s window") + "."]
+            if t.get("median_snapshot_mean") is not None:
+                rows += ["", "Expert balance, medians over the kept rebalances: the live plan at the snapshot "
+                             f"(observed mean) {_rb_fmt(t['median_snapshot_mean'], '%.4f')}, busiest over mean "
+                             f"{_rb_fmt(t['median_snapshot_busiest_over_mean'], '%.4f')}; the committed plan (expected "
+                             f"mean) {_rb_fmt(t['median_commit_mean'], '%.4f')}, busiest over mean "
+                             f"{_rb_fmt(t['median_commit_busiest_over_mean'], '%.4f')}; layers the gain gate kept "
+                             f"{_rb_fmt(t['median_layers_kept'], '%g')}."]
         g = res.get("host_gaps")
         if g and g["decode_median_ms"] is not None:
             rows += ["", f"Host gaps (decode-only rounds >= {g['factor']:g} x the {g['decode_median_ms']:.1f} ms median): "
                          f"{g['n']} ({g['s']:.2f} s), {g['in_rebalance_blocks']} of them "
                          f"({g['in_rebalance_blocks_s']:.2f} s) in the rebalances' blocks; outside: "
-                         + (", ".join(f"round {x['round']} {x['ms']:.1f} ms" for x in g["outside"]) or "none") + "."]
+                         + (", ".join(f"round {x['round']} {x['ms']:.1f} ms" for x in g["outside"]) or "none")
+                         + (f"; excess over the median {g['excess_s']:.2f} s, outside the blocks "
+                            f"{g['outside_excess_s']:.2f} s" if "excess_s" in g else "") + "."]
     logged = [(rb, name, m) for rb in res["rebalances"] for name, m in (rb.get("logged") or {}).items()]
     if logged:
         rows += ["", "| rebalance | model | chunk | layers | ranks | received | sent | same-GPU | free-riders | written GB "
@@ -10175,10 +10205,190 @@ def books(it, st, ref_itl, rt, this_label, ref_label, steer_fit_labels=(), side_
     closure = {"remainder_ms": pieces["pooled"]["remainder"], "remainder_share_of_gap": pieces["pooled"]["remainder"] / gap_pooled,
                "gap_sd_ms": gap_sd, "within_2sd": (abs(pieces["pooled"]["remainder"]) <= 2 * gap_sd) if gap_sd else None,
                "pooled_sd_ms": sp_ms}
+    scores["even"] = books_even(scores, sp_by, spr)
     return {"rule": BOOKS_RULE, "this": this_label, "ref": ref_label, "reads": read_rows, "rounds": rounds, "equal_work": eqw,
             "pieces": pieces, "priced": priced, "closure": closure, "ref_model": ref_model, "this_model": this_model,
             "p90_model": p90m, "scores": scores, "spreads": spr, "spread_by_engine": sp_by,
             "steer_fit": fit, "steer_base": {"open": base_o, "closed": base_c}}
+
+
+BOOKS_EVEN_RULE = (
+    "even (standing orders, The end state): a score is even when TokenSpeed's is at least the reference's less twice "
+    "the larger of the two engines' measured spreads for that score; the bar = the reference's score x (1 - 2 x "
+    "max(ts, vllm)), each the largest relative sd of the --spread groups tagged with that engine (the verdict's bar); "
+    "each group tagged context gives a labelled alternative bar, the reference's score x (1 - 2 x max(ts, that "
+    "group)), never the verdict; for each score the bar's fraction of the reference (the even rung as a ratio), this "
+    "run's score over the bar and whether it is met")
+
+
+def books_even(scores, sp_by, spreads):
+    """BOOKS_EVEN_RULE: the even bars of total throughput and P90 interactivity from the books' scores and spreads."""
+    out = []
+    for key, metric in (("total", "total tok/s/GPU"), ("p90", "P90 interactivity tok/s/user")):
+        ref = scores["ref_total"] if key == "total" else scores["p90"]["ref"]
+        this = ([(x["basis"], x["this_total"]) for x in scores["total"]] if key == "total"
+                else [("measured", scores["p90"]["this"])])
+        ts = sp_by.get("ts", {}).get(metric)
+        bases = []
+        cands = [(eng, sp_by[eng][metric]) for eng in ("ts", "vllm") if metric in sp_by.get(eng, {})]
+        if cands:
+            eng, (sd, grp) = max(cands, key=lambda c: c[1][0])
+            bases.append({"basis": "verdict", "engine": eng, "group": grp, "sd_rel": sd})
+        for row in spreads:
+            if row["engine"] == "context" and metric in row:
+                sd, eng, grp = row[metric], "context", row["name"]
+                if ts and ts[0] > sd:
+                    sd, eng, grp = ts[0], "ts", ts[1]
+                bases.append({"basis": "context: " + row["name"], "engine": eng, "group": grp, "sd_rel": sd})
+        for bs in bases:
+            bar = ref * (1 - 2 * bs["sd_rel"])
+            out.append({**bs, "score": key, "ref": ref, "bar": bar, "bar_over_ref": bar / ref,
+                        "this": [{"basis": nm, "value": v, "over_bar": v / bar, "met": v >= bar} for nm, v in this]})
+    return {"rule": BOOKS_EVEN_RULE, "bars": out}
+
+
+BOOKS_AGAINST_RULE = (
+    "books --against (what changed since an earlier run's books): the same rows of the per-round table, the pieces a "
+    "pass and the gap's pieces of this run's books and of the earlier books, side by side with their difference; "
+    "each piece is booked to the kind of engine round it acts on (a and d decode-only: a part at equal work and the "
+    "busiest GPU's wait; b, c_prompt_work_a_round and d prompt-carrying: a part, its load and the busiest GPU's wait; "
+    "c_cadence the cadence; e host gaps and time outside rounds; f load and identity terms of the closed loop); "
+    "against the same reference the pieces' differences add up to the measured difference of pooled ms per output "
+    "token and of ITL p90 exactly; each pooled difference is priced in total tok/s/GPU as the STEER_RULE closed loop "
+    "of this run's books at this run's pooled ms less it (the ratio this run would read without that change), and "
+    "each ITL p90 difference in P90 interactivity as p90 / (p90 - difference)")
+BOOKS_PIECE_KIND = {
+    "a_decode_only_equal_work": "decode-only: part at equal work",
+    "b_prompt_carrying_equal_work": "prompt-carrying: part at equal work",
+    "c_cadence_mix_row_share": "cadence: prompt-carrying share of decode rows",
+    "c_cadence_long_gap_share": "cadence: prompt-carrying share of decode rows",
+    "c_prompt_work_a_round": "prompt-carrying: load (prompt work a round)",
+    "d_imbalance_decode_only": "decode-only: wait (busiest GPU's rows)",
+    "d_imbalance_prompt_carrying": "prompt-carrying: wait (busiest GPU's prompt tokens)",
+    "e_host_gaps_and_outside": "host gaps and time outside rounds (wait)",
+    "f_decode_rows_carried": "load: decode rows carried",
+    "f_acceptance": "identity: tokens a step",
+    "f_rests": "remainder: fit rests",
+    "f_client_against_server": "remainder: client against server",
+    "f_band_selection": "load: band selection",
+    "f_tokens_a_chunk_and_offset": "identity: tokens a chunk, offset",
+}
+
+
+def books_against(b, e):
+    """BOOKS_AGAINST_RULE: this books b against an earlier run's books e."""
+    T, E = b["this"], e["this"]
+    rt, re_ = b["rounds"][T], e["rounds"][E]
+
+    def g(r, path):
+        for k in path:
+            if r is None:
+                return None
+            r = r.get(k) if isinstance(r, dict) else None
+        return r
+    paths = [("decode-only: rounds per s", ("decode_only", "per_s")),
+             ("decode-only: ms mean", ("decode_only", "ms", "mean")),
+             ("decode-only: share of window", ("decode_only", "share")),
+             ("decode-only: decode rows a rank", ("decode_only", "rows_rank_mean")),
+             ("decode-only: busiest rank's rows", ("decode_only", "rows_busiest_mean")),
+             ("decode-only: busiest over average", ("decode_only", "rows_busiest_over_avg")),
+             ("prompt-carrying: rounds per s", ("prompt_carrying", "per_s")),
+             ("prompt-carrying: decode-only rounds between", ("prompt_carrying", "decode_only_between_mean")),
+             ("prompt-carrying: s between", ("prompt_carrying", "seconds_between_mean")),
+             ("prompt-carrying: ms mean", ("prompt_carrying", "ms", "mean")),
+             ("prompt-carrying: share of window", ("prompt_carrying", "share")),
+             ("prompt-carrying: prompt tokens summed mean", ("prompt_carrying", "prompt_tokens_sum_mean")),
+             ("prompt-carrying: prompt tokens busiest over average", ("prompt_carrying", "prompt_tokens_busiest_over_avg")),
+             ("prompt-carrying: decode rows busiest over average", ("prompt_carrying", "rows_busiest_over_avg")),
+             ("prompt tokens a second", ("prompt_carrying", "prompt_tokens_per_s")),
+             ("host gaps: excess s", ("host_gaps", "excess_s")),
+             ("time outside rounds s", ("outside_rounds_s",)),
+             ("tokens a step", ("tokens_a_step",)),
+             ("seen: decode-only ms", ("seen", "LD_ms")),
+             ("seen: prompt-carrying ms", ("seen", "LM_ms")),
+             ("seen: prompt-carrying share of rows", ("seen", "mix_row_share")),
+             ("pooled ms rebuilt from rounds", ("rebuilt_pooled_ms",))]
+    rows = []
+    for name, p in paths:
+        a, c = g(rt, p), g(re_, p)
+        rows.append({"row": name, "this": a, "earlier": c, "difference": (a - c) if a is not None and c is not None else None})
+    hg = {}
+    for lab, r in ((T, rt), (E, re_)):
+        hg[lab] = (r["host_gaps"]["excess_s"] / r["window_s"]) if r.get("host_gaps") else None
+    rows.append({"row": "host gaps: excess share of window", "this": hg[T], "earlier": hg[E],
+                 "difference": (hg[T] - hg[E]) if None not in hg.values() else None})
+    per_pass = {}
+    for kind in ("decode", "prompt"):
+        x, y = b["pieces"]["per_pass"][kind], e["pieces"]["per_pass"][kind]
+        per_pass[kind] = {k: {"this": x[k], "earlier": y[k], "difference": x[k] - y[k]}
+                          for k in ("equal_work", "imbalance", "load", "rest", "phi_this", "x_bar_this", "x_max_this")}
+    rtm = _load_request_times_module()
+    sb = b["steer_base"]
+    terms, fit = sb["open"]["terms"], b.get("steer_fit")
+    base_c = sb["closed"]["total"] if sb.get("closed") else None
+    p90 = b["pieces"]["p90"]["this_p90_ms"]
+    pieces = []
+    mapped = {k.replace("c_cadence_mix_row_share", "c_cadence_long_gap_share") for k in b["pieces"]["pooled"]["pieces"]}
+    names = list(b["pieces"]["pooled"]["pieces"]) + [k for k in b["pieces"]["p90"]["pieces"] if k not in mapped]
+    for name in names:
+        pa, pe = b["pieces"]["pooled"]["pieces"].get(name), e["pieces"]["pooled"]["pieces"].get(name)
+        qn = name.replace("c_cadence_mix_row_share", "c_cadence_long_gap_share")
+        qa, qe = b["pieces"]["p90"]["pieces"].get(qn), e["pieces"]["p90"]["pieces"].get(qn)
+        dp = (pa - pe) if pa is not None and pe is not None else None
+        dq = (qa - qe) if qa is not None and qe is not None else None
+        tot = None
+        if dp is not None and fit and base_c:
+            c = rtm.steer_predict(terms["p_ms"] - dp, terms["ttft_s"], fit=fit, gpus=terms["gpus"])
+            tot = c["total"] / base_c
+        pieces.append({"piece": name, "kind": BOOKS_PIECE_KIND.get(name, "-"),
+                       "pooled_this": pa, "pooled_earlier": pe, "pooled_difference": dp, "total_ratio_closed": tot,
+                       "p90_this": qa, "p90_earlier": qe, "p90_difference": dq,
+                       "p90_interactivity_ratio": p90 / (p90 - dq) if dq is not None else None})
+    same_ref = b["ref"] == e["ref"] and abs(b["pieces"]["pooled"]["ref_measured"] - e["pieces"]["pooled"]["ref_measured"]) < 1e-9
+    meas = {"pooled_ms": b["pieces"]["pooled"]["this_measured"] - e["pieces"]["pooled"]["this_measured"],
+            "itl_p90_ms": b["pieces"]["p90"]["this_p90_ms"] - e["pieces"]["p90"]["this_p90_ms"],
+            "pooled_pieces_sum": sum(x["pooled_difference"] for x in pieces if x["pooled_difference"] is not None),
+            "p90_pieces_sum": sum(x["p90_difference"] for x in pieces if x["p90_difference"] is not None)}
+    by_kind = {}
+    for x in pieces:
+        k = x["kind"].split(":")[0]
+        d = by_kind.setdefault(k, {"pooled_difference": 0.0, "p90_difference": 0.0})
+        d["pooled_difference"] += x["pooled_difference"] or 0.0
+        d["p90_difference"] += x["p90_difference"] or 0.0
+    return {"rule": BOOKS_AGAINST_RULE, "this": T, "earlier": E, "ref": b["ref"], "earlier_ref": e["ref"],
+            "same_reference": same_ref, "rows": rows, "per_pass": per_pass, "pieces": pieces, "by_kind": by_kind,
+            "measured": meas}
+
+
+def render_books_against(a):
+    f = lambda v, d=4: "-" if v is None else f"{v:,.{d}f}"  # noqa: E731
+    T, E = a["this"], a["earlier"]
+    m = a["measured"]
+    out = ["", f"## Against {E} (BOOKS_AGAINST_RULE): what changed", "",
+           f"reference {a['ref']} (earlier books: {a['earlier_ref']}; same reference: {a['same_reference']}); "
+           f"pooled ms per output token {m['pooled_ms']:+.4f} measured, pieces' differences {m['pooled_pieces_sum']:+.4f}; "
+           f"ITL p90 ms {m['itl_p90_ms']:+.4f} measured, pieces' differences {m['p90_pieces_sum']:+.4f}", "",
+           f"| row | {T} | {E} | difference |", "|---|---|---|---|"]
+    for r in a["rows"]:
+        d = "-" if r["difference"] is None else f"{r['difference']:+,.4f}"
+        out.append(f"| {r['row']} | {f(r['this'])} | {f(r['earlier'])} | {d} |")
+    out += ["", f"| kind (busiest-rank pieces a pass, ms) | {T} equal work / imbalance / load / rest | {E} | difference |",
+            "|---|---|---|---|"]
+    for kind, v in a["per_pass"].items():
+        q = lambda w: " / ".join(f"{v[k][w]:+.3f}" for k in ("equal_work", "imbalance", "load", "rest"))  # noqa: E731
+        out.append(f"| {kind} | {q('this')} | {q('earlier')} | {q('difference')} |")
+    out += ["", f"| piece | kind of round | pooled ms {T} / {E} / difference | total x without the difference (closed loop) | "
+            f"ITL p90 ms {T} / {E} / difference | P90 interactivity x without the difference |", "|---|---|---|---|---|---|"]
+    for x in a["pieces"]:
+        out.append(f"| {x['piece']} | {x['kind']} | {f(x['pooled_this'])} / {f(x['pooled_earlier'])} / "
+                   + ("-" if x["pooled_difference"] is None else f"{x['pooled_difference']:+.4f}")
+                   + f" | {f(x['total_ratio_closed'])} | {f(x['p90_this'])} / {f(x['p90_earlier'])} / "
+                   + ("-" if x["p90_difference"] is None else f"{x['p90_difference']:+.4f}")
+                   + f" | {f(x['p90_interactivity_ratio'])} |")
+    out += ["", "| kind | pooled ms difference | ITL p90 ms difference |", "|---|---|---|"]
+    for k, v in a["by_kind"].items():
+        out.append(f"| {k} | {v['pooled_difference']:+.4f} | {v['p90_difference']:+.4f} |")
+    return "\n".join(out)
 
 
 def render_books(b):
@@ -10288,6 +10498,18 @@ def render_books(b):
         out.append(f"| total tok/s/GPU | {x['basis']} | {x['this_total']:,.1f} | {sc['ref_total']:,.1f} | {x['ratio']:.4f} | {', '.join(str(r) for r in x['rungs_met']) or 'none'} |")
     out.append(f"| P90 interactivity | {T} against {R} | {sc['p90']['this']:.3f} | {sc['p90']['ref']:.3f} | {sc['p90']['ratio']:.4f} | {', '.join(str(r) for r in sc['p90']['rungs_met']) or 'none'} |")
     out.append(f"| pooled ms per output token | reference over this | {sc['pooled']['this']:.4f} | {sc['pooled']['ref']:.4f} | {sc['pooled']['ref_over_this']:.4f} | - |")
+    ev = (sc.get("even") or {}).get("bars")
+    if ev:
+        out += ["", "Even (BOOKS_EVEN_RULE): the reference less twice the larger spread", "",
+                "| score | bar basis | spread (engine, group) | reference | bar (fraction of the reference) | this over the bar: met |",
+                "|---|---|---|---|---|---|"]
+        for x in ev:
+            out.append(f"| {x['score']} | {x['basis']} | {100 * x['sd_rel']:.3f} % ({x['engine']}, {x['group']}) | {x['ref']:,.3f} | "
+                       f"{x['bar']:,.3f} ({x['bar_over_ref']:.4f}) | "
+                       + "; ".join(f"{t['basis']} {t['value']:,.3f}: {t['over_bar']:.4f} {'met' if t['met'] else 'not met'}"
+                                   for t in x["this"]) + " |")
+    if b.get("against"):
+        out.append(render_books_against(b["against"]))
     return "\n".join(out)
 
 
@@ -10315,6 +10537,8 @@ def books_main(argv):
     ap.add_argument("--min-passes", type=int, default=30)
     ap.add_argument("--read", action="append", default=[], metavar="LABEL",
                     help="a request_times label to tabulate in the reads table (default: both runs; repeatable)")
+    ap.add_argument("--against", metavar="BOOKS_JSON", help="an earlier run's books --out-json (same reference): what "
+                    "changed, row by row and piece by piece, each piece booked to its kind of round (BOOKS_AGAINST_RULE)")
     ap.add_argument("--out-json")
     a = ap.parse_args(argv)
     tl, tp = a.ts.split("=", 1)
@@ -10332,6 +10556,9 @@ def books_main(argv):
     res = books(json.load(open(tp)), json.load(open(rp)), json.load(open(a.ref_itl)), json.load(open(a.request_times)),
                 tl, rl, [x for x in a.steer_fit.split(",") if x], sh, not a.hour,
                 tuple(float(x) for x in a.rungs.split(",")), spr, a.min_passes, a.read)
+    if a.against:
+        with open(a.against) as fh:
+            res["against"] = books_against(res, json.load(fh))
     print(render_books(res))
     if a.out_json:
         with open(a.out_json, "w") as fh:
