@@ -346,7 +346,8 @@ if __name__ == "__main__":
 
 def test_own_kfd_all_counts_a_server_whose_drm_vram_exceeds_the_device() -> None:
     """A rank that maps peer GPUs' memory (an Iris heap) reads DRM VRAM above the device, so the DRM match finds no
-    own KFD process and its evictions read 0; --own-kfd all takes every sampled KFD process as the server's."""
+    own KFD process and its evictions are refused (EVICTION_REFUSAL_RULE; they read 0 before it); --own-kfd all takes
+    every sampled KFD process as the server's."""
     T = 1_800_000_000.0
     samples = []
     for k in range(6):
@@ -368,7 +369,8 @@ def test_own_kfd_all_counts_a_server_whose_drm_vram_exceeds_the_device() -> None
             res[mode] = json.loads(out.read_text())
     assert res["drm-vram"]["own_kfd_mode"] == "drm-vram" and res["all"]["own_kfd_mode"] == "all"
     by = lambda r: r["windows"][0]["evictions"]["summary"]["ms_by_class"]
-    assert sum(sum(c.values()) for c in by(res["drm-vram"]).values()) == 0
+    assert "summary" not in res["drm-vram"]["windows"][0]["evictions"]
+    assert "no own KFD process" in res["drm-vram"]["windows"][0]["evictions"]["refused"]
     assert by(res["all"])["3"]["co-evicted"] == 250 and by(res["all"])["0"]["co-evicted"] == 0
 
 
@@ -430,3 +432,79 @@ def test_own_kfd_placement_takes_the_ranks_and_lists_the_satellites_apart() -> N
             else:
                 raise AssertionError("no window.json was accepted")
         assert "no window.json" in err.getvalue()
+
+
+def _iris_samples(T):
+    """Six samples of an 8-GPU server whose ranks' DRM VRAM (477 GiB) exceeds the device, as a TokenSpeed DEP8 server's
+    (r1-matched: the DRM match finds none); GPUs 3-7 evicted 250 ms each in the fourth sample."""
+    out = []
+    for k in range(6):
+        s = _ev_sample(T + 0.5 * k, [0, 0, 0] + [250 if k >= 3 else 0] * 5, [270.0] * 8)
+        for o in s["own"].values():
+            o["drm_vram"] = 477 << 30
+        out.append(s)
+    return out
+
+
+def test_own_kfd_auto_is_the_default_and_reads_a_dep8_server() -> None:
+    """--own-kfd auto (the default, OWN_KFD_AUTO_RULE): a samples file without window.json takes every KFD process
+    (all), so the DEP8 server's ranks the DRM match misses are its own and their evictions are read; a file with its
+    window.json takes placement attribution (the ATOM window's 8 ranks, its 17 satellites apart), the same as
+    --own-kfd placement; own_kfd_auto names each file's way."""
+    T = 1_800_000_000.0
+    samples = _iris_samples(T)
+    with tempfile.TemporaryDirectory() as d:
+        sj = Path(d) / "samples.jsonl"
+        sj.write_text("".join(json.dumps(s) + "\n" for s in samples))
+        out = Path(d) / "auto.json"
+        with redirect_stdout(io.StringIO()):
+            assert ga.main(["--samples", str(sj), "--out-json", str(out), "--window", f"w={ts(T)},{ts(T + 2.5)}",
+                            "--margin", "0", "--eviction-timeline", "60", "--vram-full-gib", "287.48"]) == 0
+        res = json.loads(out.read_text())
+        assert res["own_kfd_mode"] == "auto" and res["own_kfd_auto"] == {str(sj): "all"}
+        assert res["own_kfd_pids"] == sorted(str(100 + g) for g in range(8)) and res["own_kfd_satellites"] == []
+        assert "unobserved" not in res["observed"]["per_gpu"].values()
+        ev = res["windows"][0]["evictions"]["summary"]["ms_by_class"]
+        assert ev["3"]["co-evicted"] == 250 and ev["0"]["co-evicted"] == 0
+        # with window.json beside it: placement attribution, as --own-kfd placement
+        atom = str(ATOM_WINDOW / "samples.jsonl.gz")
+        ranks, satellites = ga.placement_own_kfd([atom])
+        span = ",".join(x["utc"] for x in (lambda xs: (xs[0], xs[-1]))(ga.load_samples([atom])))
+        got = {}
+        for mode in ("auto", "placement"):
+            o = Path(d) / f"atom-{mode}.json"
+            argv = ["--samples", atom, "--out-json", str(o), "--window", f"w={span}", "--margin", "0"]
+            with redirect_stdout(io.StringIO()):
+                ga.main(argv + ([] if mode == "auto" else ["--own-kfd", mode]))
+            got[mode] = json.loads(o.read_text())
+        assert got["auto"]["own_kfd_auto"] == {atom: "placement"} and set(got["auto"]["own_kfd_pids"]) == ranks
+        assert set(got["auto"]["own_kfd_satellites"]) == satellites
+        assert got["auto"]["windows"] == got["placement"]["windows"]
+        assert got["auto"]["observed"] == got["placement"]["observed"]
+
+
+def test_evictions_are_refused_for_a_window_with_no_own_process() -> None:
+    """EVICTION_REFUSAL_RULE: a window none of whose samples holds an own KFD process (drm-vram on the DEP8 server; under
+    auto, a window outside the samples) gets evictions {refused, own_kfd_mode} and a REFUSED line, not zeros, stderr
+    names it, the other windows are read and the exit status is 0."""
+    T = 1_800_000_000.0
+    with tempfile.TemporaryDirectory() as d:
+        sj = Path(d) / "samples.jsonl"
+        sj.write_text("".join(json.dumps(s) + "\n" for s in _iris_samples(T)))
+        for mode, refused in (("drm-vram", {"in", "after"}), ("auto", {"after"})):
+            out = Path(d) / f"{mode}.json"
+            buf, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(buf), contextlib.redirect_stderr(err):
+                assert ga.main(["--samples", str(sj), "--out-json", str(out), "--window", f"in={ts(T)},{ts(T + 2.5)}",
+                                "--window", f"after={ts(T + 60)},{ts(T + 70)}", "--margin", "0",
+                                "--eviction-timeline", "60", "--own-kfd", mode]) == 0
+            res = json.loads(out.read_text())
+            ws = {w["label"]: w["evictions"] for w in res["windows"]}
+            assert {k for k, v in ws.items() if "refused" in v} == refused, (mode, ws)
+            for k in refused:
+                assert ws[k]["own_kfd_mode"] == mode and "summary" not in ws[k]
+                assert f"{k} evictions REFUSED: --own-kfd {mode} attributed no own KFD process" in buf.getvalue()
+            assert f"evictions refused for window(s) {', '.join(w for w in ('in', 'after') if w in refused)}" \
+                in err.getvalue()
+            if mode == "auto":
+                assert sum(ws["in"]["summary"]["ms_by_class"]["7"].values()) == 250
