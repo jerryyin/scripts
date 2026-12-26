@@ -453,7 +453,18 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   with their covariance with the rows and with the seconds since the previous extend pass, and the extend passes
   binned by the largest rank's and the summed prompt tokens and by rows; `batch_log.py carried-compare --a JSON...
   --b JSON... [--fit-from LO] [--show]` sets two engines' hours side by side per bin with the run-to-run sd, the
-  excess at either side's distribution and a line of the difference (`CARRIED_COMPARE_RULE`). With `--carried-view`,
+  excess at either side's distribution and a line of the difference (`CARRIED_COMPARE_RULE`). The view also bins the
+  decode-only passes by summed and by the busiest rank's rows (`decode_bins`). `batch_log.py books --ts LABEL=ITL_JSON
+  --ref LABEL=STEPS_JSON --ref-itl ITL_JSON --request-times RT_JSON [--steer-fit ...] [--side-hour NAME=SIDES:HOURS]
+  [--spread NAME=ENGINE:A,B] [--read LABEL] [--hour] [--out-json F]` (`BOOKS_RULE`) sets a TokenSpeed run (`itl-budget
+  --timeline --carried-view --aiperf --band --chunk-split --step-split --step-split-model both`) beside vLLM's
+  (`vllm-steps --dp-steps --carried-view --acceptance`): the per-round table of both engines, each kind of round at
+  equal work by fits (with their standard errors) and by bins, the gap's pieces (decode-only and prompt-carrying at
+  equal work, cadence and prompt work a round, busiest-GPU imbalance, host gaps, load, acceptance, rests and client
+  against server) in pooled ms per output token and ITL p90 ms adding up to the measured gaps, priced in total
+  tok/s/GPU by `request_times.py`'s `STEER_RULE` and in P90 interactivity, the reference's model from its rounds,
+  the P90 model from the rounds and the band's selection, the spreads and the gap in each score against the rungs;
+  tests in `test_batch_log.py`. With `--carried-view`,
   `--hold-replay LABEL=MS[@FLOOR]` (repeatable; `--hold-mix-slope US[,US...] --acceptance K [--hold-floor 14] [--hold-cap
   262144]`) replays the recorded Mix intervals under TokenSpeed's prefill-delay gate held in time
   (`--prefill-hold-ms`) against the count gate (`hold_replay`, `HOLD_REPLAY_RULE`, first order: each interval's

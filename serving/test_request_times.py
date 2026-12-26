@@ -377,3 +377,40 @@ def test_throughput_split_factors_multiply_to_the_ratio(tmp_path) -> None:
     assert "== throughput split (THROUGHPUT_SPLIT_RULE, client basis): B / A" in txt
     bad = subprocess.run(TOOL + ["--throughput-split", "A,C", f"A={F}", f"B={pb}"], capture_output=True, text=True)
     assert bad.returncode == 2
+
+
+def _steer_rec(label, p, ttft, cycle, gpus=8):
+    """A summarize record whose workload terms are lines in the cycle (STEER_RULE's closed loop is then exact)."""
+    busy, pause, dtok, ptok = 1000.0 + 5.0 * cycle, 19.0 + 0.02 * cycle, 1100.0 - 3.0 * cycle, 160000.0 - 800.0 * cycle
+    rps = busy / cycle
+    rec = {"label": label, "num_gpus": gpus, "requests_per_s": rps,
+           "throughput_terms": {"pooled_ms_per_token": p, "ttft_part_s": ttft, "decode_tokens_per_request": dtok,
+                                "input_tokens_mean": ptok, "output_tokens_mean": dtok + 1.0},
+           "session_rule": {"busy_sessions": busy, "pause_per_request_s": pause, "cycle_s": cycle}}
+    rec["total_tput_per_gpu"] = rps * (ptok + dtok + 1.0) / gpus
+    return rec
+
+
+def test_steer_open_and_closed_loop() -> None:
+    # cycles consistent with each record's own p and TTFT: c = t + p N(c) / 1000 + z(c), solved here
+    def rec(label, p, t):
+        c = 40.0
+        for _ in range(200):
+            c = t + p * (1100.0 - 3.0 * c) / 1e3 + 19.0 + 0.02 * c
+        return _steer_rec(label, p, t, c)
+    recs = {r["label"]: r for r in (rec("a", 11.6, 3.5), rec("b", 18.0, 3.0), rec("c", 18.5, 3.2), rec("d", 19.0, 3.6))}
+    st = request_times.steer(recs, [("a", "a"), ("a", "b"), ("b", "a")], ["a", "b", "c", "d"],
+                             [("b", [("x", 1.0)])])
+    self_open = st["pairs"][0]["open"]
+    assert abs(self_open["error"]) < 1e-12
+    for row in st["pairs"]:
+        assert abs(row["closed"]["error"]) < 1e-9 and abs(row["closed_loo"]["error"]) < 1e-9
+    assert st["pairs"][1]["open"]["error"] != 0.0
+    pr = st["prices"][0]
+    t = request_times.steer_terms(recs["b"])
+    c2 = t["ttft_s"] + (t["p_ms"] - 1.0) * t["decode_tokens"] / 1e3 + t["pause_s"]
+    assert abs(pr["open_ratio"] - t["cycle_s"] / c2) < 1e-12 and pr["closed_ratio"] > pr["open_ratio"] > 1.0
+    fit = request_times.steer_fit([recs[x] for x in ("a", "b", "c", "d")])
+    # a cycle map of slope 1 or more has no fixed point: NaN, not the 200th iterate
+    nofp = request_times.steer_predict(18.0, 3.0, fit=fit | {"pause_s": (fit["pause_s"][0], 1.2)})
+    assert math.isnan(nofp["cycle_s"]) and math.isnan(nofp["total"])

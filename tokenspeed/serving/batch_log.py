@@ -402,6 +402,15 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
        batch_log.py gateway-workers GATEWAY_DIR [--window START,END] [--json | --json-out PATH]
            the gateway's own requests per attention-DP rank worker from its /metrics snapshots (metrics-YYYYmmddTHHMMSSZ.txt), per
            snapshot and interpolated over a window. Definition: serving/README.md.
+       batch_log.py books --ts LABEL=ITL_JSON --ref LABEL=STEPS_JSON --ref-itl ITL_JSON --request-times RT_JSON
+                    [--steer-fit A,B,...] [--side-hour NAME=SIDES:HOURS]... [--hour] [--spread NAME=ENGINE:A,B]...
+                    [--read LABEL]... [--rungs R,...] [--min-passes 30] [--out-json PATH]
+           both engines' rounds side by side (BOOKS_RULE): the per-round table (count, rate, length, work summed, a
+           rank and on the busiest rank, time outside rounds, acceptance), each kind at equal work by fits (with SE)
+           and by bins, the gap's pieces (decode-only and prompt-carrying at equal work, cadence and work a round,
+           busiest-GPU imbalance, host gaps, the rest) in pooled ms per output token and ITL p90 ms, priced in total
+           tok/s/GPU (request_times.py STEER_RULE) and P90 interactivity, the reference's model from its rounds, the
+           P90 model, the spreads and the gap in each score against the rungs.
        batch_log.py startup LOG [--engine tokenspeed|vllm] [--json]
            what a server's startup log says shapes a step, one row per finding with the log line it came from
            (STARTUP_RULES, STARTUP_RULE): TokenSpeed (read up to its first batch line): the decode-graph batch
@@ -5456,12 +5465,19 @@ CARRIED_VIEW_RULE = (
     "passes: the plain and row-weighted means of T, their difference = cov(T, R) / mean(R), Pearson r(T, R), the "
     "seconds since the previous extend pass's start (S) with r(T, S), r(S, R), cov(S, R) / mean(R) and the fit T = c + rate x S, the prompt tokens a "
     "second over the window, and bins of extend passes by Tmax, by T and by R (EDGES) with each bin's passes, rows "
-    "and share of the extend passes' rows, mean and median ms, mean T, Tmax, R and S. carried-compare reads such "
+    "and share of the extend passes' rows, mean and median ms, mean T, Tmax, R and S; and decode_bins: the balance's "
+    "decode-only passes by R and by Rmax (DECODE EDGES, 50 rows and 8 rows wide) with each bin's passes, mean and "
+    "median ms and mean R and Rmax (batch_log.py books' equal work by bins). carried-compare reads such "
     "views of two engines' hours.")
 CARRIED_EDGES = {
     "max_tokens": (0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 32769, 1 << 40),
     "sum_tokens": (0, 40000, 80000, 120000, 160000, 200000, 240000, 280000, 1 << 40),
     "rows": (0, 450, 500, 550, 600, 650, 700, 750, 1 << 30),
+}
+# decode_bins (BOOKS_RULE's equal work by bins): decode-only passes by summed rows and by the largest rank's rows
+DECODE_EDGES = {
+    "sum_rows": tuple(range(0, 1601, 50)) + (1 << 30,),
+    "max_rows": tuple(range(0, 201, 8)) + (1 << 30,),
 }
 
 
@@ -5560,6 +5576,22 @@ def carried_view(passes, span_s, edges=None, fit_max_ms=None, hold=None, decode_
                             "R_mean": br / len(ps), "S_mean": sum(ss) / len(ss) if ss else None})
         bins[key] = rowsout
     out["extend_bins"] = bins
+    # decode_bins: the decode-only passes (the balance's: R > 0, under decode_fit_max_ms) by summed rows (R) and by the
+    # largest rank's rows (Rmax), each bin's passes, mean and median ms and mean R and Rmax (BOOKS_RULE equal work)
+    dbins = {}
+    for key, field in (("sum_rows", "R"), ("max_rows", "Rmax")):
+        e = DECODE_EDGES[key]
+        rowsout = []
+        for lo, hi in zip(e, e[1:]):
+            ps = [p for p in dr if lo <= p[field] < hi]
+            if not ps:
+                continue
+            rowsout.append({"lo": lo, "hi": hi, "passes": len(ps), "ms_mean": sum(p["ms"] for p in ps) / len(ps),
+                            "ms_p50": percentile([p["ms"] for p in ps], .5),
+                            "R_mean": sum(p["R"] for p in ps) / len(ps),
+                            "Rmax_mean": sum(p["Rmax"] for p in ps) / len(ps)})
+        dbins[key] = rowsout
+    out["decode_bins"] = dbins
     if hold:   # one hold_replay, or a list of them (one per extend slope)
         out["hold_replay"] = (hold_replay(passes, fit_max_ms=fit_max_ms, **hold) if isinstance(hold, dict)
                               else [hold_replay(passes, fit_max_ms=fit_max_ms, **h) for h in hold])
@@ -9650,6 +9682,600 @@ def gateway_workers_main(argv):
     return 0
 
 
+# books: both engines' rounds at C=N set side by side, at equal work, priced and summed against the measured gap
+BOOKS_RULE = (
+    "books (batch_log.py books; inferred from measured records, an arithmetic split, not a measurement): one "
+    "TokenSpeed run (an itl-budget --timeline --carried-view --aiperf --band --chunk-split --step-split --step-split-"
+    "model both --out-json against the reference) and the reference vLLM run (vllm-steps --dp-steps --carried-view "
+    "--acceptance --json; its itl-budget --aiperf --band --out-json), with request_times.py --json of both. "
+    "(1) Per kind of engine round (decode-only; prompt-carrying = TokenSpeed's Mix and prefill-only rounds, vLLM's "
+    "prompt DP steps): count, rate, rounds between (TokenSpeed: decode-only passes between extend passes; vLLM: DP "
+    "steps a prompt DP step), seconds between, length mean/p50/p90/p99, seconds and share of the window, decode rows "
+    "and prompt tokens summed over ranks (mean and row-weighted) and a rank (summed / ranks), the busiest rank's "
+    "(mean) and busiest over average; time outside rounds, host gaps, tokens a step (acceptance) and the row-weighted "
+    "lengths a decoding request sees. (2) Equal work: each kind's two round-level fits (on summed work and on the "
+    "busiest rank's work) of each run, read at the reference's row-weighted x, with each fit's standard error there "
+    "(rms sqrt(1/n + (x - mean x)^2 / Sxx), Sxx = R2 / (1 - R2) n rms^2 / b^2) and the difference's (both added in "
+    "quadrature); and bin by bin (decode_bins / extend_bins of the carried views, the reference's passes as weights, "
+    "bins with --min-passes or more on both sides): sum n_ref (median this - median ref) / sum n_ref and the "
+    "reference's passes covered. (3) The pieces, in pooled ms per output token, from step_split's identity P = ((1 - "
+    "s) LD + s LM) / k with the busiest-rank fits (STEP_SPLIT_MAX_RULE): per pass, with f this run's fit on the busiest "
+    "rank's work x_max, phi = x_max / x_bar (x_bar = summed work / ranks), at equal work f(x_max,ref) - f_ref(x_max,ref); "
+    "imbalance f(x_max) - f(phi_ref x_bar) = b (x_max - phi_ref x_bar); load b phi_ref (x_bar - x_bar_ref); each x "
+    "(1 - s) / k (decode-only) or s / k (prompt-carrying). (a) decode-only at equal work; (b) prompt-carrying at "
+    "equal work; (c) cadence and work a prompt-carrying round: the Mix row-share term and the prompt-carrying load; "
+    "(d) the busiest-GPU imbalance, both kinds; (e) host gaps: this run's host-gap excess a token (inside the "
+    "decode-only rest) less the reference's time outside steps a token; (f) other: the decode-only load (more rows "
+    "in flight), acceptance, the fits' rests (less (e)) and each run's client-measured less server-rebuilt; (a)-(f) "
+    "add up to the measured gap exactly, the remainder being (f)'s rests and client-against-server terms. ITL p90: "
+    "the same pieces from BAND_SPLIT_RULE's terms, each pass-level value x the band's weight ((1 - s_b) / k_b, s_b / "
+    "k_b, this run's band), the long-gap share term in (c), band selection, tokens a chunk and band offset in (f). "
+    "Priced: total tok/s/GPU by request_times.py's STEER_RULE at this run (the ratio if the pooled ms per output "
+    "token were lower by the piece; open loop at this run's workload, closed loop with the --steer-fit hours' "
+    "workload), P90 interactivity as 1000 / (ITL p90 - piece) over 1000 / ITL p90. (4) Models: each run's rounds "
+    "(count x length a kind) rebuilt into its window and pooled ms per output token against the measured; the P90 "
+    "model ITL p90 = ((1 - s r_s) LD r_S + s r_s LM r_L) / (k r_k) + offset from the server's row-weighted lengths "
+    "LD, LM, Mix row share s and acceptance k, with the band selection ratios r (the band's over every gap's, chunk_split's pooled terms: short "
+    "and long gap, long-gap share, tokens a chunk) and offset (ITL p90 less the band mean) of the run itself and of the "
+    "other engine, and without selection (r = 1, offset 0). (5) The gap in each score against the rungs: P90 "
+    "interactivity this / reference, total tok/s/GPU this / reference with a side's total moved to an hour by each "
+    "--side-hour estimate (hours' mean total over sides' mean, one build) and by the steering model's closed loop.")
+
+
+def _fit_se(f, x0):
+    """Standard error of a _fit_resid line's mean at x0 (BOOKS_RULE)."""
+    n, b, r2, rms, xm = f.get("n"), f.get("b"), f.get("r2"), f.get("rms"), f.get("x_mean")
+    if not n or b in (None, 0) or r2 is None or rms is None or r2 >= 1 or r2 <= 0:
+        return None
+    sxx = r2 / (1 - r2) * n * rms ** 2 / b ** 2
+    return rms * math.sqrt(1 / n + (x0 - xm) ** 2 / sxx)
+
+
+def _at(f, x):
+    return f["a"] + f["b"] * x
+
+
+def _bins_equal_work(this_bins, ref_bins, min_passes):
+    tb = {(b["lo"], b["hi"]): b for b in this_bins}
+    num = den = cov = tot = 0.0
+    used = []
+    for b in ref_bins:
+        tot += b["passes"]
+        t = tb.get((b["lo"], b["hi"]))
+        if t is None or t["passes"] < min_passes or b["passes"] < min_passes:
+            continue
+        d = t["ms_p50"] - b["ms_p50"]
+        num += b["passes"] * d
+        den += b["passes"]
+        used.append({"lo": b["lo"], "hi": b["hi"], "ref_passes": b["passes"], "this_passes": t["passes"],
+                     "ref_ms_p50": b["ms_p50"], "this_ms_p50": t["ms_p50"], "diff_ms": d})
+    return {"weighted_diff_ms": num / den if den else None, "ref_passes_covered": den / tot if tot else None,
+            "bins": used}
+
+
+def books_rounds_ts(it):
+    """BOOKS_RULE (1) for a TokenSpeed itl-budget --timeline --carried-view result."""
+    tl = it["timeline"]
+    su = tl["summary"]
+    rec = tl["reconciliation"]
+    n = len(su["ranks"])
+    kd, km, kp = su["kinds"]["decode-only"], su["kinds"]["mix"], su["kinds"]["prefill-only"]
+    cv = su["carried_view"]
+    cr = su["carried"]
+    win = su["window_s"]
+    ext_n = km["n"] + kp["n"]
+    ext_s = km["s"] + kp["s"]
+    pt = cr["mix"]
+    dec = cr["decode-only"]
+    ss = (it.get("step_split") or [{}])[0]
+    ld = next((t["this"] for t in ss.get("terms", []) if t["term"] == "decode_only_length"), None)
+    lm = next((t["this"] for t in ss.get("terms", []) if t["term"] == "mix_length"), None)
+    s_rows = next((t["this"] for t in ss.get("terms", []) if t["term"] == "mix_row_share"), None)
+    return {
+        "engine": "tokenspeed", "window_s": win, "ranks": n,
+        "decode_only": {
+            "n": kd["n"], "per_s": kd["per_s"], "ms": {k: kd[k] for k in ("mean", "p50", "p90", "p99")}, "s": kd["s"],
+            "share": kd["share"], "rows_sum_mean": dec["decode_rows_sum"]["mean"],
+            "rows_sum_row_weighted": cv["rows"]["decode-only"]["row_weighted"],
+            "rows_rank_mean": dec["decode_rows_sum"]["mean"] / n, "rows_busiest_mean": cv["balance"]["mean_max_rows"],
+            "rows_busiest_over_avg": cv["balance"]["max_over_mean"],
+            "rows_busiest_row_weighted": dec.get("decode_rows_max_row_weighted")},
+        "prompt_carrying": {
+            "n": ext_n, "mix_n": km["n"], "prefill_only_n": kp["n"], "per_s": ext_n / win,
+            "decode_only_between_mean": su["cadence"]["decode_only_between"]["mean"],
+            "seconds_between_mean": su["cadence"]["seconds_between"]["mean"],
+            "ms": {k: km[k] for k in ("mean", "p50", "p90", "p99")}, "ms_mean_all": 1e3 * ext_s / ext_n, "s": ext_s,
+            "share": ext_s / win, "prompt_tokens_sum_mean": cv["extend"]["tokens_plain_mean"],
+            "prompt_tokens_sum_row_weighted": cv["extend"]["tokens_row_weighted"],
+            "prompt_tokens_rank_mean": cv["extend"]["tokens_plain_mean"] / n,
+            "prompt_tokens_busiest_mean": cv["extend"]["tokens_max_rank_plain_mean"],
+            "prompt_tokens_busiest_over_avg": cv["extend"]["tokens_max_rank_plain_mean"] / (cv["extend"]["tokens_plain_mean"] / n),
+            "prompt_tokens_per_s": cv["extend"]["prompt_tokens_per_s"],
+            "rows_sum_mean": pt["decode_rows_sum"]["mean"], "rows_busiest_mean": pt["decode_rows_max_rank"]["mean"],
+            "rows_busiest_over_avg": pt["decode_rows_max_rank"]["mean"] / (pt["decode_rows_sum"]["mean"] / n)},
+        "outside_rounds_s": su["outside_rounds_s"], "outside_share": su["outside_rounds_s"] / win,
+        "host_gaps": su["host_gaps"], "tokens_a_step": rec["acceptance"], "tokens_a_step_source": rec["acceptance_source"],
+        "seen": {"LD_ms": ld, "LM_ms": lm, "mix_row_share": s_rows},
+        "rebuilt_pooled_ms": rec["predicted_pooled_ms_per_token"], "measured_pooled_ms": rec["measured_pooled_ms_per_token"],
+        "parts_ms_per_token": rec["parts_ms_per_token"], "imbalance_estimate_ms_per_token": rec["imbalance_ms_per_token"]}
+
+
+def books_rounds_vllm(st):
+    """BOOKS_RULE (1) for a vLLM vllm-steps --dp-steps --carried-view --acceptance result."""
+    dp = st["dp_steps"]
+    win = st["seconds"]
+    n = len(st["ranks"])
+    kp, kd = dp["kinds"]["prompt"], dp["kinds"]["decode_only"]
+    cv = dp["carried_view"]
+    rw = dp["row_weighted_dp_steps"]
+    in_steps = sum(dp["kinds"][k]["s"] for k in dp["kinds"])
+    return {
+        "engine": "vllm", "window_s": win, "ranks": n,
+        "decode_only": {
+            "n": kd["steps"], "per_s": kd["per_s"], "ms": {k: kd["max_ms"][k] for k in ("mean", "p50", "p90", "p99")},
+            "s": kd["s"], "share": kd["s"] / win, "rows_sum_mean": kd["sum_decode_rows"]["mean"],
+            "rows_sum_row_weighted": kd["sum_decode_rows_row_weighted"], "rows_rank_mean": kd["sum_decode_rows"]["mean"] / n,
+            "rows_busiest_mean": kd["max_decode_rows"]["mean"], "rows_busiest_over_avg": cv["balance"]["max_over_mean"],
+            "rows_busiest_row_weighted": kd["max_decode_rows_row_weighted"]},
+        "prompt_carrying": {
+            "n": kp["steps"], "per_s": kp["per_s"],
+            "decode_only_between_mean": kd["steps"] / kp["steps"], "seconds_between_mean": cv["extend"]["seconds_between"]["mean"],
+            "ms": {k: kp["max_ms"][k] for k in ("mean", "p50", "p90", "p99")}, "ms_mean_all": kp["max_ms"]["mean"],
+            "s": kp["s"], "share": kp["s"] / win, "prompt_tokens_sum_mean": kp["sum_prompt_tokens"]["mean"],
+            "prompt_tokens_sum_row_weighted": kp["sum_prompt_tokens_row_weighted"],
+            "prompt_tokens_rank_mean": kp["sum_prompt_tokens"]["mean"] / n,
+            "prompt_tokens_busiest_mean": kp["max_prompt_tokens"]["mean"],
+            "prompt_tokens_busiest_over_avg": kp["max_prompt_tokens"]["mean"] / (kp["sum_prompt_tokens"]["mean"] / n),
+            "prompt_tokens_per_s": cv["extend"]["prompt_tokens_per_s"],
+            "rows_sum_mean": kp["sum_decode_rows"]["mean"], "rows_busiest_mean": kp["max_decode_rows"]["mean"],
+            "rows_busiest_over_avg": kp["max_decode_rows"]["mean"] / (kp["sum_decode_rows"]["mean"] / n)},
+        "outside_rounds_s": win - in_steps, "outside_share": (win - in_steps) / win,
+        "host_gaps": None, "tokens_a_step": rw["per_token"]["acceptance"], "tokens_a_step_source": "--acceptance",
+        "seen": {"LD_ms": rw["decode_only"]["ms"], "LM_ms": rw["prompt"]["ms"], "mix_row_share": rw["prompt"]["row_share"]},
+        "rebuilt_pooled_ms": rw["per_token"]["ms_per_token"], "measured_pooled_ms": None,
+        "parts_ms_per_token": {"prompt": rw["per_token"]["prompt_part"], "decode-only": rw["per_token"]["decode_only_part"]},
+        "imbalance_estimate_ms_per_token": None,
+        "counts_x_lengths_s": {"prompt": kp["steps"] * kp["mean_ms"]["mean"] / 1e3,
+                               "decode_only": kd["steps"] * kd["mean_ms"]["mean"] / 1e3,
+                               **({"dummy": dp["kinds"]["idle"]["s"]} if dp["kinds"].get("idle", {}).get("s") else {})}}
+
+
+def books_equal_work(it, st, min_passes=30):
+    """BOOKS_RULE (2): each kind at the reference's row-weighted work, by fits (sum and busiest) and by bins."""
+    tf = it["timeline"]["summary"]["fits"]
+    rf = st["dp_steps"]["fits"]
+    tcv = it["timeline"]["summary"]["carried_view"]
+    rcv = st["dp_steps"]["carried_view"]
+    rk = st["dp_steps"]["kinds"]
+    xs = {("decode", "sum"): (rk["decode_only"]["sum_decode_rows_row_weighted"], "decode_by_sum_rows", "decode_by_sum_rows"),
+          ("decode", "max"): (rk["decode_only"]["max_decode_rows_row_weighted"], "decode_by_max_rows", "decode_by_max_rows"),
+          ("prompt", "sum"): (rk["prompt"]["sum_prompt_tokens_row_weighted"], "extend_by_sum_tokens", "prompt_by_sum_tokens"),
+          ("prompt", "max"): (rk["prompt"]["max_prompt_tokens_row_weighted"], "extend_by_max_tokens", "prompt_by_max_tokens")}
+    out = []
+    for (kind, model), (x, tk, rkey) in xs.items():
+        ft, fr = tf[tk], rf[rkey]
+        yt, yr = _at(ft, x), _at(fr, x)
+        set_, ser = _fit_se(ft, x), _fit_se(fr, x)
+        out.append({"kind": kind, "model": model, "x_ref": x, "this_fit": ft, "ref_fit": fr, "this_at_x_ms": yt,
+                    "ref_at_x_ms": yr, "diff_ms": yt - yr, "this_se_ms": set_, "ref_se_ms": ser,
+                    "diff_se_ms": math.sqrt(set_ ** 2 + ser ** 2) if set_ is not None and ser is not None else None})
+    bins = {"decode_sum_rows": _bins_equal_work(tcv.get("decode_bins", {}).get("sum_rows", []),
+                                                rcv.get("decode_bins", {}).get("sum_rows", []), min_passes),
+            "decode_max_rows": _bins_equal_work(tcv.get("decode_bins", {}).get("max_rows", []),
+                                                rcv.get("decode_bins", {}).get("max_rows", []), min_passes),
+            "prompt_sum_tokens": _bins_equal_work(tcv["extend_bins"]["sum_tokens"], rcv["extend_bins"]["sum_tokens"],
+                                                  min_passes),
+            "prompt_max_tokens": _bins_equal_work(tcv["extend_bins"]["max_tokens"], rcv["extend_bins"]["max_tokens"],
+                                                  min_passes)}
+    return {"fits": out, "bins": bins, "min_passes": min_passes}
+
+
+def books_pieces(it, st, this_rt, ref_rt):
+    """BOOKS_RULE (3): the pieces (a)-(f) in pooled ms per output token and in ms of ITL p90."""
+    ssx = next(x for x in it["step_split_max"])
+    ss = next(x for x in it["step_split"])
+    terms = {t["term"]: t for t in ssx["terms"]}
+    n = len(it["timeline"]["summary"]["ranks"])
+    nr = len(st["ranks"])
+    rk = st["dp_steps"]["kinds"]
+    tcr = it["timeline"]["summary"]["carried"]
+    rec = it["timeline"]["reconciliation"]
+    s, k = terms["mix_row_share"]["this"], rec["acceptance"]
+    w = {"decode": (1 - s) / k, "prompt": s / k}
+    per_pass = {}
+    for kind, tname, xbar_this, xbar_ref in (
+            ("decode", "decode_only_length", terms["decode_only_length"]["x_this"], None),
+            ("prompt", "mix_length", terms["mix_length"]["x_this"], None)):
+        t = terms[tname]
+        b = t["fit_this"][1]
+        xmax_this, xmax_ref = t["x_this"], t["x_ref"]
+        if kind == "decode":
+            xb_this = it["timeline"]["summary"]["carried_view"]["rows"]["decode-only"]["row_weighted"] / n
+            xb_ref = rk["decode_only"]["sum_decode_rows_row_weighted"] / nr
+        else:
+            xb_this = tcr["mix"]["prompt_tokens_sum_row_weighted"] / n
+            xb_ref = rk["prompt"]["sum_prompt_tokens_row_weighted"] / nr
+        phi_this, phi_ref = xmax_this / xb_this, xmax_ref / xb_ref
+        eq = t["equal_work_ms_a_pass"]
+        imb = b * (xmax_this - phi_ref * xb_this)
+        load = b * phi_ref * (xb_this - xb_ref)
+        rest = t["ms_per_token"] / w[kind] - eq - imb - load
+        per_pass[kind] = {"term_ms_per_token": t["ms_per_token"], "equal_work": eq, "imbalance": imb, "load": load,
+                          "rest": rest, "phi_this": phi_this, "phi_ref": phi_ref, "x_bar_this": xb_this,
+                          "x_bar_ref": xb_ref, "x_max_this": xmax_this, "x_max_ref": xmax_ref, "b_this": b}
+    hg = rec["host_gap_excess_ms_per_token"]
+    ref_out = ss.get("ref_outside_steps_share_mean") or 0.0
+    ref_meas = ref_rt["throughput_terms"]["pooled_ms_per_token"]
+    this_meas = this_rt["throughput_terms"]["pooled_ms_per_token"]
+    ref_rebuilt = ssx["ref_rebuilt_ms"]
+    this_rebuilt = ssx["this_rebuilt_ms"]
+    # the reference's time outside steps a token: its outside share x its pooled ms per token
+    e_ref = ref_out * ref_rebuilt
+    pd, pp = per_pass["decode"], per_pass["prompt"]
+    P = {"a_decode_only_equal_work": w["decode"] * pd["equal_work"],
+         "b_prompt_carrying_equal_work": w["prompt"] * pp["equal_work"],
+         "c_cadence_mix_row_share": terms["mix_row_share"]["ms_per_token"],
+         "c_prompt_work_a_round": w["prompt"] * pp["load"],
+         "d_imbalance_decode_only": w["decode"] * pd["imbalance"],
+         "d_imbalance_prompt_carrying": w["prompt"] * pp["imbalance"],
+         "e_host_gaps_and_outside": hg - e_ref,
+         "f_decode_rows_carried": w["decode"] * pd["load"],
+         "f_acceptance": terms["acceptance"]["ms_per_token"],
+         "f_rests": w["decode"] * pd["rest"] + w["prompt"] * pp["rest"] - hg + e_ref,
+         "f_client_against_server": (this_meas - this_rebuilt) - (ref_meas - ref_rebuilt)}
+    total = sum(P.values())
+    gap = this_meas - ref_meas
+    named = sum(v for kk, v in P.items() if kk not in ("f_rests", "f_client_against_server"))
+    # ITL p90 pieces from the band split
+    bs = it["chunk_split"]["band_split"]
+    bterms = {t["term"]: t for t in bs["terms"]}
+    sb, kb = bs["this_s"], bs["this_k"]
+    wb = {"decode": (1 - sb) / kb, "prompt": sb / kb}
+    lpm = next(x for x in bs["length_parts"] if x["model"] == "max")
+    sel = {"decode": lpm["short_gap_length"]["band_selection"], "prompt": lpm["long_gap_length"]["band_selection"]}
+    Q = {"a_decode_only_equal_work": wb["decode"] * pd["equal_work"],
+         "b_prompt_carrying_equal_work": wb["prompt"] * pp["equal_work"],
+         "c_cadence_long_gap_share": bterms["long_gap_share"]["ms"],
+         "c_prompt_work_a_round": wb["prompt"] * pp["load"],
+         "d_imbalance_decode_only": wb["decode"] * pd["imbalance"],
+         "d_imbalance_prompt_carrying": wb["prompt"] * pp["imbalance"],
+         "e_host_gaps_and_outside": 0.0,
+         "f_decode_rows_carried": wb["decode"] * pd["load"],
+         "f_band_selection": sel["decode"] + sel["prompt"],
+         "f_tokens_a_chunk_and_offset": bterms["tokens_per_chunk"]["ms"] + bterms["band_offset"]["ms"] + bterms["tail"]["ms"]}
+    Q["f_rests"] = bs["difference_ms"] - sum(Q.values())
+    p90_this, p90_ref = bs["this_p90_ms"], bs["ref_p90_ms"]
+    return {"pooled": {"pieces": P, "sum": total, "measured_gap": gap, "named_sum": named,
+                       "remainder": gap - named, "this_measured": this_meas, "ref_measured": ref_meas,
+                       "this_rebuilt": this_rebuilt, "ref_rebuilt": ref_rebuilt},
+            "p90": {"pieces": Q, "sum": sum(Q.values()), "measured_gap": bs["difference_ms"],
+                    "named_sum": sum(v for kk, v in Q.items() if kk not in ("f_rests", "f_band_selection",
+                                                                              "f_tokens_a_chunk_and_offset")),
+                    "this_p90_ms": p90_this, "ref_p90_ms": p90_ref},
+            "per_pass": per_pass, "weights": {"pooled": w, "p90_band": wb}}
+
+
+def books_p90_model(rounds, band, pooled_terms, other=None):
+    """BOOKS_RULE (4): the P90 model of one run from its server pieces and a band's selection. pooled_terms: the
+    client's gap terms over every gap (chunk_split's: short_gap_length, long_gap_length, long_gap_share,
+    tokens_per_chunk), the token-weighted counterparts of the server's row-weighted lengths; other: (band,
+    pooled_terms) of the other engine."""
+    sn = rounds["seen"]
+    ld, lm, s, k = sn["LD_ms"], sn["LM_ms"], sn["mix_row_share"], rounds["tokens_a_step"]
+    pooled = ((1 - s) * ld + s * lm) / k
+
+    def sel(b, pt):
+        bb = b["band"]["terms"]
+        band_mean = b["band"]["gap_itl_mean_ms"] if "gap_itl_mean_ms" in b["band"] else b["band"]["itl_mean_ms"]
+        return {"r_S": bb["short_gap_ms"] / pt["short_gap_length"], "r_L": bb["long_gap_ms"] / pt["long_gap_length"],
+                "r_s": bb["s"] / pt["long_gap_share"], "r_k": bb["tokens_per_chunk"] / pt["tokens_per_chunk"],
+                "offset_ms": b["itl_p90_ms"] - band_mean}
+
+    def pred(r):
+        ss = s * r["r_s"]
+        return ((1 - ss) * ld * r["r_S"] + ss * lm * r["r_L"]) / (k * r["r_k"]) + r["offset_ms"]
+    own = sel(band, pooled_terms)
+    out = {"LD_ms": ld, "LM_ms": lm, "s": s, "k": k, "pooled_model_ms": pooled, "measured_p90_ms": band["itl_p90_ms"],
+           "measured_itl_mean_ms": band["all"]["itl_mean_ms"], "own_selection": own,
+           "p90_own_selection_ms": pred(own),
+           "p90_no_selection_ms": pred({"r_S": 1, "r_L": 1, "r_s": 1, "r_k": 1, "offset_ms": 0.0})}
+    if other is not None:
+        oth = sel(*other)
+        out["other_selection"] = oth
+        out["p90_other_selection_ms"] = pred(oth)
+    for kk in ("p90_own_selection_ms", "p90_no_selection_ms", "p90_other_selection_ms"):
+        if kk in out:
+            out[kk.replace("_ms", "_error")] = out[kk] / band["itl_p90_ms"] - 1
+    return out
+
+
+def _load_request_times_module():
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "serving", "request_times.py")
+    spec = importlib.util.spec_from_file_location("request_times_for_books", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def books(it, st, ref_itl, rt, this_label, ref_label, steer_fit_labels=(), side_hours=(), this_is_side=True,
+          rungs=(0.75, 0.80, 0.85, 0.90, 0.95, 1.0), spreads=(), min_passes=30, reads=()):
+    """BOOKS_RULE over one TokenSpeed run against the reference."""
+    recs = {r["label"]: r for r in rt["inputs"]}
+    read_rows = []
+    for lab in reads or (this_label, ref_label):
+        r = recs[lab]
+        read_rows.append({"label": lab, "total_tput_per_gpu": r.get("total_tput_per_gpu"),
+                          "output_tput_per_gpu": r.get("output_tput_per_gpu"), "intvty_p90": r.get("intvty_p90"),
+                          "pooled_ms_per_token": r["throughput_terms"]["pooled_ms_per_token"],
+                          "request_time_mean_s": r["request_time_mean_s"], "ttft_mean_s": r["ttft_mean_s"],
+                          "ttft_p50_s": r.get("ttft_p50_s"), "ttft_p90_s": r.get("ttft_p90_s"),
+                          "requests": r["requests"], "span_s": r["span_s"], "requests_per_s": r["requests_per_s"]})
+    tr, rr = recs[this_label], recs[ref_label]
+    rounds = {this_label: books_rounds_ts(it), ref_label: books_rounds_vllm(st)}
+    rounds[ref_label]["measured_pooled_ms"] = rr["throughput_terms"]["pooled_ms_per_token"]
+    eqw = books_equal_work(it, st, min_passes)
+    pieces = books_pieces(it, st, tr, rr)
+    ref_band = ref_itl["itl_band"]
+    ts_band = it["itl_band"]
+    cs = {t["term"]: t for t in it["chunk_split"]["terms"]}
+    pt_this = {k: v["this"] for k, v in cs.items()}
+    pt_ref = {k: v["ref"] for k, v in cs.items()}
+    p90m = {this_label: books_p90_model(rounds[this_label], ts_band, pt_this, (ref_band, pt_ref)),
+            ref_label: books_p90_model(rounds[ref_label], ref_band, pt_ref, (ts_band, pt_this))}
+    # reference model: counts x lengths rebuild its window and pooled ms per token
+    rv = rounds[ref_label]
+    ref_model = {"window_s": rv["window_s"], "counts_x_lengths_s": rv["counts_x_lengths_s"],
+                 "outside_s": rv["outside_rounds_s"],
+                 "rebuilt_window_s": sum(rv["counts_x_lengths_s"].values()) + rv["outside_rounds_s"],
+                 "pooled_model_ms": rv["rebuilt_pooled_ms"], "pooled_parts_ms": rv["parts_ms_per_token"],
+                 "pooled_measured_ms": rv["measured_pooled_ms"],
+                 "error": rv["rebuilt_pooled_ms"] / rv["measured_pooled_ms"] - 1}
+    tv = rounds[this_label]
+    this_model = {"pooled_model_ms": tv["rebuilt_pooled_ms"], "pooled_measured_ms": tr["throughput_terms"]["pooled_ms_per_token"],
+                  "error": tv["rebuilt_pooled_ms"] / tr["throughput_terms"]["pooled_ms_per_token"] - 1,
+                  "parts_ms_per_token": tv["parts_ms_per_token"]}
+    # pricing
+    rtm = _load_request_times_module()
+    fit = rtm.steer_fit([recs[x] for x in steer_fit_labels]) if len(steer_fit_labels) >= 2 else None
+    t = rtm.steer_terms(tr)
+    base_o = rtm.steer_predict(t["p_ms"], t["ttft_s"], w=t, gpus=t["gpus"])
+    base_c = rtm.steer_predict(t["p_ms"], t["ttft_s"], fit=fit, gpus=t["gpus"]) if fit else None
+    p90 = pieces["p90"]["this_p90_ms"]
+    priced = []
+    for name, ms in pieces["pooled"]["pieces"].items():
+        o = rtm.steer_predict(t["p_ms"] - ms, t["ttft_s"], w=t, gpus=t["gpus"])
+        c = rtm.steer_predict(t["p_ms"] - ms, t["ttft_s"], fit=fit, gpus=t["gpus"]) if fit else None
+        q = pieces["p90"]["pieces"].get(name.replace("c_cadence_mix_row_share", "c_cadence_long_gap_share"))
+        priced.append({"piece": name, "pooled_ms": ms, "share_of_gap": ms / pieces["pooled"]["measured_gap"],
+                       "total_ratio_open": o["total"] / base_o["total"],
+                       "total_ratio_closed": (c["total"] / base_c["total"]) if fit else None,
+                       "p90_ms": q, "p90_share_of_gap": (q / pieces["p90"]["measured_gap"]) if q is not None else None,
+                       "p90_interactivity_ratio": (p90 / (p90 - q)) if q is not None else None})
+    for name in ("f_band_selection", "f_tokens_a_chunk_and_offset"):
+        q = pieces["p90"]["pieces"][name]
+        priced.append({"piece": name, "pooled_ms": None, "p90_ms": q, "p90_share_of_gap": q / pieces["p90"]["measured_gap"],
+                       "p90_interactivity_ratio": p90 / (p90 - q)})
+    # the gap in each score
+    side_est = []
+    for name, sides, hours in side_hours:
+        ms_ = sum(recs[x]["total_tput_per_gpu"] for x in sides) / len(sides)
+        mh = sum(recs[x]["total_tput_per_gpu"] for x in hours) / len(hours)
+        side_est.append({"name": name, "sides": list(sides), "hours": list(hours), "sides_mean": ms_, "hours_mean": mh,
+                         "hour_over_side": mh / ms_})
+    this_total, ref_total = tr["total_tput_per_gpu"], rr["total_tput_per_gpu"]
+    totals = []
+    if this_is_side:
+        for e in side_est:
+            totals.append({"basis": f"side x {e['name']} hour/side {e['hour_over_side']:.4f} (estimate)",
+                           "this_total": this_total * e["hour_over_side"]})
+        if fit:
+            totals.append({"basis": "steering model, closed loop over the --steer-fit hours (estimate)",
+                           "this_total": base_c["total"]})
+        totals.append({"basis": "side against hour as measured (lengths differ: not a verdict)", "this_total": this_total})
+    else:
+        totals.append({"basis": "hour against hour", "this_total": this_total})
+    for x in totals:
+        x["ratio"] = x["this_total"] / ref_total
+        x["rungs_met"] = [r for r in rungs if x["ratio"] >= r]
+    p90r = tr["intvty_p90"] / rr["intvty_p90"]
+    scores = {"total": totals, "ref_total": ref_total,
+              "p90": {"this": tr["intvty_p90"], "ref": rr["intvty_p90"], "ratio": p90r,
+                      "rungs_met": [r for r in rungs if p90r >= r]},
+              "pooled": {"this": tr["throughput_terms"]["pooled_ms_per_token"], "ref": rr["throughput_terms"]["pooled_ms_per_token"],
+                         "ref_over_this": rr["throughput_terms"]["pooled_ms_per_token"] / tr["throughput_terms"]["pooled_ms_per_token"]},
+              "rungs": list(rungs), "side_to_hour": side_est}
+    # spreads: relative sd per score from request_times groups
+    groups = {tuple(g["labels"]): g for g in rt.get("groups", [])}
+    spr = []
+    for name, eng, labels in spreads:
+        g = groups.get(tuple(labels))
+        if g is None:
+            continue
+        row = {"name": name, "engine": eng, "labels": list(labels)}
+        for m in g["rows"]:
+            row[m["metric"]] = m["sd_rel"]
+        spr.append(row)
+    sp_by = {}
+    for row in spr:
+        for m in ("total tok/s/GPU", "P90 interactivity tok/s/user", "pooled decode ms/token"):
+            if m in row:
+                cur = sp_by.setdefault(row["engine"], {}).get(m)
+                if cur is None or row[m] > cur[0]:
+                    sp_by[row["engine"]][m] = (row[m], row["name"])
+    gap_pooled = pieces["pooled"]["measured_gap"]
+    sp_ms = {}
+    for m, val in (("ts", tr["throughput_terms"]["pooled_ms_per_token"]), ("vllm", rr["throughput_terms"]["pooled_ms_per_token"])):
+        v = sp_by.get(m, {}).get("pooled decode ms/token")
+        sp_ms[m] = v[0] * val if v else None
+    gap_sd = math.sqrt(sum(x ** 2 for x in sp_ms.values() if x is not None)) if any(sp_ms.values()) else None
+    closure = {"remainder_ms": pieces["pooled"]["remainder"], "remainder_share_of_gap": pieces["pooled"]["remainder"] / gap_pooled,
+               "gap_sd_ms": gap_sd, "within_2sd": (abs(pieces["pooled"]["remainder"]) <= 2 * gap_sd) if gap_sd else None,
+               "pooled_sd_ms": sp_ms}
+    return {"rule": BOOKS_RULE, "this": this_label, "ref": ref_label, "reads": read_rows, "rounds": rounds, "equal_work": eqw,
+            "pieces": pieces, "priced": priced, "closure": closure, "ref_model": ref_model, "this_model": this_model,
+            "p90_model": p90m, "scores": scores, "spreads": spr, "spread_by_engine": sp_by,
+            "steer_fit": fit, "steer_base": {"open": base_o, "closed": base_c}}
+
+
+def render_books(b):
+    f = lambda v, d=3: "-" if v is None else (f"{v:,.{d}f}" if isinstance(v, (int, float)) else str(v))  # noqa: E731
+    T, R = b["this"], b["ref"]
+    out = [f"# books: {T} against {R} (BOOKS_RULE)", "", "## Reads (request_times.py)", "",
+           "| run | total tok/s/GPU | output tok/s/GPU | P90 interactivity | pooled ms per output token | mean request s | "
+           "mean TTFT s | TTFT p50 / p90 s | requests | profile span s | requests/s |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in b["reads"]:
+        out.append(f"| {r['label']} | {f(r['total_tput_per_gpu'], 2)} | {f(r['output_tput_per_gpu'], 2)} | {f(r['intvty_p90'], 3)} | "
+                   f"{r['pooled_ms_per_token']:.4f} | {r['request_time_mean_s']:.4f} | {r['ttft_mean_s']:.4f} | "
+                   f"{f(r['ttft_p50_s'], 4)} / {f(r['ttft_p90_s'], 4)} | {r['requests']:,} | {r['span_s']:,.1f} | {r['requests_per_s']:.4f} |")
+    out.append("")
+    rt, rv = b["rounds"][T], b["rounds"][R]
+    out += ["## Per-round table", "", f"| | {T} | {R} |", "|---|---|---|"]
+
+    def row(lbl, fn, d=3):
+        out.append(f"| {lbl} | {f(fn(rt), d)} | {f(fn(rv), d)} |")
+    row("window s", lambda r: r["window_s"], 1)
+    for kind, lab in (("decode_only", "decode-only"), ("prompt_carrying", "prompt-carrying")):
+        row(f"{lab}: rounds", lambda r: r[kind]["n"], 0)
+        row(f"{lab}: per s", lambda r: r[kind]["per_s"], 3)
+        if kind == "prompt_carrying":
+            row(f"{lab}: decode-only rounds between", lambda r: r[kind]["decode_only_between_mean"], 2)
+            row(f"{lab}: s between", lambda r: r[kind]["seconds_between_mean"], 3)
+        row(f"{lab}: ms mean / p50 / p90 / p99", lambda r: " / ".join(f"{r[kind]['ms'][q]:.2f}" for q in ("mean", "p50", "p90", "p99")))
+        row(f"{lab}: s (share of window)", lambda r: f"{r[kind]['s']:,.1f} ({r[kind]['share']:.4f})")
+        row(f"{lab}: decode rows summed mean (row-weighted)", lambda r: f"{r[kind]['rows_sum_mean']:.1f}" + (
+            f" ({r[kind]['rows_sum_row_weighted']:.1f})" if r[kind].get("rows_sum_row_weighted") else ""))
+        row(f"{lab}: decode rows a rank / busiest rank / busiest over average",
+            lambda r: f"{r[kind]['rows_sum_mean'] / r['ranks']:.2f} / {r[kind]['rows_busiest_mean']:.2f} / {r[kind]['rows_busiest_over_avg']:.4f}")
+        if kind == "prompt_carrying":
+            row(f"{lab}: prompt tokens summed mean (row-weighted)",
+                lambda r: f"{r[kind]['prompt_tokens_sum_mean']:,.0f} ({r[kind]['prompt_tokens_sum_row_weighted']:,.0f})")
+            row(f"{lab}: prompt tokens a rank / busiest rank / busiest over average",
+                lambda r: f"{r[kind]['prompt_tokens_rank_mean']:,.0f} / {r[kind]['prompt_tokens_busiest_mean']:,.0f} / {r[kind]['prompt_tokens_busiest_over_avg']:.4f}")
+            row(f"{lab}: prompt tokens a second", lambda r: r[kind]["prompt_tokens_per_s"], 0)
+    row("time outside rounds s (share)", lambda r: f"{r['outside_rounds_s']:.3f} ({r['outside_share']:.5f})")
+    row("host gaps (decode-only >= 2 x median): n, s, excess s",
+        lambda r: "-" if not r["host_gaps"] else f"{r['host_gaps']['n']}, {r['host_gaps']['s']:.2f}, {r['host_gaps']['excess_s']:.2f}")
+    row("tokens a step (acceptance)", lambda r: r["tokens_a_step"], 4)
+    row("as a decoding request sees them: decode-only ms / prompt-carrying ms / prompt-carrying share of rows",
+        lambda r: f"{r['seen']['LD_ms']:.3f} / {r['seen']['LM_ms']:.2f} / {r['seen']['mix_row_share']:.5f}")
+    row("pooled ms per output token rebuilt from rounds / measured", lambda r: f"{r['rebuilt_pooled_ms']:.4f} / {f(r['measured_pooled_ms'], 4)}")
+    out += ["", "## Equal work (fits at the reference's row-weighted work)", "",
+            f"| kind | fit on | x (ref, row-weighted) | {T} fit a + b x (R2, rms, n) | {R} fit | {T} at x ms (SE) | {R} at x ms (SE) | difference ms (SE) |",
+            "|---|---|---|---|---|---|---|---|"]
+    for e in b["equal_work"]["fits"]:
+        ft, fr = e["this_fit"], e["ref_fit"]
+        out.append(f"| {e['kind']} | {e['model']} | {e['x_ref']:,.1f} | {ft['a']:.3f} + {ft['b']:.6f} x ({ft['r2']:.3f}, {ft['rms']:.2f}, {ft['n']}) | "
+                   f"{fr['a']:.3f} + {fr['b']:.6f} x ({fr['r2']:.3f}, {fr['rms']:.2f}, {fr['n']}) | {e['this_at_x_ms']:.3f} ({f(e['this_se_ms'])}) | "
+                   f"{e['ref_at_x_ms']:.3f} ({f(e['ref_se_ms'])}) | {e['diff_ms']:+.3f} ({f(e['diff_se_ms'])}) |")
+    out += ["", f"Bin by bin (medians, {R}'s passes as weights, bins with >= {b['equal_work']['min_passes']} passes on both sides):", "",
+            "| binned by | bins used | ref passes covered | weighted difference ms a pass |", "|---|---|---|---|"]
+    for kk, v in b["equal_work"]["bins"].items():
+        out.append(f"| {kk} | {len(v['bins'])} | {f(v['ref_passes_covered'], 4)} | {f(v['weighted_diff_ms'])} |")
+    pp = b["pieces"]["per_pass"]
+    out += ["", "## Pieces a pass (busiest-rank fits)", "", "| kind | equal work ms | imbalance ms | load ms | rest ms | phi this / ref | x_bar this / ref | x_max this / ref |",
+            "|---|---|---|---|---|---|---|---|"]
+    for kk, v in pp.items():
+        out.append(f"| {kk} | {v['equal_work']:+.3f} | {v['imbalance']:+.3f} | {v['load']:+.3f} | {v['rest']:+.3f} | {v['phi_this']:.4f} / {v['phi_ref']:.4f} | "
+                   f"{v['x_bar_this']:,.1f} / {v['x_bar_ref']:,.1f} | {v['x_max_this']:,.1f} / {v['x_max_ref']:,.1f} |")
+    po, p9 = b["pieces"]["pooled"], b["pieces"]["p90"]
+    out += ["", f"## The books: pieces of the gap ({T} - {R})", "",
+            f"pooled ms per output token: measured gap {po['measured_gap']:.4f} = {po['this_measured']:.4f} - {po['ref_measured']:.4f}; pieces sum {po['sum']:.4f}; "
+            f"named (a)-(e) and (f)'s load and acceptance {po['named_sum']:.4f}; remainder (rests and client against server) {po['remainder']:+.4f} "
+            f"({100 * b['closure']['remainder_share_of_gap']:+.2f} % of the gap); the gap's sd from the spreads {f(b['closure']['gap_sd_ms'], 4)} ms; "
+            f"remainder within 2 sd: {b['closure']['within_2sd']}",
+            f"ITL p90 ms: measured gap {p9['measured_gap']:.4f} = {p9['this_p90_ms']:.4f} - {p9['ref_p90_ms']:.4f}; pieces sum {p9['sum']:.4f}", "",
+            "| piece | pooled ms per output token (share of gap) | total tok/s/GPU x if removed: open loop / closed loop | ITL p90 ms (share) | P90 interactivity x if removed |",
+            "|---|---|---|---|---|"]
+    for x in b["priced"]:
+        out.append(f"| {x['piece']} | {f(x['pooled_ms'], 4)}" + (f" ({100 * x['share_of_gap']:+.1f} %)" if x.get("share_of_gap") is not None else "") +
+                   f" | {f(x.get('total_ratio_open'), 4)} / {f(x.get('total_ratio_closed'), 4)} | {f(x['p90_ms'], 4)}" +
+                   (f" ({100 * x['p90_share_of_gap']:+.1f} %)" if x.get("p90_share_of_gap") is not None else "") +
+                   f" | {f(x['p90_interactivity_ratio'], 4)} |")
+    rm, tm = b["ref_model"], b["this_model"]
+    out += ["", "## Models", "",
+            f"{R} from its rounds: counts x lengths {', '.join(f'{k} {v:,.1f} s' for k, v in rm['counts_x_lengths_s'].items())} + outside {rm['outside_s']:.2f} s = "
+            f"{rm['rebuilt_window_s']:,.1f} s of the {rm['window_s']:,.1f} s window; pooled ms per output token {rm['pooled_model_ms']:.4f} "
+            f"({', '.join(f'{k} {v:.4f}' for k, v in rm['pooled_parts_ms'].items())}) against {rm['pooled_measured_ms']:.4f} measured ({100 * rm['error']:+.3f} %)",
+            f"{T} from its rounds: pooled ms per output token {tm['pooled_model_ms']:.4f} ({', '.join(f'{k} {v:.4f}' for k, v in tm['parts_ms_per_token'].items())}) "
+            f"against {tm['pooled_measured_ms']:.4f} measured ({100 * tm['error']:+.3f} %)", "",
+            "| run | LD ms | LM ms | s | k | pooled model ms (measured ITL mean) | ITL p90 measured | own selection: model (error) | other engine's selection | no selection |",
+            "|---|---|---|---|---|---|---|---|---|---|"]
+    for lab, m in b["p90_model"].items():
+        out.append(f"| {lab} | {m['LD_ms']:.3f} | {m['LM_ms']:.2f} | {m['s']:.5f} | {m['k']:.4f} | {m['pooled_model_ms']:.3f} ({m['measured_itl_mean_ms']:.3f}) | "
+                   f"{m['measured_p90_ms']:.3f} | {m['p90_own_selection_ms']:.3f} ({100 * m['p90_own_selection_error']:+.2f} %) | "
+                   f"{f(m.get('p90_other_selection_ms'))} ({100 * m.get('p90_other_selection_error', float('nan')):+.2f} %) | "
+                   f"{m['p90_no_selection_ms']:.3f} ({100 * m['p90_no_selection_error']:+.2f} %) |")
+    out += ["", "| run | selection r_S / r_L / r_s / r_k / offset ms |", "|---|---|"]
+    for lab, m in b["p90_model"].items():
+        o = m["own_selection"]
+        out.append(f"| {lab} | {o['r_S']:.4f} / {o['r_L']:.4f} / {o['r_s']:.4f} / {o['r_k']:.4f} / {o['offset_ms']:+.4f} |")
+    sc = b["scores"]
+    out += ["", "## Spreads (relative sd)", "", "| group | engine | total | P90 interactivity | pooled ms |", "|---|---|---|---|---|"]
+    for r in b["spreads"]:
+        out.append(f"| {r['name']} ({', '.join(r['labels'])}) | {r['engine']} | {100 * r.get('total tok/s/GPU', float('nan')):.3f} % | "
+                   f"{100 * r.get('P90 interactivity tok/s/user', float('nan')):.3f} % | {100 * r.get('pooled decode ms/token', float('nan')):.3f} % |")
+    for eng, v in b["spread_by_engine"].items():
+        out.append(f"\n{eng} spread used: " + "; ".join(f"{m} {100 * x[0]:.3f} % ({x[1]})" for m, x in v.items()))
+    out += ["", "## The gap in each score against the rungs", "",
+            f"side to hour (hours' mean total over sides' mean, one build): " + "; ".join(
+                f"{e['name']} {e['hour_over_side']:.4f} ({e['hours_mean']:,.1f} / {e['sides_mean']:,.1f})" for e in sc["side_to_hour"]), "",
+            "| score | basis | this | reference | ratio | rungs met |", "|---|---|---|---|---|---|"]
+    for x in sc["total"]:
+        out.append(f"| total tok/s/GPU | {x['basis']} | {x['this_total']:,.1f} | {sc['ref_total']:,.1f} | {x['ratio']:.4f} | {', '.join(str(r) for r in x['rungs_met']) or 'none'} |")
+    out.append(f"| P90 interactivity | {T} against {R} | {sc['p90']['this']:.3f} | {sc['p90']['ref']:.3f} | {sc['p90']['ratio']:.4f} | {', '.join(str(r) for r in sc['p90']['rungs_met']) or 'none'} |")
+    out.append(f"| pooled ms per output token | reference over this | {sc['pooled']['this']:.4f} | {sc['pooled']['ref']:.4f} | {sc['pooled']['ref_over_this']:.4f} | - |")
+    return "\n".join(out)
+
+
+def books_main(argv):
+    """batch_log.py books --ts LABEL=ITL_JSON --ref LABEL=STEPS_JSON --ref-itl ITL_JSON --request-times RT_JSON ..."""
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py books", description="both engines' rounds side by side, at equal "
+                                 "work, the gap's pieces priced in each score and summed against the measured gap, the "
+                                 "reference's model and the P90 model (BOOKS_RULE)")
+    ap.add_argument("--ts", required=True, metavar="LABEL=JSON", help="TokenSpeed itl-budget --timeline --carried-view "
+                    "--aiperf --band --chunk-split --step-split --step-split-model both --out-json against the reference")
+    ap.add_argument("--ref", required=True, metavar="LABEL=JSON", help="the reference's vllm-steps --dp-steps "
+                    "--carried-view --acceptance --json")
+    ap.add_argument("--ref-itl", required=True, metavar="JSON", help="the reference's itl-budget --aiperf --band --out-json")
+    ap.add_argument("--request-times", required=True, metavar="JSON", help="request_times.py --json holding both labels "
+                    "(and the --spread groups)")
+    ap.add_argument("--steer-fit", default="", metavar="A,B,...", help="hours whose workload is the closed loop's "
+                    "(STEER_RULE)")
+    ap.add_argument("--side-hour", action="append", default=[], metavar="NAME=SIDE[,SIDE]:HOUR[,HOUR]",
+                    help="one build's sides and hours (request_times labels): hours' mean total over sides' mean")
+    ap.add_argument("--hour", action="store_true", help="the TokenSpeed run is an hour (default: a side)")
+    ap.add_argument("--spread", action="append", default=[], metavar="NAME=ENGINE:A,B[,...]",
+                    help="a request_times --group (its labels) as ENGINE's (ts or vllm) spread")
+    ap.add_argument("--rungs", default="0.75,0.80,0.85,0.90,0.95,1.0")
+    ap.add_argument("--min-passes", type=int, default=30)
+    ap.add_argument("--read", action="append", default=[], metavar="LABEL",
+                    help="a request_times label to tabulate in the reads table (default: both runs; repeatable)")
+    ap.add_argument("--out-json")
+    a = ap.parse_args(argv)
+    tl, tp = a.ts.split("=", 1)
+    rl, rp = a.ref.split("=", 1)
+    sh = []
+    for x in a.side_hour:
+        name, _, rest = x.partition("=")
+        s_, _, h_ = rest.partition(":")
+        sh.append((name, s_.split(","), h_.split(",")))
+    spr = []
+    for x in a.spread:
+        name, _, rest = x.partition("=")
+        eng, _, labs = rest.partition(":")
+        spr.append((name, eng, labs.split(",")))
+    res = books(json.load(open(tp)), json.load(open(rp)), json.load(open(a.ref_itl)), json.load(open(a.request_times)),
+                tl, rl, [x for x in a.steer_fit.split(",") if x], sh, not a.hour,
+                tuple(float(x) for x in a.rungs.split(",")), spr, a.min_passes, a.read)
+    print(render_books(res))
+    if a.out_json:
+        with open(a.out_json, "w") as fh:
+            json.dump(res, fh, indent=1, sort_keys=True, default=str)
+    return 0
+
+
 if __name__ == "__main__":
     sys.argv[1:] = join_utc_offset(sys.argv[1:])  # a negative --log-utc-offset given apart, in every mode
     if sys.argv[1:2] == ["vllm-steps"]:
@@ -9666,6 +10292,8 @@ if __name__ == "__main__":
         sys.exit(gate_main(sys.argv[2:]))
     if sys.argv[1:2] == ["itl-budget"]:
         sys.exit(itl_budget_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["books"]:
+        sys.exit(books_main(sys.argv[2:]))
     if sys.argv[1:2] == ["carried-compare"]:
         sys.exit(carried_compare_main(sys.argv[2:]))
     if sys.argv[1:2] == ["split-mean"]:
