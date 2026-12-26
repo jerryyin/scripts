@@ -3132,6 +3132,17 @@ def test_rebalance_table_groups_chunks_and_ties_each_op_to_its_round() -> None:
     t2 = two["models"]["target"]["commit"]["first"]
     kept = _in_utc(lambda: batch_log.rebalance_table(_rebalance_fixture(), 2, window=(t2 - 1, t2 + 1)))
     assert [r["k"] for r in kept["rebalances"]] == [2]
+    # the totals: every rebalance without a window; the kept one, with the net cost's share of the window, with one
+    total = res["totals"]
+    assert (total["rebalances"], total["first_k"], total["last_k"]) == (2, 1, 2)
+    assert total["moved_slots"] == 8 + two["models"]["target"]["commit"]["moved_slots"]
+    assert abs(total["net_cost_ms"] - (one["net_cost_ms"] + two["net_cost_ms"])) < 1e-9
+    assert total["window_ms"] is None and total["net_cost_share_of_window"] is None
+    assert "Totals of the 2 kept rebalances (k 1 to 2)" in md
+    kt = kept["totals"]
+    assert kt["rebalances"] == 1 and abs(kt["window_ms"] - 2000.0) < 1e-6
+    assert abs(kt["net_cost_share_of_window"] - kept["rebalances"][0]["net_cost_ms"] / 2000.0) < 1e-12
+    assert "% of the 2.0 s window" in batch_log.rebalance_markdown(kept)
 
 
 def test_rebalance_reads_the_min_balance_gain_hold_line() -> None:
