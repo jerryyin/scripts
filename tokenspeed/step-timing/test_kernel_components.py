@@ -1552,8 +1552,9 @@ def test_ts_dp8ep8_parts_main_names():
     """parts-ts-dp8ep8.json on a Mix round of four layers with main's and the picks' names (ts_dp8ep8_main_layer, one
     prefill attention of PREFILL_MAIN a layer, #4375's Iris Engram gather between layers 0 and 1): one sparse-MLA row per
     layer (the prefill attention; no layer folded into the head), no kernel in "other", and every renamed or new kernel in
-    the part its predecessor had: the prefill attention attention, the Q-norm quantize norms+elementwise, the RoPE and
-    main's indexer kernels indexer+topk, the SwiGLU quantize the shared expert, the Iris gather dense projections."""
+    the part its predecessor had: the prefill attention attention, the Q-norm quantize norms+elementwise, the RoPE right
+    after wq_b attention (the attention query's RoPE, ROPE_SITE_RULE), main's indexer kernels indexer+topk, the SwiGLU
+    quantize the shared expert, the Iris gather dense projections."""
     spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
     rules, default, _ = kc.load_parts(spec)
     head = ["compute_position_kernel", "_prep_tape_kernel", "_vocab_shard_embedding_kernel", "_mhc_init_kernel"]
@@ -1575,7 +1576,7 @@ def test_ts_dp8ep8_parts_main_names():
             part.setdefault(r["kernel"], set()).add(r["part"])
     assert part == {**{p: {"attention"} for p in PREFILL_MAIN},
                     "gluon_rmsnorm_fp8_group32_ue8m0_gfx950": {"norms+elementwise"},
-                    "gluon_dsv41_rope_inplace_gfx950": {"indexer+topk"}, "_rotate_index_query_heads": {"indexer+topk"},
+                    "gluon_dsv41_rope_inplace_gfx950": {"attention"}, "_rotate_index_query_heads": {"indexer+topk"},
                     "_index_k_layernorm_rope_fp8_scatter_kernel": {"indexer+topk"},
                     "_gather_index_k_workspace_kernel": {"indexer+topk"},
                     "gluon_silu_and_mul_fp8_group32_ue8m0_gfx950": {"shared expert"},
@@ -1806,6 +1807,69 @@ def test_ts_dp8ep8_fp8_prefill_history_gather_is_attention():
     assert "other" not in {r["part"] for r in rows}
     gain = sum(r["dur_us"] for r in rows if r["part"] == "attention") - sum(r["dur_us"] for r in old if r["part"] == "attention")
     assert gain == pytest.approx(628.646)
+
+
+# r2-trace's kept TokenSpeed rank trace 2768466_kernel_trace.csv.gz of r2-trace-c1024-a1-ts-ktrace (TokenSpeed
+# 50361f2e6663ec981628be969320f0bdba0cd1b5, DP8EP8 Gluon Petit with the FP8 dense prefill, AgentX C=1024; SHA-256
+# 02edb6b741fd696b7ea8ca46f73d77d1efafb071aa92d72fe15eff7a5a5ead83), cut to its header and data lines (1-based after the
+# header, the file's dispatch order) 41480, 41485, 41535, 42336-42361, 42391, 42396-42400 and 43692, verbatim: one
+# prefill-carrying round's anchor, tape and _mhc_init_kernel, then model layer 2 (an indexer layer; the state machine
+# reads it as layer 0) from its pre-attention seam through the q norm, the compressor and indexer key projection and
+# key RoPE, the indexer's MXFP8 query GEMM, its hipBLASLt weights GEMM and the index query RoPE, wq_b and the attention
+# query RoPE, the SWA insert, the FP8 dense prefill and the attention output's inverse RoPE, and the next round's anchor
+ROPE_SITE_FIXTURE = os.path.join(HERE, "fixtures", "rope-site", "2768466_kernel_trace.csv")
+
+
+def test_ts_dp8ep8_rope_inplace_booked_by_site(monkeypatch):
+    """parts-ts-dp8ep8.json on a traced prefill-carrying round of a mixed batch: _rope_inplace_kernel is booked by its
+    site (ROPE_SITE_RULE), where the layer state machine booked every launch by name to the indexer chain: after wq_b
+    (a Gluon MXFP8 GEMM in the q-projection phase) the attention query's RoPE, component q proj + rope, part attention;
+    after the FP8 dense prefill the attention output's inverse RoPE, component sparse MLA, part attention; after the
+    indexer's hipBLASLt GEMMs (the key projection; the weights GEMM launched after the indexer's MXFP8 query GEMM) the
+    indexer's key and query RoPE, indexer+topk. Only the two attention launches change part; no kernel is "other"."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    rows = _fixture_step(ROPE_SITE_FIXTURE, spec, "prefill-carrying")
+    monkeypatch.setattr(kc, "rope_site", lambda prev, phase: "aux: compressor + indexer chain")  # by name, as before
+    old = _fixture_step(ROPE_SITE_FIXTURE, dict(spec, parts=[
+        r for r in spec["parts"] if "rope_inplace" not in r.get("kernel", "")]), "prefill-carrying")
+    assert [r["kernel"] for r in rows] == [r["kernel"] for r in old]
+    ropes = [i for i, r in enumerate(rows) if r["kernel"] == "_rope_inplace_kernel"]
+    assert [(rows[i]["component"], rows[i]["part"]) for i in ropes] == [
+        ("aux: compressor + indexer chain", "indexer+topk"), ("aux: compressor + indexer chain", "indexer+topk"),
+        ("q proj + rope", "attention"), ("sparse MLA", "attention")]
+    assert {(old[i]["component"], old[i]["part"]) for i in ropes} == {("aux: compressor + indexer chain", "indexer+topk")}
+    assert [rows[i]["dur_us"] for i in ropes] == pytest.approx([26.92, 146.401, 338.364, 311.603])
+    assert {rows[i]["layer"] for i in ropes} == {0}
+    # each launch's site: the nearest earlier GEMM or prompt-row attention
+    site = re.compile(kc.RX["rope_site"].pattern)
+    sites = [next(rows[j]["kernel"] for j in range(i - 1, -1, -1) if site.search(rows[j]["kernel"])) for i in ropes]
+    assert [s.split("_UserArgs")[0] for s in sites] == [
+        "Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV", "Cijk_Alik_Bljk_BBS_BH_Bias_HA_S_SAV", "gluon_mm_mxfp8_gfx950",
+        "gluon_dsv41_dense_prefill_fp8_gfx950"]
+    # the indexer's own MXFP8 query GEMM sits before the index query RoPE, with the weights GEMM between them
+    assert rows[ropes[1] - 2]["kernel"] == "gluon_mm_mxfp8_gfx950"
+    moved = [i for i, (r, o) in enumerate(zip(rows, old)) if r["part"] != o["part"]]
+    assert moved == ropes[2:]
+    assert "other" not in {r["part"] for r in rows}
+    gain = sum(r["dur_us"] for r in rows if r["part"] == "attention") - sum(r["dur_us"] for r in old if r["part"] == "attention")
+    assert gain == pytest.approx(338.364 + 311.603)
+
+
+@pytest.mark.parametrize("name", ("parts.json", "parts-ts-dp2tp2.json", "parts-ts-dp8ep8.json"))
+def test_rope_site_query_rope_is_attention_in_every_state_machine_map(name):
+    """Every parts map read by the layer state machine books the attention query's RoPE (component q proj + rope,
+    ROPE_SITE_RULE; _rope_inplace_kernel or #4375's gluon_dsv41_rope_inplace_gfx950) to attention, the q projection's
+    other kernels as before; rope_site gives the three sites."""
+    rules, default, _ = kc.load_parts(os.path.join(HERE, name))
+    got = [next(r[0] for r in rules if kc._rule_holds(r, [{"kernel": k, "component": c}], 0))
+           for k, c in (("_rope_inplace_kernel", "q proj + rope"), ("gluon_dsv41_rope_inplace_gfx950", "q proj + rope"),
+                        ("gluon_mm_mxfp8_gfx950", "q proj + rope"), ("_rope_inplace_kernel", "sparse MLA"),
+                        ("_rope_inplace_kernel", "aux: compressor + indexer chain"))]
+    assert got == ["attention", "attention", "dense projections", "attention", "indexer+topk"]
+    assert [kc.rope_site(p, ph) for p, ph in (("gluon_dsv41_dense_prefill_fp8_gfx950", "mla"),
+                                              ("gluon_mm_mxfp8_gfx950", "qproj"), ("Cijk_Alik_Bljk_BBS", "qproj"),
+                                              ("gluon_mm_mxfp8_gfx950", "pre_ffn"), (None, "qproj"))] == [
+        "sparse MLA", "q proj + rope"] + ["aux: compressor + indexer chain"] * 3
 
 
 # r9-trace3's traced start (TokenSpeed b1c4ec8a with TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1 on set ALL: the router
