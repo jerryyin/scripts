@@ -82,6 +82,12 @@ owner of server start/stop and of the serving job. Its differences from that fil
   status startup-timeout (server.json and run.json), error "server health check timed out: <URL>"; a stop of that
   server that fails (its group outlives SIGKILL, e.g. a rocprofv3 finalization) is recorded beside it (server.json
   startup_stop_error, run.json startup_stop), never in its place, and run's own stop tries the group again.
+- Group sweep (GROUP_SWEEP_RULE): after the server's stop (stop --execute, and run's stop on every exit path), a
+  process group of the server that still holds a live member once the stop's grace (max(10 s, the grace)) has passed
+  gets SIGTERM, GROUP_SWEEP_GRACE_SECONDS (10) later SIGKILL; the survivors (pid, parent, state, command line) before
+  the signals and whatever is left after them are recorded as group_sweep in the stop's result and in run.json's stop
+  record (dsv41-mi355-dep8-catch-up-vllm r2-trace: eight `cpuinfo.py --json` probes of the vLLM runtime, each with a
+  multiprocessing forkserver child, outlived a vLLM server's stop by 3.4 h).
 - run --config --client-duration NAME=SECONDS runs the configured infx-agentic client NAME with an AgentX profile of
   SECONDS (its DURATION) in place of the configured one, e.g. the 1200 s probe of serving/agentx_probe.py; the emitted
   record names it (client_duration_overrides) and the job header's clients line says it.
@@ -1130,6 +1136,77 @@ def terminate_orphaned_process_group(state: dict[str, object], grace_seconds: fl
     terminate_started_process_group(process_group, grace_seconds)
 
 
+GROUP_SWEEP_RULE = (
+    "group sweep: after the server's stop, a process group of the server with a live member once the stop's grace "
+    "has passed (members its leader left behind: the vLLM runtime's cpuinfo.py --json probes with their "
+    "multiprocessing forkserver children, r2-trace) gets SIGTERM, GROUP_SWEEP_GRACE_SECONDS later SIGKILL; every "
+    "survivor (pid, ppid, state, command line) is recorded before the signals, and what is left after them"
+)
+GROUP_SWEEP_GRACE_SECONDS = 10.0
+GROUP_SWEEP_KILL_WAIT_SECONDS = 10.0
+
+
+def group_members(process_group: int) -> list[dict[str, object]]:
+    """Every process of PROCESS_GROUP in /proc, zombies included: pid, ppid, state and command line (a zombie's, which
+    has none, is its [comm]), by pid."""
+    found = []
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            raw = (entry / "stat").read_text(encoding="utf-8")
+            cmdline = (entry / "cmdline").read_bytes().replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        head, separator, suffix = raw.rpartition(") ")
+        fields = suffix.split() if separator else []
+        if len(fields) < 3 or int(fields[2]) != process_group:
+            continue
+        found.append({"pid": int(entry.name), "ppid": int(fields[1]), "state": fields[0],
+                      "cmdline": cmdline[:400] or "[" + head.partition("(")[2] + "]"})
+    return sorted(found, key=lambda member: member["pid"])
+
+
+def _live_members(process_group: int) -> list[dict[str, object]]:
+    return [member for member in group_members(process_group) if member["state"] != "Z"]
+
+
+def _wait_live_members_gone(process_group: int, timeout_seconds: float) -> bool:
+    deadline = time.monotonic() + timeout_seconds
+    while _live_members(process_group):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.25)
+    return True
+
+
+def sweep_process_group(
+    process_group: int, wait_seconds: float = 0.0, grace_seconds: float | None = None
+) -> dict[str, object] | None:
+    """GROUP_SWEEP_RULE for a group that is ours (the caller stopped or reaped its leader): wait at most WAIT_SECONDS
+    for its live members to exit by themselves, then SIGTERM, SIGKILL GRACE_SECONDS later; None when no live member
+    was left, else the record (survivors before the signals, signals, what is left after them)."""
+    grace = GROUP_SWEEP_GRACE_SECONDS if grace_seconds is None else grace_seconds
+    if _wait_live_members_gone(process_group, wait_seconds):
+        return None
+    start = time.monotonic()
+    record: dict[str, object] = {"rule": GROUP_SWEEP_RULE, "process_group": process_group, "started_at": utc_now(),
+                                 "waited_seconds": wait_seconds, "grace_seconds": grace,
+                                 "survivors": group_members(process_group), "signals": []}
+    for sig, wait in ((signal.SIGTERM, grace), (signal.SIGKILL, GROUP_SWEEP_KILL_WAIT_SECONDS)):
+        try:
+            os.killpg(process_group, sig)
+        except ProcessLookupError:
+            break
+        record["signals"].append({"signal": sig.name.removeprefix("SIG"),
+                                  "after_seconds": round(time.monotonic() - start, 1)})
+        if _wait_live_members_gone(process_group, wait):
+            break
+    record.update(left=group_members(process_group), live_left=bool(_live_members(process_group)),
+                  finished_at=utc_now())
+    return record
+
+
 TRACED_STOP_RULE = (
     "traced stop: a server under rocprofv3 has its ranks (the group's processes whose cmdline matches the rank "
     "pattern) stopped first with SIGINT, not the group, so TokenSpeed's launcher does not SIGKILL a slow rank 30 s "
@@ -1541,9 +1618,21 @@ def stop_server(args: argparse.Namespace) -> dict[str, object]:
     traced = getattr(args, "traced_stop", None)
     if traced is None and getattr(args, "trace_dir", None):
         traced = traced_stop_settings(args)
+    # GROUP_SWEEP_RULE: the group is ours when its leader is (matched) or, as terminate_orphaned_process_group
+    # reads it, when the leader led it and is gone or a zombie (a group ID stays reserved while a member lives)
+    try:
+        pid, process_group = int(state["pid"]), int(state["process_group"])
+        ours = bool(result["matched"]) or (process_group == pid and process_start_ticks(pid) is None)
+    except (KeyError, TypeError, ValueError):
+        ours = False
     traced_record = terminate_process_group(state, args.grace_seconds, traced)
     if traced_record is not None:
         result["traced_stop"] = traced_record
+    if ours:
+        _reap_child(pid)  # run's server: its zombie leader is not a member left behind
+        sweep = sweep_process_group(process_group, max(10.0, args.grace_seconds))
+        if sweep is not None:
+            result["group_sweep"] = sweep
     state.update({"status": "stopped", "stop_reason": args.reason, "stopped_at": utc_now()})
     if own_kfd is not None:
         # KFD frees a stopped rank's VRAM a few seconds after the process is gone:
@@ -3521,8 +3610,12 @@ def run_job(args: argparse.Namespace) -> dict[str, object]:
         if process_group is not None:
             # run started the server leader itself: reap it so its zombie does not keep the group.
             _reap_child(state.get("pid"))
-            # workers that outlive the leader (ATOM's) get the stop's grace to exit, not a fixed 10 s
-            wait_for_process_group_exit(int(process_group), max(10.0, args.stop_grace_seconds))
+            # workers that outlive the leader (ATOM's) get the stop's grace to exit, not a fixed 10 s; then
+            # GROUP_SWEEP_RULE: live members left (the stop failed or was skipped) get SIGTERM, then SIGKILL
+            if not wait_for_process_group_exit(int(process_group), max(10.0, args.stop_grace_seconds)):
+                sweep = sweep_process_group(int(process_group))
+                if sweep is not None:
+                    stop_record["group_sweep"] = sweep
             stop_record["process_group"] = process_group
             stop_record["process_group_empty"] = not process_group_exists(int(process_group))
         summary["stop"] = stop_record

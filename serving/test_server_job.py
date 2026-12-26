@@ -25,6 +25,8 @@ exit: rank 0 on SIGTERM, rank 1 on SIGINT only (1 s after it), rank 2 never (it 
 - SteadySteps: a server that keeps writing step lines is never dumped by it.
 - FaultStop: a memory-fault line stops the server group as before, with no rank step (the fault watchdog's stop is
   amd-tracking's).
+- GroupLeftAfterJob: a job that ends while detached members of its server group live (one ignores SIGTERM) has
+  each logged, then the group stopped (SIGTERM, SIGKILL); a job whose group ended logs nothing of it.
 
 - GatewayMetrics: SERVER_JOB_GATEWAY_METRICS_EVERY's /metrics snapshots of a server whose stdout log names SMG's
   metrics listener (a stand-in HTTP server on a port of 26000-26999, read with the real curl), in the form
@@ -406,6 +408,63 @@ class FaultStop(_Case):
         self.assertEqual(events["rank0"], ["started", "SIGTERM", "finalized"])
         self.assertEqual(events["rank1"][:2], ["started", "SIGTERM"])
         self.assertNotIn("SIGINT", events["rank1"])
+
+
+# a job whose server leaves two detached members of its group behind (each forked by a subshell that exits; the
+# second ignores SIGTERM) and exits, as the vLLM runtime's cpuinfo.py --json probes outlived r2-trace's stop; the job
+# then ends with status 0 and the members alive
+ORPHAN_SERVER = """#!/usr/bin/env bash
+run=$1 here=$2
+python3 -c 'import json,os,sys;json.dump({"process_group": os.getpgid(0), "pid": os.getpid()}, open(sys.argv[1], "w"))' "$run/server.json"
+( exec -a cpuinfo-standin-term python3 -c 'import time; time.sleep(600)' & )
+( exec -a cpuinfo-standin-hung python3 -c 'import signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+open(sys.argv[1], "w")
+time.sleep(600)' "$here/hung.ready" & )
+"""
+ORPHAN_JOB = """set -euo pipefail
+run={run} here={here}
+mkdir -p "$run"
+setsid bash "$here/orphan-server.sh" "$run" "$here" > /dev/null 2>&1 < /dev/null
+until [ -s "$run/server.json" ] && [ -e "$here/hung.ready" ]; do sleep 0.1; done
+echo "job done" >> "$here/job.log"
+"""
+
+
+class GroupLeftAfterJob(_Case):
+    """The group sweep's backstop: a job that ends while members of its server group live (its manage_server died
+    before its own sweep) has each logged ("server group PG alive after the job: PID STAT COMMAND"), then the group
+    stopped (SIGTERM, SIGKILL after SERVER_JOB_KILL_WAIT s) and the result logged; the job's status stays its own."""
+
+    def setUp(self):
+        super().setUp()
+        _exe(self.d / "orphan-server.sh", ORPHAN_SERVER)
+        (self.d / "job.job").write_text(ORPHAN_JOB.format(run=self.run_dir, here=self.d))
+        self.env.update(SERVER_JOB_STALL_DUMP="0", SERVER_JOB_STALL_STOP="0")
+
+    def test_live_members_after_the_job_are_logged_and_stopped(self):
+        p = self.run_job()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual((self.d / "job.log").read_text(), "job done\n")
+        pg = json.loads((self.run_dir / "server.json").read_text())["process_group"]
+        log = self.disk_log()
+        alive = [line for line in log if line.startswith(f"server group {pg} alive after the job: ")]
+        self.assertEqual(len(alive), 2, log)
+        self.assertRegex(alive[0], rf"^server group {pg} alive after the job: \d+ S\S* cpuinfo-standin-(term|hung)")
+        self.assertEqual(sorted(re.search(r"cpuinfo-standin-(\w+)", line).group(1) for line in alive), ["hung", "term"])
+        steps = [line for line in log if line.startswith(("server group alive after the job: SIGTERM", "SIGKILL"))]
+        self.assertEqual(steps, [f"server group alive after the job: SIGTERM to our server group {pg}",
+                                 f"SIGKILL group {pg}"])
+        self.assertIn(f"server group {pg} after the stop: empty", log)
+        out = subprocess.run(["ps", "-e", "-o", "pgid=,stat="], text=True, capture_output=True).stdout
+        self.assertEqual([row for row in out.splitlines() if row.split()[0] == str(pg) and row.split()[1][0] != "Z"],
+                         [])
+
+    def test_a_job_whose_group_ended_logs_nothing_more(self):
+        (self.d / "job.job").write_text(JOB.format(run=self.run_dir, here=self.d, mode="logging", seconds=2))
+        p = self.run_job()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual([line for line in self.disk_log() if "server group" in line or "SIG" in line], [])
 
 
 # the SMG gateway's /metrics as a stand-in serves it: two rank workers' counters growing with each read, a policy
