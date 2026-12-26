@@ -110,5 +110,55 @@ class VllmCapacityTest(unittest.TestCase):
             self.assertEqual(self.g.recheck_kv(point, stored, self.table, TABLE)["status"], "capacity-unknown")
 
 
+    def test_the_extensible_kv_caches_last_extension_is_each_workers_pool(self) -> None:
+        """VLLM_CAPACITY_RULE: 'Available KV cache memory' is logged before warm-up and graph capture; the extensible
+        KV cache then commits its own size on every worker ('Extended KV cache to N blocks (X GiB).'). Lines of
+        r1-vllm-hours' kept DEP8 C=1024 point (campaign dsv41-mi355-c256-1024-vs-vllm-atom, server.stdout.log lines
+        338 and 1418-1426), one worker's line repeated with another size to show that the last line counts."""
+        available = ("(Worker_DP0_EP0 pid=2075325) INFO 12-22 19:11:08 [gpu_worker.py:906] Available KV cache memory: "
+                     "161.58 GiB\n")
+        ext = ("({w} pid={p}) INFO 12-22 19:13:58 [extensible_kv_cache.py:569] Extended KV cache to {n} blocks "
+               "({g} GiB).\n")
+        text = (available + ext.format(w="Worker_DP3_EP3", p=2075313, n=600000, g="104.14")
+                + ext.format(w="Worker_DP0_EP0", p=2075325, n=534674, g="92.80")
+                + ext.format(w="Worker_DP3_EP3", p=2075313, n=534674, g="92.80")
+                + ext.format(w="Worker_DP7_EP7", p=2075307, n=534708, g="92.81"))
+        capacity = self.capacity(text)
+        self.assertEqual(capacity["kv_pool_gib_per_rank"], [92.80, 92.80, 92.81])
+        self.assertEqual(capacity["kv_pool_gib_min_rank"], 92.80)
+        self.assertEqual([(e["rank"], e["blocks"], e["lines"]) for e in capacity["vllm_extended_kv"]],
+                         [("Worker_DP3_EP3", 534674, 2), ("Worker_DP0_EP0", 534674, 1), ("Worker_DP7_EP7", 534708, 1)])
+        self.assertEqual(capacity["vllm_available_kv_gib"][0]["gib"], 161.58)  # kept, no longer the pool
+        # without an extension line the available memory stays the pool, and vllm_extended_kv is empty
+        before = self.capacity(available)
+        self.assertEqual((before["kv_pool_gib_per_rank"], before["kv_pool_gib_min_rank"], before["vllm_extended_kv"]),
+                         ([161.58], 161.58, []))
+
+    def test_recheck_reparses_a_vllm_point_kept_before_the_extension_lines(self) -> None:
+        """A kept point's server-capacity.json written before VLLM_CAPACITY_RULE read the extension lines holds
+        the available memory as its pool (161.58 GiB for r1-vllm-hours-vllm-c1024-h1): a recheck re-parses the kept
+        logs and reads 92.80, the ee51a202 C=1024 entry's value; without the logs it keeps the stored reading."""
+        cfg = HERE / "config" / "deepseek-v4.1-flash" / "agentic-vllm-dep8-ee51a202-c1024.json"
+        text = ("(Worker_DP0_EP0 pid=2075325) INFO 12-22 19:11:08 [gpu_worker.py:906] Available KV cache memory: "
+                "161.58 GiB\n"
+                "(Worker_DP0_EP0 pid=2075325) INFO 12-22 19:13:58 [extensible_kv_cache.py:569] Extended KV cache to "
+                "534674 blocks (92.80 GiB).\n")
+        with tempfile.TemporaryDirectory() as name:
+            point = Path(name)
+            (point / "server.stdout.log").write_text(text)
+            old = {"attention_dp": 8, "cache_profiles": [], "kv_pool_gib_per_rank": [161.58],
+                   "vllm_available_kv_gib": [{"gib": 161.58, "rank": "Worker_DP0_EP0", "log": "server.stdout.log"}]}
+            (point / "server-capacity.json").write_text(json.dumps(old))
+            (point / "r.job.emit.json").write_text(json.dumps({"config": str(cfg)}))
+            stored = {"status": "match", "start_method": "unguarded", "tokenspeed_commit": COMMIT}
+            check = self.g.recheck_kv(point, stored, self.table, TABLE)
+            self.assertEqual((check["status"], check["layout"], check["kv_pool_gib_min_rank"], check["expected_gib"]),
+                             ("match", "agentic-vllm-dep8-ee51a202-c1024", 92.80, 92.80))
+            self.assertIn("'Extended KV cache' lines", check["rechecked"]["capacity_from"])
+            os.remove(point / "server.stdout.log")
+            check = self.g.recheck_kv(point, stored, self.table, TABLE)
+            self.assertEqual((check["status"], check["kv_pool_gib_min_rank"]), ("mismatch", 161.58))
+
+
 if __name__ == "__main__":
     unittest.main()
