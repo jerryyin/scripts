@@ -25,7 +25,8 @@
 # count (no extra -q: a second -q makes pytest print per-file counts instead of IDs).
 # A pytest that ends with status 5 ("no tests ran") because every file it ran skipped itself at module level counts
 # as passed, its line ending "(no tests ran)"; status 5 with nothing collected or everything deselected fails.
-# CPU_TESTS_LOG=DIR writes each pytest's whole output (failure tracebacks included) to DIR/<set dir args>.log.
+# CPU_TESTS_LOG=DIR writes each pytest's whole output (failure tracebacks included) to DIR/<set dir args>.log (a name
+# over 200 characters is cut to 150 and a hash of the whole, so each pytest keeps its own log).
 # CPU_TESTS_PYTHONPATH=DIR[:DIR...] puts those directories on PYTHONPATH after this directory and before the tree's, so a
 # compiled package built from TREE outside the system Python (e.g. `pip install --target DIR ./tokenspeed-scheduler`)
 # shadows the installed one; relative entries are made absolute, and a missing directory exits 2 first.
@@ -107,6 +108,14 @@ only_skipped() {  # PYTEST-OUTPUT
   last=$(printf '%s\n' "$1" | grep -E "[0-9]+ (subtests? )?(passed|failed|errors?|skipped|deselected|xfailed|xpassed|rerun)" | tail -1)
   [[ $last =~ [0-9]+\ skipped ]] && ! [[ $last =~ (passed|failed|error|deselected|xfailed|xpassed|rerun) ]]
 }
+log_name() {  # TEXT: a CPU_TESTS_LOG file name, the text with every character outside [A-Za-z0-9_.=-] made '_'; one over
+  # 200 characters keeps its first 150 and a hash of the whole, so two logs whose names differ only past the cut stay
+  # apart (a long switch set's per-file logs overwrote each other when the name was cut at 200: r2c-woa-fix)
+  local name
+  name=$(printf '%s' "$1" | tr -c 'A-Za-z0-9_.=-' '_')
+  if (( ${#name} > 200 )); then name=${name:0:150}-$(printf '%s' "$name" | sha256sum | cut -c1-16); fi
+  printf '%s' "$name"
+}
 run() {  # DIR SWITCHES PYTEST-ARGS...
   local dir=$1 sw=$2; shift 2
   local out rc=0 filter=summary
@@ -116,7 +125,7 @@ run() {  # DIR SWITCHES PYTEST-ARGS...
         -p mi350_platform_plugin -rf "$@" 2>&1) || rc=$?
   if [[ -n ${CPU_TESTS_LOG:-} ]]; then  # the whole pytest output, which the one-line summary cuts to its counts
     mkdir -p "$CPU_TESTS_LOG"
-    printf '%s\n' "$out" > "$CPU_TESTS_LOG/$(printf '%s' "$sw ${dir#"$TREE"} $*" | tr -c 'A-Za-z0-9_.=-' '_' | cut -c1-200).log"
+    printf '%s\n' "$out" > "$CPU_TESTS_LOG/$(log_name "$sw ${dir#"$TREE"} $*").log"
   fi
   printf '%s\n' "$out" | $filter
   if (( rc == 5 )) && [[ $filter == summary ]] && only_skipped "$out"; then printf '(no tests ran) '; rc=0; fi
@@ -144,7 +153,7 @@ if [[ -n ${CPU_TESTS_CPP:-} ]]; then
     # shellcheck disable=SC2086
     out=$(cd "$build" && env ${sw/#OFF/} timeout "$T" "$NO_GPU" -- ./tokenspeed_scheduler_tests "${gargs[@]}" 2>&1) || rc=$?
     if [[ -n ${CPU_TESTS_LOG:-} ]]; then
-      printf '%s\n' "$out" > "$CPU_TESTS_LOG/$(printf '%s' "$sw cpp ${gargs[*]}" | tr -c 'A-Za-z0-9_.=-' '_' | cut -c1-200).log"
+      printf '%s\n' "$out" > "$CPU_TESTS_LOG/$(log_name "$sw cpp ${gargs[*]}").log"
     fi
     printf '%s\n' "$out" | grep -E '^\[==========\] [0-9]+ tests? from .* ran\.|^\[  (PASSED  |SKIPPED |FAILED  )\] ' | awk '!seen[$0]++' || true
     totals=$(printf '%s\n' "$out" | awk '
@@ -168,7 +177,7 @@ if [[ -n ${CPU_TESTS_CARGO:-} ]]; then
     out=$(cd "$TREE/tokenspeed-engine" && env ${sw/#OFF/} timeout "$T" "$NO_GPU" -- cargo test "${cargs[@]}" 2>&1) || rc=$?
     if [[ -n ${CPU_TESTS_LOG:-} ]]; then
       mkdir -p "$CPU_TESTS_LOG"
-      printf '%s\n' "$out" > "$CPU_TESTS_LOG/$(printf '%s' "$sw cargo test ${cargs[*]}" | tr -c 'A-Za-z0-9_.=-' '_' | cut -c1-200).log"
+      printf '%s\n' "$out" > "$CPU_TESTS_LOG/$(log_name "$sw cargo test ${cargs[*]}").log"
     fi
     printf '%s\n' "$out" | grep -E '^ +Running |^test result: |^test .* FAILED$|^error' || true
     totals=$(printf '%s\n' "$out" | awk '/^test result: /{ n++; for (i = 1; i < NF; i++) {
