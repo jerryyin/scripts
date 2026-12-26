@@ -43,6 +43,10 @@
 # whose server log names no such listener keeps none: the reference's jobs (vllm-router names none, and its series are
 # vllm_router_*, which gateway-workers does not read). A failed read (curl, 10 s bound) keeps no file; the first
 # snapshot and each failure are logged to <run-dir>.disk.log ("gateway metrics ...").
+# When the job ends with live (not zombie) processes of the server group from server.json (its manage_server.py
+# died before its own stop and group sweep), each is logged to <run-dir>.disk.log ("server group PG alive after the
+# job: PID STAT COMMAND"), then the group is stopped as above (SIGTERM, SIGKILL after SERVER_JOB_KILL_WAIT s) and
+# what is left logged ("server group PG after the stop: empty"); the job's exit status is unchanged.
 # SERVER_JOB_POLL (5 s), SERVER_JOB_FAULT_WAIT (45 s) and SERVER_JOB_KILL_WAIT (40 s, SIGTERM to SIGKILL) are for tests.
 #
 # The toolkit port of lightseekorg/amd-tracking skills/inference_engine/benchmark/scripts/server-job.sh at
@@ -104,6 +108,9 @@ case $rank_term_wait$finalize_wait in *[!0-9]*)
   echo "server-job.sh: SERVER_JOB_RANK_TERM_WAIT and SERVER_JOB_FINALIZE_WAIT must be whole seconds" >&2; exit 2 ;; esac
 server_pg() {  # the server's process group, from <run-dir>/server.json
   python3 -c 'import json,sys;print(json.load(open(sys.argv[1]))["process_group"])' "$run/server.json"
+}
+live_members() {  # PG: "pid state command" of each process of group PG that is not a zombie, one a line
+  ps -e -o pid=,pgid=,stat=,args= 2>/dev/null | awk -v pg="$1" '$2 == pg && $3 !~ /^Z/ { $2 = ""; sub(/  /, " "); print }'
 }
 stop_group() {  # REASON: SIGTERM, then SIGKILL after kill_wait, the server's process group from server.json
   local pg
@@ -324,6 +331,21 @@ while kill -0 "$jpid" 2>/dev/null; do
 done
 rc=0; wait "$jpid" || rc=$?
 if [ -n "$dump_pid" ]; then wait "$dump_pid" || true; fi
+# The group sweep's backstop (manage_server.py GROUP_SWEEP_RULE sweeps the group itself): live members of the server
+# group once the job has ended (its manage_server died before its stop) are logged, then the group is stopped.
+pg=$(server_pg 2>/dev/null) || pg=""
+if [ -n "$pg" ]; then
+  left=$(live_members "$pg")
+  if [ -n "$left" ]; then
+    while IFS= read -r line; do
+      echo "$(date -u +%FT%TZ) server group $pg alive after the job: $line" >> "$run.disk.log"
+    done <<< "$left"
+    stop_group "server group alive after the job"
+    left=$(live_members "$pg"); after=empty
+    [ -z "$left" ] || after="$(wc -l <<< "$left") live member(s) left"
+    echo "$(date -u +%FT%TZ) server group $pg after the stop: $after" >> "$run.disk.log"
+  fi
+fi
 echo "$(date -u +%FT%TZ) job rc=$rc" >> "$run.disk.log"
 exit "$rc"
 }
