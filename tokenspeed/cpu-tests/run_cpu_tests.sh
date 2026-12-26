@@ -61,7 +61,10 @@
 # more than one switch set, each set's under DIR/<set> (the set with every character outside
 # [A-Za-z0-9_.=-] replaced by '_', e.g. DIR/OFF, DIR/TOKENSPEED_X=1), so the sets' listings stay apart.
 # A TokenSpeed file registered for GPU CI (`register_cuda_ci`) may hold cases that allocate on the device: here they
-# fail with "No CUDA GPUs are available" at every tree (test/runtime/test_device_handle.py: 11 of 109 at 4bd8be75;
+# fail with "No CUDA GPUs are available" at every tree (test/runtime/test_device_handle.py: 11 of 109 at 4bd8be75, the
+# same 11 of 121 on main-based trees, where its test_device_rejects_storage_commands_before_submitting_any_work and
+# test_rust_host.py's test_the_data_plane_leaves_a_plans_storage_operations_to_the_host also fail, with AttributeError
+# 'host_store_hold_max_plans', while the installed compiled engine is older than the tree: an install mismatch;
 # tokenspeed-kernel/test/benchmark/test_benchmark_dsa_generator.py::test_full_glm53_profile_runs_sparse_attention_cores_only
 # at 2e9b2d76 and 5eb31db6), or with "tokenspeed-kernel requires an NVIDIA CUDA, AMD ROCm, or Ascend NPU device"
 # where a dispatch asks the platform (tokenspeed-kernel/test/test_selection.py::TestGemmDispatchProfiling's two tests
@@ -70,7 +73,9 @@
 # The gfx950 GPU test files (tokenspeed-kernel/test/amd/gfx950/**) are collected and fail here: their module-level
 # `if not is_cdna4(): pytest.skip(...)` (or `pytestmark = pytest.mark.skipif(not is_cdna4(), ...)`) does not skip,
 # since the stand-in answers gfx950, and their cases launch on the device (test_eplb_dispatch_gfx950.py: 27 failed).
-# Name none of them in CPU_TESTS_ONLY; run them as a GPU job.
+# Name no whole file of them in CPU_TESTS_ONLY; run them as a GPU job. A node of one that only compiles or evaluates
+# Python (the *_compiles_without_spills tests, route-rule tests) runs here when named as PATH::NODE (r2-port-index:
+# 19 such nodes of five gfx950 files passed, with CPU_TESTS_ASM_DIR listings).
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
