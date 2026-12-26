@@ -7396,6 +7396,16 @@ VLLM_DELAYER_RE = re.compile(
     r"vllm-delayer dp=(?P<dp>-?\d+) t=(?P<t>[\d.]+) step=(?P<step>\d+) reason=(?P<reason>\w+) fire=(?P<fire>[01]) "
     r"prev=(?P<prev>\w+) run=(?P<run>\d+) prefillable=(?P<prefillable>\d+) pending=(?P<pending>\d+) "
     r"decodes=(?P<decodes>\d+) queue_hot=(?P<queue_hot>\d+) partial=(?P<partial>\d+)")
+VLLM_HOLD_RE = re.compile(
+    r"vllm-hold dp=(?P<dp>-?\d+) t=(?P<t>[\d.]+) step=(?P<step>\d+) reason=(?P<reason>\w+) hold=(?P<hold>[01]) "
+    r"prev=(?P<prev>\w+) run=(?P<run>\d+) held_s=(?P<held_s>-?[\d.]+) work=(?P<work>\d+) x=(?P<x>\d+) "
+    r"x_max=(?P<x_max>\d+) queued=(?P<queued>\d+) decodes=(?P<decodes>\d+)")
+VLLM_HOLD_RULE = (
+    "the cross-DP prefill hold's decisions (vllm-hold lines, printed by DP rank 0 when the reason changes; "
+    "--enable-prefill-hold): a line with hold=1 (reason wait or idle) starts holding every rank's prefill, the next "
+    "line with hold=0 releases it under its reason; in the window: the decisions by reason, the releases that end a "
+    "hold (hold=0 after hold=1) by reason with how long the hold had lasted (held_s), and the held time (hold=1 "
+    "line to the next line, clipped to the window) and its share")
 VLLM_STEPS_RULE = (
     "a step is one vllm-step line (one timed iteration of a DP engine's output worker: GPU events before execute_model "
     "and after sample_tokens, vllm/v1/worker/iteration_timing.py); kinds: prompt (ctx_tokens > 0: the step schedules "
@@ -7416,12 +7426,20 @@ VLLM_ALIGN_RULE = (
     "nearest; the spread is the largest minus the smallest matched start (and end); DP lockstep keeps it small")
 
 
-def parse_vllm_steps(lines):
-    """(steps, anchors, delayer) from server log lines: dicts of the hook's fields, numbers parsed."""
+def parse_vllm_steps(lines, holds=None):
+    """(steps, anchors, delayer) from server log lines: dicts of the hook's fields, numbers parsed; with a list
+    `holds`, the vllm-hold lines are appended to it as well (VLLM_HOLD_RULE)."""
     steps, anchors, delayer = [], [], []
     for raw in lines:
         if "vllm-" not in raw:
             continue
+        if holds is not None and "vllm-hold " in raw:
+            m = VLLM_HOLD_RE.search(raw)
+            if m:
+                d = m.groupdict()
+                holds.append({k: (float(v) if k in ("t", "held_s") else v if k in ("reason", "prev") else int(v))
+                              for k, v in d.items()})
+                continue
         m = VLLM_STEP_RE.search(raw)
         if m:
             d = m.groupdict()
@@ -7439,6 +7457,39 @@ def parse_vllm_steps(lines):
             delayer.append({k: (float(v) if k == "t" else v if k in ("reason", "prev") else int(v))
                             for k, v in d.items()})
     return steps, anchors, delayer
+
+
+def vllm_hold_summary(holds, start, end):
+    """The prefill hold's decisions in [start, end) (VLLM_HOLD_RULE)."""
+    hs = sorted(holds, key=lambda d: d["t"])
+    win = [d for d in hs if start <= d["t"] < end]
+    by_reason = collections.Counter((d["reason"], d["hold"]) for d in win)
+    rel = [d for d in win if d["hold"] == 0 and d["prev"] in ("wait", "idle")]
+    held = 0.0
+    for a, b in zip(hs, hs[1:] + [None]):
+        if a["hold"] == 1:
+            t1 = b["t"] if b is not None else end
+            held += max(0.0, min(t1, end) - max(a["t"], start))
+    seconds = end - start
+    return {"decisions": len(win),
+            "by_reason": [{"reason": r, "hold": h, "n": n} for (r, h), n in sorted(by_reason.items())],
+            "releases_after_hold": len(rel),
+            "releases_after_hold_per_s": len(rel) / seconds if seconds > 0 else None,
+            "release_reasons": dict(collections.Counter(d["reason"] for d in rel)),
+            "held_s_before_release": _dist4([d["held_s"] for d in rel if d["held_s"] >= 0]),
+            "held_s": held, "held_share": held / seconds if seconds > 0 else None, "rule": VLLM_HOLD_RULE}
+
+
+def render_vllm_holds(h):
+    q = lambda d: "-" if d["mean"] is None else f"{d['mean']:.3f} / {d['p50']:.3f} / {d['p90']:.3f}"  # noqa: E731
+    out = [f"prefill hold (vllm-hold lines, VLLM_HOLD_RULE): {h['decisions']} decisions in the window; "
+           f"{h['releases_after_hold']} releases after a hold ({h['releases_after_hold_per_s'] or 0:.3f} /s), by reason "
+           + (", ".join(f"{k} {v}" for k, v in sorted(h["release_reasons"].items())) or "none")
+           + f"; held s before a release mean / p50 / p90 {q(h['held_s_before_release'])}; held {h['held_s']:.1f} s "
+           f"({(h['held_share'] or 0):.4f} of the window)",
+           "| reason | hold | decisions |", "|---|---|---|"]
+    out += [f"| {x['reason']} | {x['hold']} | {x['n']} |" for x in h["by_reason"]]
+    return "\n".join(out)
 
 
 def _dist4(xs):
@@ -7960,10 +8011,10 @@ def vllm_steps_main(argv):
         start, end = aiperf_window(a.window_from_aiperf)
     else:
         _, start, end = closed_window(ap, "vllm-steps=" + a.window)
-    steps, anchors, delayer = [], [], []
+    steps, anchors, delayer, holds = [], [], [], []
     for path in a.log:
         with open(path, errors="replace") as fh:
-            s, an, d = parse_vllm_steps(fh)
+            s, an, d = parse_vllm_steps(fh, holds)
         steps += s
         anchors += an
         delayer += d
@@ -7981,6 +8032,9 @@ def vllm_steps_main(argv):
         if a.carried_view:
             text += "\n\n" + render_carried_view(res["dp_steps"]["carried_view"], a.name)
     text = text or render_vllm_steps(res, a.name)
+    if holds:  # the cross-DP prefill hold's decisions (VLLM_HOLD_RULE)
+        res["prefill_hold"] = vllm_hold_summary(holds, start, end)
+        text += "\n" + render_vllm_holds(res["prefill_hold"])
     for item in a.phase_marks:
         nm, path = item.split("=", 1)
         try:
