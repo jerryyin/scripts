@@ -33,6 +33,16 @@
 # A SIGTERM, SIGINT or SIGHUP to this script (gpu-lease stop) sends the job one SIGTERM and waits for it (its
 # manage_server stops the server), then stops the server group from server.json if it is still alive (SIGTERM,
 # SIGKILL) and exits 143, so the lease is not released while the server runs.
+# SERVER_JOB_GATEWAY_METRICS_EVERY=N (whole seconds, default 60; 0 is off): once the server has answered its readiness
+# URL, every N s it saves the gateway's own /metrics (TokenSpeed's SMG gateway, tokenspeed-smg: smg_worker_* series per
+# attention-DP rank worker) as <run-dir>/gateway/metrics-YYYYmmddTHHMMSSZ.txt (UTC; the lines naming a worker or a
+# policy, as dsv41-2gpu-prefix-cache-drop's agentx-hour.sh kept them), the form `tokenspeed/serving/batch_log.py
+# gateway-workers <run-dir>/gateway` reads: requests per rank under a routing policy. The listener is the one SMG's
+# start-up posture warning names in <run-dir>/server.stdout.log (`metrics_listener="HOST:PORT`; `ts serve` binds it to a
+# fresh port, serve_smg.py _gateway_args_with_default_prometheus_port; 0.0.0.0 or :: read through 127.0.0.1). A job
+# whose server log names no such listener keeps none: the reference's jobs (vllm-router names none, and its series are
+# vllm_router_*, which gateway-workers does not read). A failed read (curl, 10 s bound) keeps no file; the first
+# snapshot and each failure are logged to <run-dir>.disk.log ("gateway metrics ...").
 # SERVER_JOB_POLL (5 s), SERVER_JOB_FAULT_WAIT (45 s) and SERVER_JOB_KILL_WAIT (40 s, SIGTERM to SIGKILL) are for tests.
 #
 # The toolkit port of lightseekorg/amd-tracking skills/inference_engine/benchmark/scripts/server-job.sh at
@@ -87,6 +97,9 @@ awk -v r="$step_rate" 'BEGIN { exit !(r ~ /^[0-9]+(\.[0-9]+)?$/ && r + 0 > 0) }'
 if [ "$stall_stop" = 1 ] && [ "$stall" = 0 ] && [ "$step_window" = 0 ]; then
   echo "server-job.sh: SERVER_JOB_STALL_STOP=1 needs SERVER_JOB_STALL_DUMP=N or SERVER_JOB_STALL_STEP_WINDOW=S" >&2; exit 2
 fi
+gw_every=${SERVER_JOB_GATEWAY_METRICS_EVERY:-60}; gw_at=0; gw_ready=""; gw_kept=0; gw_addr=""
+case $gw_every in ''|*[!0-9]*)
+  echo "server-job.sh: SERVER_JOB_GATEWAY_METRICS_EVERY must be whole seconds (0: off), got '$gw_every'" >&2; exit 2 ;; esac
 case $rank_term_wait$finalize_wait in *[!0-9]*)
   echo "server-job.sh: SERVER_JOB_RANK_TERM_WAIT and SERVER_JOB_FINALIZE_WAIT must be whole seconds" >&2; exit 2 ;; esac
 server_pg() {  # the server's process group, from <run-dir>/server.json
@@ -218,6 +231,30 @@ ready() {  # the server in <run-dir>/server.json answers its readiness URL
   url=$(python3 -c 'import json,sys;print(json.load(open(sys.argv[1])).get("health_url") or "")' "$run/server.json" 2>/dev/null) || return 1
   [ -n "$url" ] && curl -sf -o /dev/null --max-time 3 "$url"
 }
+gateway_snapshot() {  # one save of the SMG gateway's /metrics into <run-dir>/gateway/ (header)
+  local addr host port stamp out tmp
+  if [ -z "$gw_addr" ]; then  # read once, again after a failed read (a restarted server logs a new port)
+    gw_addr=$(sed 's/\x1b\[[0-9;]*m//g' "$run/server.stdout.log" 2>/dev/null |
+      grep -o 'metrics_listener="[^" ]*' | tail -n 1 | sed 's/^metrics_listener="//' || true)
+  fi
+  addr=$gw_addr
+  [ -n "$addr" ] || return 0  # no SMG listener named (a reference job, or not yet logged)
+  port=${addr##*:}; host=${addr%:*}; host=${host#[}; host=${host%]}
+  case $host in 0.0.0.0|::|'') host=127.0.0.1 ;; esac
+  case $host in *:*) host="[$host]" ;; esac
+  stamp=$(date -u +%Y%m%dT%H%M%SZ); out=$run/gateway/metrics-$stamp.txt; tmp=$run/gateway/.metrics-$stamp.part
+  mkdir -p "$run/gateway"
+  if curl -sf --max-time 10 "http://$host:$port/metrics" > "$tmp" 2>/dev/null; then
+    { grep -E 'worker|policy' "$tmp" || true; } > "$out"; rm -f "$tmp"
+    gw_kept=$((gw_kept + 1))
+    [ "$gw_kept" -gt 1 ] ||
+      echo "$(date -u +%FT%TZ) gateway metrics: first snapshot from http://$host:$port/metrics, every $gw_every s, to $run/gateway" >> "$run.disk.log"
+  else
+    rm -f "$tmp"; gw_addr=""
+    echo "$(date -u +%FT%TZ) gateway metrics: no answer from http://$host:$port/metrics" >> "$run.disk.log"
+  fi
+  return 0
+}
 [ -n "$grace" ] && touch "$grace"
 bash "$job" & jpid=$!
 # A stop of this job (gpu-lease stop, a signal to this script) stops the server first: the job's manage_server
@@ -271,6 +308,10 @@ while kill -0 "$jpid" 2>/dev/null; do
       fi
       served=dumped
     fi
+  fi
+  if [ "$gw_every" -gt 0 ] && [ $(( $(date +%s) - gw_at )) -ge "$gw_every" ]; then
+    if [ -z "$gw_ready" ] && ready; then gw_ready=yes; fi
+    if [ -n "$gw_ready" ]; then gateway_snapshot; gw_at=$(date +%s); fi
   fi
   if [ -z "$fault_at" ] && grep -q 'Memory access fault\|HSA_STATUS_ERROR' "$run/server.stderr.log" 2>/dev/null; then
     fault_at=$(date +%s); echo "$(date -u +%FT%TZ) fault seen in server log" >> "$run.disk.log"

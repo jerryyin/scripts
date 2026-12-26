@@ -26,6 +26,10 @@ exit: rank 0 on SIGTERM, rank 1 on SIGINT only (1 s after it), rank 2 never (it 
 - FaultStop: a memory-fault line stops the server group as before, with no rank step (the fault watchdog's stop is
   amd-tracking's).
 
+- GatewayMetrics: SERVER_JOB_GATEWAY_METRICS_EVERY's /metrics snapshots of a server whose stdout log names SMG's
+  metrics listener (a stand-in HTTP server on a port of 26000-26999, read with the real curl), in the form
+  tokenspeed/serving/batch_log.py gateway-workers reads; none without the listener line or at 0; usage errors.
+
 - PacketDecoder: the dump's packet decoder alone (the Python it embeds), on AMD barrier-value packets with the words
   r1-lease-c's S7 dump recorded (rank 0, rocgdb-packets-265261.txt): decoded, and the waited signal read.
 
@@ -135,7 +139,11 @@ while True:
 # the server: its own group (setsid), server.json, three ranks; MODE logging writes a line every 0.3 s
 SERVER = """#!/usr/bin/env bash
 run=$1 mode=$2 here=$3
-python3 -c 'import json,os,sys;json.dump({"process_group": os.getpgid(0), "pid": os.getppid(), "health_url": "http://127.0.0.1:9/health"}, open(sys.argv[1], "w"))' "$run/server.json"
+python3 -c 'import json,os,sys;json.dump({"process_group": os.getpgid(0), "pid": os.getppid(), "health_url": os.environ.get("FAKE_HEALTH_URL", "http://127.0.0.1:9/health")}, open(sys.argv[1], "w"))' "$run/server.json"
+# SMG's start-up posture warning naming its metrics listener (TokenSpeed's gateway; ANSI colours as `ts serve` logs it)
+if [ -n "${FAKE_METRICS_LISTENER:-}" ]; then
+  printf '[smg] 2026-12-26 07:46:20 \033[33m WARN\033[0m smg::server::posture: SECURITY POSTURE: control_plane="OPEN" metrics_listener="%s serves /metrics (per-worker series named by backend address) with no authentication\n' "$FAKE_METRICS_LISTENER" >> "$run/server.stdout.log"
+fi
 i=0
 for fin in TERM INT never; do
   (exec -a "tokenspeed::scheduler_DP${i}_TP0" python3 "$here/rank.py" "$i" "$fin" "$here/events.log" "$here/traces") &
@@ -398,6 +406,133 @@ class FaultStop(_Case):
         self.assertEqual(events["rank0"], ["started", "SIGTERM", "finalized"])
         self.assertEqual(events["rank1"][:2], ["started", "SIGTERM"])
         self.assertNotIn("SIGINT", events["rank1"])
+
+
+# the SMG gateway's /metrics as a stand-in serves it: two rank workers' counters growing with each read, a policy
+# counter, and series gateway-workers does not read (the snapshot keeps only lines naming a worker or a policy)
+GATEWAY_METRICS = """# HELP smg_worker_requests_total Requests sent to each worker
+# TYPE smg_worker_requests_total counter
+smg_worker_requests_total{{worker="grpc://127.0.0.1:26991@0"}} {a}
+smg_worker_requests_total{{worker="grpc://127.0.0.1:26991@1"}} {b}
+smg_worker_requests_active{{worker="grpc://127.0.0.1:26991@0"}} 3
+smg_worker_requests_active{{worker="grpc://127.0.0.1:26991@1"}} 4
+smg_worker_selection_total{{policy="consistent_hashing"}} {c}
+smg_http_requests_total{{route="/v1/chat/completions"}} {c}
+process_resident_memory_bytes 1048576
+"""
+
+
+class GatewayMetrics(_Case):
+    """SERVER_JOB_GATEWAY_METRICS_EVERY: a TokenSpeed-like server (its stdout log names SMG's metrics listener, a
+    stand-in HTTP server on a port of 26000-26999 that also answers the readiness URL) gets the gateway's /metrics saved
+    every N s into RUN/gateway/metrics-YYYYmmddTHHMMSSZ.txt, kept to the worker and policy lines, which batch_log.py
+    gateway-workers reads per rank; the default is 60 s (one snapshot in a short job); a server log naming no listener
+    (the reference's jobs) and 0 keep none; a bad value exits 2."""
+    mode = "logging"
+    seconds = 5
+
+    def setUp(self):
+        import http.server
+        import shutil
+        import threading
+        super().setUp()
+        real = shutil.which("curl", path="/usr/bin:/bin:/usr/local/bin")
+        self.assertIsNotNone(real, "the gateway snapshot test needs curl")
+        _exe(self.d / "stub-bin" / "curl", f'#!/usr/bin/env bash\nexec {real} "$@"\n')
+        reads = self.reads = []
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                reads.append(self.path)
+                n = sum(1 for p in reads if p == "/metrics")
+                body = (GATEWAY_METRICS.format(a=10 * n, b=25 * n, c=35 * n) if self.path == "/metrics" else "ok\n").encode()
+                self.send_response(200 if self.path in ("/metrics", "/readiness") else 404)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        start = 26000 + os.getpid() % 1000
+        for port in [*range(start, 27000), *range(26000, start)]:  # this request's port block
+            try:
+                self.http = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
+                break
+            except OSError:
+                continue
+        else:
+            self.fail("no free port in 26000-26999")
+        self.port = self.http.server_address[1]
+        threading.Thread(target=self.http.serve_forever, daemon=True).start()
+        self.env.update(SERVER_JOB_STALL_DUMP="0", SERVER_JOB_STALL_STOP="0", SERVER_JOB_GATEWAY_METRICS_EVERY="1",
+                        FAKE_HEALTH_URL=f"http://127.0.0.1:{self.port}/readiness",
+                        FAKE_METRICS_LISTENER=f"127.0.0.1:{self.port}")
+
+    def tearDown(self):
+        self.http.shutdown()
+        self.http.server_close()
+        super().tearDown()
+
+    def snapshots(self) -> list[Path]:
+        return sorted((self.run_dir / "gateway").glob("metrics-*.txt")) if (self.run_dir / "gateway").is_dir() else []
+
+    def test_every_n_seconds_a_snapshot_gateway_workers_reads(self):
+        p = self.run_job()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        snaps = self.snapshots()
+        self.assertGreaterEqual(len(snaps), 2, (snaps, self.disk_log()))
+        for f in snaps:
+            self.assertRegex(f.name, r"^metrics-\d{8}T\d{6}Z\.txt$")
+            lines = f.read_text().splitlines()
+            self.assertEqual(len(lines), 7, lines)  # 2 HELP/TYPE, 4 worker and 1 policy lines; the others dropped
+            self.assertFalse(any(x.startswith(("smg_http_requests_total", "process_")) for x in lines), lines)
+        self.assertEqual(list((self.run_dir / "gateway").glob(".metrics-*")), [])
+        self.assertIn("/readiness", self.reads)
+        self.assertEqual(self.disk_log().count(f"gateway metrics: first snapshot from http://127.0.0.1:{self.port}"
+                                               f"/metrics, every 1 s, to {self.run_dir}/gateway"), 1)
+        got = subprocess.run([sys.executable, str(HERE.parent / "tokenspeed" / "serving" / "batch_log.py"),
+                              "gateway-workers", str(self.run_dir / "gateway"), "--json"],
+                             text=True, capture_output=True, check=True)
+        res = json.loads(got.stdout)
+        self.assertEqual(res["ranks"], ["0", "1"])
+        rows = res["snapshots"]
+        self.assertEqual(len(rows), len(snaps))
+        for row in rows:  # a snapshot's two ranks come from one read: 10 n and 25 n
+            self.assertEqual(row["requests_total"]["1"] * 10, row["requests_total"]["0"] * 25)
+            self.assertEqual(row["requests_active"], {"0": 3.0, "1": 4.0})
+            self.assertEqual(row["selection"], {"consistent_hashing": row["requests_total"]["0"] * 3.5})
+        totals = [row["requests_total"]["0"] for row in rows]
+        self.assertEqual(totals, sorted(set(totals)))  # later snapshots, later reads
+
+    def test_the_default_is_60_s(self):
+        del self.env["SERVER_JOB_GATEWAY_METRICS_EVERY"]
+        p = self.run_job()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(len(self.snapshots()), 1)  # the first once ready; the next is due 60 s later
+        self.assertEqual(self.reads.count("/metrics"), 1)
+
+    def assert_none_kept(self):
+        p = self.run_job()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse((self.run_dir / "gateway").exists())
+        self.assertNotIn("/metrics", self.reads)
+        self.assertEqual([x for x in self.disk_log() if "gateway" in x], [])
+
+    def test_a_server_log_without_the_listener_keeps_none(self):
+        self.env["FAKE_METRICS_LISTENER"] = ""  # the reference's jobs: vllm-router names no SMG listener
+        self.assert_none_kept()
+
+    def test_zero_keeps_none(self):
+        self.env["SERVER_JOB_GATEWAY_METRICS_EVERY"] = "0"
+        self.assert_none_kept()
+
+    def test_a_bad_value_exits_2(self):
+        for bad in ("1.5", "-1", "on"):
+            self.env["SERVER_JOB_GATEWAY_METRICS_EVERY"] = bad
+            p = self.run_job()
+            self.assertEqual(p.returncode, 2)
+            self.assertIn("SERVER_JOB_GATEWAY_METRICS_EVERY must be whole seconds", p.stderr)
 
 
 # r1-lease-c S7 stall dump (dsv41-mi355-dep8-feature-ablation, 2026-12-20), rank 0 (pid 265261),
