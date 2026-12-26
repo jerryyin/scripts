@@ -3841,6 +3841,36 @@ def test_hold_replay_balanced_chunk_carries_the_excess_and_keep_bounds_it() -> N
     assert keep["tokens_max_rank_mean"] == (3000 + 6000 + 9000 + 9000) / 4
 
 
+def test_fit3_recovers_a_planted_plane() -> None:
+    """fit3: y = 7 + 0.002 x1 + 0.01 x2 + 0.05 x3 recovered exactly from a non-degenerate grid; too few points or a
+    singular design give None coefficients."""
+    xs = [(s, m, r) for s in (1e5, 1.5e5, 2e5) for m in (2e4, 2.6e4, 3.2e4) for r in (200, 400, 600)]
+    f = batch_log.fit3([x[0] for x in xs], [x[1] for x in xs], [x[2] for x in xs],
+                       [7 + 0.002 * s + 0.01 * m + 0.05 * r for s, m, r in xs])
+    assert abs(f["a"] - 7) < 1e-6 and abs(f["b1"] - 0.002) < 1e-9 and abs(f["b2"] - 0.01) < 1e-9
+    assert abs(f["b3"] - 0.05) < 1e-9 and f["rms"] < 1e-6 and f["n"] == 27
+    assert batch_log.fit3([1, 2], [1, 2], [1, 2], [1, 2])["b1"] is None
+    assert batch_log.fit3([1, 2, 3, 4], [2, 4, 6, 8], [0, 1, 0, 1], [1, 2, 3, 4])["a"] is None
+
+
+def test_hold_replay_balanced_chunk_only_in_light_rounds() -> None:
+    """QUEUE_REPLAY_RULE's <TOKENS: two ranks extend [3000, 1000] (4,000 summed tokens) every 4 decode-only passes. A cap
+    at ALPHA 1 only below 10,000 summed tokens acts in every pass (the ALPHA 1 replay: rank 0 carries 1,875 at the end);
+    only below 5,000 it acts in the first pass alone (2,000 run, 1,000 carried), then the 5,000 the ranks would run is
+    not below it and the carry runs; only below 4,000 it never acts, so the replay is the record (busiest over mean 1.5, nothing carried). Each cadence
+    has its extend passes' p90 ms."""
+    ps = _queue_passes([[3000, 1000]] * 5, 4)
+    hr = batch_log.hold_replay(ps, [("a1", None, None, 1.0), ("hi", None, None, 1.0, None, 10000),
+                                    ("lo", None, None, 1.0, None, 4000), ("mid", None, None, 1.0, None, 5000)], floor=4, mix_slope_ms=0.0, acceptance=3.5,
+                               cap=200000, max_slope_ms=0.1)
+    a1, hi, lo, mid = hr["holds"]
+    assert a1["carry_end"] == hi["carry_end"] == 1875 and a1["light"] is None and hi["light"] == 10000
+    assert mid["carry_end"] == 0 and mid["tokens_max_rank_mean"] == (2000 + 4000 + 3000 + 3000) / 4
+    assert abs(hi["busiest_over_mean"] - a1["busiest_over_mean"]) < 1e-12
+    assert lo["carry_end"] == 0 and abs(lo["busiest_over_mean"] - 1.5) < 1e-12 and lo["d_ms_per_token"] == 0.0
+    assert hr["count"]["extend_ms_p90"] == 500.0 and a1["extend_ms_p90"] < 500.0
+
+
 def test_hold_replay_cost_rule_releases_by_cost_or_deadline() -> None:
     """vLLM's cost rule (QUEUE_REPLAY_RULE): two balanced ranks fill 10 tokens a ms each toward a 30,000 budget; with
     F 100 ms and a negligible TTFT weight the stall cost 0.5 x D x F x (1 - S / sum B) reaches 0 only when both are
@@ -3884,12 +3914,16 @@ def test_itl_budget_hold_replay_per_rank_on_the_cli() -> None:
         assert hr["count"]["carry_end"] == 0 and hr["count"]["decode_only_between"] == 4.0
         c, b = hr["holds"]
         assert c["hold_ms"] == "cost" and b["alpha"] == 1.0 and b["keep"] == 1
-        assert "extend_fit_sum_and_max" in out["timeline"]["summary"]
+        assert "extend_fit_sum_and_max" in out["timeline"]["summary"] and "extend_fit_sum_max_rows" in out["timeline"]["summary"]
         text = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
         assert "per-rank queue (QUEUE_REPLAY_RULE)" in text and "| b (count, floor 4, chunk cap 1 x mean, carried at most 1) |" in text
+        lt = json.loads(subprocess.run(cmd + ["--hold-replay", "l=count/1.0<100000000", "--json"], capture_output=True,
+                                       text=True, check=True).stdout)["timeline"]["summary"]["carried_view"]["hold_replay"][0]
+        assert lt["holds"][2]["light"] == 100000000 and lt["holds"][2]["alpha"] == 1.0
         base = cmd[:cmd.index("--hold-replay")]
         for bad_args, why in ((["--hold-replay", "x=count:1"], "LABEL=MS"), (["--hold-replay", "x=count/0.5"], "ALPHA >= 1"),
-                              (["--hold-replay", "x=count@4:2"], "LABEL=MS")):
+                              (["--hold-replay", "x=count@4:2"], "LABEL=MS"), (["--hold-replay", "x=count<5"], "LABEL=MS"),
+                              (["--hold-replay", "x=count/1.2<0"], "TOKENS >= 1")):
             bad = subprocess.run(base + bad_args, capture_output=True, text=True)
             assert bad.returncode == 2 and why in bad.stderr, (bad_args, bad.stderr)
         i = base.index("--hold-max-slope")
