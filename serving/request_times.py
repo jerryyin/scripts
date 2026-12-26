@@ -61,6 +61,12 @@ up to the ratio's: busy sessions, the cycle's TTFT, decode and pause, tokens a r
 aggregate against the client (THROUGHPUT_SPLIT_RULE); SPLIT_JSON, B's itl-budget chunk_split against A, splits the
 decode factor by the ITL split's terms. --json carries "throughput_splits" and each input's "throughput_terms".
 
+--steer A,B (repeatable) [--steer-fit A,B,C...] [--steer-price LABEL=NAME:MS,...]: the steering chain as a model
+(STEER_RULE): B's total tok/s/GPU from its pooled decode ms per output token and TTFT through the session rule, with A's
+workload terms held (open loop) and with the --steer-fit runs' terms as lines in the cycle (closed loop, and leave-one-
+out), each with its error against B's measured total; --steer-price prices pieces of ms per output token at a run in
+total tok/s/GPU both ways. --json carries "steer".
+
 --window [LABEL=]START,END (UTC, ISO 8601 with or without a Z, e.g. a probe window line of a point's windows-*.txt;
 repeatable: LABEL= for one input, without it for every input that has none of its own) keeps an input's profiling
 requests that END inside [START, END] (WINDOW_RULE), so an hour's first 2,400 s of profile reads as a probe-length
@@ -559,6 +565,128 @@ def parse_input(arg):
     return arg, arg
 
 
+STEER_RULE = (
+    "the steering chain as a model (STEER_RULE; a model, not a measurement): time per output token sets request time, "
+    "request time with the client's pause sets each session's request rate, the rate times tokens a request sets total "
+    "throughput. From a run's two steering numbers, pooled decode ms per output token p and mean TTFT t (s), and the "
+    "workload terms w = busy sessions B, pause a request z (s), decode tokens a request N, prompt and output tokens a "
+    "request P and O (SESSION_RULE, THROUGHPUT_SPLIT_RULE's cycle): cycle c = t + p N / 1000 + z, requests/s = B / c, "
+    "total tok/s/GPU = (B / c) (P + O) / G (G the aggregate's GPUs). Open loop (O): w held at a base run A's. Closed "
+    "loop (C): each term of w a least-squares line in the cycle over the fit runs (--steer-fit, runs of one length and "
+    "concurrency: a faster engine moves its sessions further through their trajectories, so the requests in the "
+    "window carry more prompt tokens), c solved by fixed point c = t + p N(c) / 1000 + z(c); with three or more fit "
+    "runs besides B, also leave-one-out (C fitted without B); a fit whose cycle map has slope p b_N / 1000 + b_z "
+    "of 1 or more has no fixed point: its cycle and total are NaN, never an unconverged value. Error = measured / predicted - 1. --steer-price "
+    "LABEL=NAME:MS,... prices pieces of pooled ms per output token at a run: the total tok/s/GPU ratio if p were lower by "
+    "each piece, open loop (that run's w) and closed loop (the fit's w(c)).")
+
+
+def _line(xs, ys):
+    n = len(xs)
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    b = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx if sxx > 0 else 0.0
+    return my - b * mx, b
+
+
+STEER_TERMS = ("busy_sessions", "pause_s", "decode_tokens", "prompt_tokens", "output_tokens")
+
+
+def steer_terms(r):
+    """A summarize record's steering numbers and workload terms (STEER_RULE)."""
+    t, sr = r["throughput_terms"], r["session_rule"]
+    return {"p_ms": t["pooled_ms_per_token"], "ttft_s": t["ttft_part_s"], "busy_sessions": sr["busy_sessions"],
+            "pause_s": sr["pause_per_request_s"], "decode_tokens": t["decode_tokens_per_request"],
+            "prompt_tokens": t["input_tokens_mean"], "output_tokens": t["output_tokens_mean"],
+            "cycle_s": sr["cycle_s"], "gpus": r.get("num_gpus") or 8,
+            "measured_total": r.get("total_tput_per_gpu")}
+
+
+def steer_fit(recs):
+    """STEER_RULE's closed-loop workload: each term a line in the cycle over the records."""
+    terms = [steer_terms(r) for r in recs]
+    cs = [x["cycle_s"] for x in terms]
+    return {k: _line(cs, [x[k] for x in terms]) for k in STEER_TERMS} | {"runs": [r["label"] for r in recs]}
+
+
+def steer_predict(p_ms, ttft_s, w=None, fit=None, gpus=8):
+    """STEER_RULE: total tok/s/GPU from p and t, with w fixed (open) or w(c) from fit (closed)."""
+    if fit is None:
+        c = ttft_s + p_ms * w["decode_tokens"] / 1e3 + w["pause_s"]
+        ww = w
+    else:
+        f = lambda k, c: fit[k][0] + fit[k][1] * c  # noqa: E731
+        slope = p_ms * fit["decode_tokens"][1] / 1e3 + fit["pause_s"][1]
+        c = 40.0
+        if math.isfinite(p_ms) and abs(slope) >= 1:
+            # STEER_RULE: c = t + p N(c) / 1000 + z(c) has no attracting fixed point: the cycle and total are not a
+            # number (as for an infinite p, a prediction whose prompt-carrying round never ends), never an
+            # unconverged value
+            c = float("nan")
+        for _ in range(200 if c == c else 0):
+            c2 = ttft_s + p_ms * f("decode_tokens", c) / 1e3 + f("pause_s", c)
+            if abs(c2 - c) < 1e-12:
+                break
+            c = c2
+        ww = {k: f(k, c) for k in STEER_TERMS}
+    total = ww["busy_sessions"] / c * (ww["prompt_tokens"] + ww["output_tokens"]) / gpus
+    return {"cycle_s": c, "requests_per_s": ww["busy_sessions"] / c, "total": total, "terms": ww}
+
+
+def steer(by_label, pairs, fit_labels, prices=()):
+    """STEER_RULE over --steer A,B pairs, the --steer-fit runs and --steer-price pieces."""
+    fit = steer_fit([by_label[x] for x in fit_labels]) if len(fit_labels) >= 2 else None
+    out = {"rule": STEER_RULE, "fit": fit, "pairs": [], "prices": []}
+    for a, b in pairs:
+        ta, tb = steer_terms(by_label[a]), steer_terms(by_label[b])
+        row = {"a": a, "b": b, "measured_b": tb["measured_total"], "p_ms": tb["p_ms"], "ttft_s": tb["ttft_s"]}
+        o = steer_predict(tb["p_ms"], tb["ttft_s"], w=ta, gpus=tb["gpus"])
+        row["open"] = {"total": o["total"], "error": tb["measured_total"] / o["total"] - 1, "cycle_s": o["cycle_s"]}
+        if fit:
+            c = steer_predict(tb["p_ms"], tb["ttft_s"], fit=fit, gpus=tb["gpus"])
+            row["closed"] = {"total": c["total"], "error": tb["measured_total"] / c["total"] - 1, "cycle_s": c["cycle_s"]}
+            rest = [x for x in fit_labels if x != b]
+            if b in fit_labels and len(rest) >= 3:
+                lf = steer_fit([by_label[x] for x in rest])
+                lo = steer_predict(tb["p_ms"], tb["ttft_s"], fit=lf, gpus=tb["gpus"])
+                row["closed_loo"] = {"total": lo["total"], "error": tb["measured_total"] / lo["total"] - 1,
+                                     "cycle_s": lo["cycle_s"]}
+        out["pairs"].append(row)
+    for lab, pieces in prices:
+        t = steer_terms(by_label[lab])
+        base_o = steer_predict(t["p_ms"], t["ttft_s"], w=t, gpus=t["gpus"])
+        base_c = steer_predict(t["p_ms"], t["ttft_s"], fit=fit, gpus=t["gpus"]) if fit else None
+        for name, ms in pieces:
+            o = steer_predict(t["p_ms"] - ms, t["ttft_s"], w=t, gpus=t["gpus"])
+            row = {"run": lab, "piece": name, "ms": ms, "open_ratio": o["total"] / base_o["total"]}
+            if fit:
+                c = steer_predict(t["p_ms"] - ms, t["ttft_s"], fit=fit, gpus=t["gpus"])
+                row["closed_ratio"] = c["total"] / base_c["total"]
+            out["prices"].append(row)
+    return out
+
+
+def render_steer(st):
+    f = lambda v, d=1: "-" if v is None else f"{v:,.{d}f}"  # noqa: E731
+    out = ["== steering chain (STEER_RULE)"]
+    if st["fit"]:
+        out.append("closed-loop fit over " + ", ".join(st["fit"]["runs"]) + ": " + "; ".join(
+            f"{k} = {st['fit'][k][0]:.4f} + {st['fit'][k][1]:.6f} x cycle" for k in STEER_TERMS))
+    out += ["| A (open-loop base) | B | p ms | TTFT s | B measured total | open: predicted (error) | closed: predicted "
+            "(error) | closed, B left out: predicted (error) |", "|---|---|---|---|---|---|---|---|"]
+    for r in st["pairs"]:
+        cell = lambda k: "-" if k not in r else f"{f(r[k]['total'])} ({100 * r[k]['error']:+.3f} %)"  # noqa: E731
+        out.append(f"| {r['a']} | {r['b']} | {r['p_ms']:.4f} | {r['ttft_s']:.4f} | {f(r['measured_b'])} | {cell('open')} | "
+                   f"{cell('closed')} | {cell('closed_loo')} |")
+    if st["prices"]:
+        out += ["", "| run | piece | ms per output token | total tok/s/GPU ratio, open loop | closed loop |",
+                "|---|---|---|---|---|"]
+        for r in st["prices"]:
+            out.append(f"| {r['run']} | {r['piece']} | {r['ms']:.4f} | {r['open_ratio']:.4f} | "
+                       f"{'-' if 'closed_ratio' not in r else format(r['closed_ratio'], '.4f')} |")
+    return "\n".join(out)
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("inputs", nargs="+", metavar="[LABEL=]PROFILE_EXPORT_JSONL")
@@ -578,6 +706,15 @@ def main(argv=None):
                     help="keep the profiling requests that END inside [START, END] (UTC ISO 8601, e.g. a window line "
                          "of a point's windows-*.txt; WINDOW_RULE): LABEL= for that input, without it for every input "
                          "without its own; a point's aggregate figures are recomputed over the kept requests")
+    ap.add_argument("--steer", action="append", default=[], metavar="A,B",
+                    help="the steering chain (STEER_RULE): B's total tok/s/GPU predicted from B's pooled ms per output "
+                         "token and TTFT, A's workload (open loop) and the --steer-fit runs' (closed loop) (repeatable)")
+    ap.add_argument("--steer-fit", default="", metavar="A,B,C...",
+                    help="--steer: the runs whose workload terms are fitted as lines in the cycle (one length, one "
+                         "concurrency)")
+    ap.add_argument("--steer-price", action="append", default=[], metavar="LABEL=NAME:MS[,NAME:MS...]",
+                    help="--steer: the total tok/s/GPU ratio at LABEL if its pooled ms per output token were lower by "
+                         "each piece MS (repeatable)")
     a = ap.parse_args(argv)
     quiet = a.json == "-"
     windows = {}
@@ -671,8 +808,25 @@ def main(argv=None):
         tsplits.append(throughput_split(by_label[ab[0]], by_label[ab[1]], split))
         if not quiet:
             print(render_throughput_split(tsplits[-1]))
+    steer_out = None
+    if a.steer or a.steer_price:
+        sp = [tuple(x.split(",")) for x in a.steer]
+        fl = [x for x in a.steer_fit.split(",") if x]
+        prices = []
+        for x in a.steer_price:
+            lab, _, rest = x.partition("=")
+            prices.append((lab, [(n, float(v)) for n, _, v in (y.rpartition(":") for y in rest.split(","))]))
+        bad = [y for pr in sp for y in pr if y not in by_label] + [y for y in fl if y not in by_label] + \
+            [lab for lab, _ in prices if lab not in by_label]
+        if bad or any(len(pr) != 2 for pr in sp):
+            ap.error(f"--steer / --steer-fit / --steer-price: unknown or malformed labels {bad}")
+        steer_out = steer(by_label, sp, fl, prices)
+        if not quiet:
+            print(render_steer(steer_out))
     if a.json:
         doc = {"session_rule": SESSION_RULE, "inputs": recs}
+        if steer_out:
+            doc.update(steer=steer_out)
         if pairs:
             doc.update(pairs=pair_out, spread=spread)
         if groups:

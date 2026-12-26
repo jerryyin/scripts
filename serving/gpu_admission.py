@@ -25,12 +25,14 @@ the host's PID namespace, and the abort GPU's other KFD PIDs with the sample eac
 replays that abort rule over a recorded window (replay_abort()) without writing anything.
 
   gpu_admission.py window memory --out DIR [--out DIR ...] --vram-total BYTES [--text] [--no-series]
-      [--foreign-starts]
+      [--foreign-starts | --no-compute-visitors [--max-visit-s S] [--json-out F]]
 
 reads recorded windows' samples (memory_timeline()): per measured GPU our server's, our memory holder's,
 foreign and free VRAM over the window, foreign grabs (>= 32 GiB in one step, with the free memory before)
 and short foreign jobs; --foreign-starts prints instead the foreign PIDs grouped by first sample
-(render_foreign_starts(): another tenant's job that opens every GPU at once is one row).
+(render_foreign_starts(): another tenant's job that opens every GPU at once is one row); --no-compute-visitors
+[--max-visit-s 30] [--json-out F] judges each foreign PID-GPU pair and the window by NO_COMPUTE_VISITOR_RULE (a
+process that holds memory, does no compute and leaves our server's memory unchanged; exit 3 when a window is void).
 
   gpu_admission.py capacity --log server.stderr.log [--attention-dp 4] [--min-token-capacity N] [--out F]
 
@@ -2926,6 +2928,126 @@ def render_foreign_starts(timeline: dict, gap: float = 1.0) -> str:
     return "\n".join(lines)
 
 
+
+NO_COMPUTE_VISITOR_RULE = (
+    "the standing orders' void rule for a foreign process that does no compute (campaign dsv41-mi355-dep8-catch-up-"
+    "vllm, 2026-12-26): a window with another user's process on a measured GPU is void, except a process that holds "
+    "GPU memory and does no compute (no GPU time of its own in the window: KFD cu_occupancy 0 in every sample it "
+    "appears in, its SDMA time unchanged between its samples, and the window verdict flags no foreign-activity "
+    "violation for it), lasts at most MAX s (bounded above by the sample before its first appearance to the sample "
+    "after its last) and leaves our server's memory on that GPU unchanged (the own KFD PIDs' VRAM summed on the GPU, "
+    "the sample before its first appearance against the sample after its last): that window is admissible and the "
+    "process is listed with the result. Any other violation (a sampler gap included: the sampler-gap rule admits "
+    "only windows with no other user's process at all) leaves the window to the window verdict and gap rule. Beside "
+    "each process: the GPU's device busy percent in its samples and over the window (the whole GPU's, our server's "
+    "work included: context, not the process's own GPU time).")
+
+
+def no_compute_visitors(meta: dict, samples: list[dict], max_visit_s: float = 30.0) -> dict:
+    """NO_COMPUTE_VISITOR_RULE over one window: each foreign KFD PID-GPU pair with its samples, presence, bounds,
+    largest cu_occupancy and queues, SDMA change and our server's VRAM on that GPU before and after; the window
+    verdict's violations by kind and pid; and the window's verdict under the rule."""
+    verdict = window_verdict(meta, samples)
+    samples = [_norm_sample(x) for x in samples]
+    own = {int(pid) for pid in verdict.get("own", {}).get("kfd_pids", {})}
+    gpu_ids = [int(g) for g in meta["gpu_ids"]]
+    pairs: dict[tuple[int, int], dict] = {}
+    for i, sample in enumerate(samples):
+        for pid, row in sample["kfd"].items():
+            if pid in own:
+                continue
+            for gpu, g in row.items():
+                if gpu not in gpu_ids:
+                    continue
+                v = pairs.setdefault((gpu, pid), {"gpu": gpu, "pid": pid, "first": i, "last": i, "samples": 0,
+                                                  "max_vram": 0, "max_cu_occupancy": 0, "max_queues": 0,
+                                                  "sdma_change_us": 0, "_sdma": None})
+                v["last"] = i
+                v["samples"] += 1
+                v["max_vram"] = max(v["max_vram"], int(g.get("vram") or 0))
+                v["max_cu_occupancy"] = max(v["max_cu_occupancy"], int(g.get("cu_occupancy") or 0))
+                v["max_queues"] = max(v["max_queues"], int(g.get("queues") or 0))
+                sd = g.get("sdma_us")
+                if sd is not None:
+                    if v["_sdma"] is not None:
+                        v["sdma_change_us"] += abs(int(sd) - int(v["_sdma"]))
+                    v["_sdma"] = sd
+
+    def server_vram(i: int, gpu: int) -> int | None:
+        if i < 0 or i >= len(samples):
+            return None
+        return sum(int(row.get(gpu, {}).get("vram") or 0) for pid, row in samples[i]["kfd"].items() if pid in own)
+
+    kinds_by_pid: dict[str, dict[str, int]] = {}
+    other: dict[str, int] = {}
+    for viol in verdict.get("violations", []):
+        if viol.get("pid") is None or viol.get("kind") == "sampler-gap":
+            other[str(viol.get("kind"))] = other.get(str(viol.get("kind")), 0) + 1
+            continue
+        k = kinds_by_pid.setdefault(str(viol["pid"]), {})
+        k[str(viol["kind"])] = k.get(str(viol["kind"]), 0) + 1
+    visitors = []
+    for (gpu, pid), v in sorted(pairs.items(), key=lambda kv: (kv[1]["first"], kv[0])):
+        first, last = v["first"], v["last"]
+        before, after = first - 1, last + 1
+        t = lambda i: samples[i]["t"]  # noqa: E731
+        seen_s = t(last) - t(first)
+        bound_s = (t(min(after, len(samples) - 1)) - t(max(before, 0))) if len(samples) > 1 else 0.0
+        sv_before, sv_after = server_vram(before, gpu), server_vram(after, gpu)
+        kinds = kinds_by_pid.get(str(pid), {})
+        busy = [samples[i]["busy"].get(gpu) for i in range(first, last + 1) if samples[i]["busy"].get(gpu) is not None]
+        busy_all = [x["busy"].get(gpu) for x in samples if x["busy"].get(gpu) is not None]
+        checks = {
+            "no_compute": v["max_cu_occupancy"] == 0 and v["sdma_change_us"] == 0
+            and not any(k.startswith("foreign-activity") for k in kinds),
+            "within_max_s": bound_s <= max_visit_s and before >= 0 and after < len(samples),
+            "server_memory_unchanged": sv_before is not None and sv_after is not None and sv_before == sv_after,
+            "only_presence_violations": set(kinds) <= {"foreign-appeared", "foreign-vram"},
+        }
+        visitors.append({
+            "gpu": gpu, "pid": pid, "samples": v["samples"],
+            "first_utc": samples[first].get("utc"), "last_utc": samples[last].get("utc"),
+            "seen_s": round(seen_s, 3), "bound_s": round(bound_s, 3),
+            "max_vram_bytes": v["max_vram"], "max_cu_occupancy": v["max_cu_occupancy"],
+            "max_queues": v["max_queues"], "sdma_change_us": v["sdma_change_us"],
+            "server_vram_before": sv_before, "server_vram_after": sv_after,
+            "gpu_busy_during": {"min": min(busy), "mean": sum(busy) / len(busy)} if busy else None,
+            "gpu_busy_window_mean": sum(busy_all) / len(busy_all) if busy_all else None,
+            "violation_kinds": kinds, "checks": checks, "passes": all(checks.values()),
+        })
+    admissible = bool(verdict.get("admissible")) or (
+        bool(visitors) and all(x["passes"] for x in visitors) and not other
+        and set(kinds_by_pid) <= {str(x["pid"]) for x in visitors})
+    return {"rule": NO_COMPUTE_VISITOR_RULE.replace("MAX s", f"{max_visit_s:g} s"), "max_visit_s": max_visit_s,
+            "window_verdict_admissible": bool(verdict.get("admissible")), "other_violations": other,
+            "visitors": visitors, "admissible": admissible,
+            "start_utc": samples[0].get("utc") if samples else None,
+            "end_utc": samples[-1].get("utc") if samples else None, "samples": len(samples)}
+
+
+def render_no_compute_visitors(res: dict) -> str:
+    lines = [f"window {res['start_utc']} .. {res['end_utc']} ({res['samples']} samples): window verdict admissible "
+             f"{res['window_verdict_admissible']}; other violations {res['other_violations'] or 'none'}; "
+             f"under the no-compute visitor rule (at most {res['max_visit_s']:g} s): "
+             f"{'ADMISSIBLE' if res['admissible'] else 'VOID'}",
+             "| gpu | pid | samples | first UTC | last UTC | seen s | bound s | max GiB | max cu_occupancy | max queues | "
+             "SDMA change us | GPU busy % during (min / mean; window mean) | our VRAM before = after (bytes) | violations | "
+             "passes |",
+             "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for x in res["visitors"]:
+        kinds = ", ".join(f"{k} {n}" for k, n in sorted(x["violation_kinds"].items())) or "-"
+        failed = [k for k, ok in x["checks"].items() if not ok]
+        lines.append(
+            f"| {x['gpu']} | {x['pid']} | {x['samples']} | {x['first_utc']} | {x['last_utc']} | {x['seen_s']:.3f} | "
+            f"{x['bound_s']:.3f} | {x['max_vram_bytes'] / (1 << 30):.3f} | {x['max_cu_occupancy']} | {x['max_queues']} | "
+            f"{x['sdma_change_us']} | "
+            + ("-" if not x["gpu_busy_during"] else f"{x['gpu_busy_during']['min']} / {x['gpu_busy_during']['mean']:.1f}; "
+               f"{x['gpu_busy_window_mean']:.1f}") + " | "
+            f"{x['server_vram_before']} {'=' if x['checks']['server_memory_unchanged'] else '!='} "
+            f"{x['server_vram_after']} | {kinds} | {'yes' if x['passes'] else 'no: ' + ', '.join(failed)} |")
+    return "\n".join(lines)
+
+
 LOAD_WINDOW_RULE = (
     "load-window verdict: admissible = the window verdict is admissible (ADMISSIBILITY_RULE); tolerable = its "
     "only violations are sampler-gap and no other user's process appears in it (no foreign KFD PID in any sample: "
@@ -4214,6 +4336,15 @@ def _window_main(argv: list[str]) -> int:
         action="store_true",
         help="instead of JSON or --text: the foreign PIDs grouped by first sample, a table (render_foreign_starts)",
     )
+    memory.add_argument(
+        "--no-compute-visitors",
+        action="store_true",
+        help="instead of JSON or --text: each foreign PID-GPU pair judged by NO_COMPUTE_VISITOR_RULE (the standing "
+        "orders' void rule for a process that holds memory and does no compute) and the window's verdict under it, "
+        "a table (with --json-out also JSON)",
+    )
+    memory.add_argument("--max-visit-s", type=float, default=30.0, help="--no-compute-visitors: the longest visit")
+    memory.add_argument("--json-out", type=Path, help="--no-compute-visitors: the results as JSON, one per --out")
     gaps = sub.add_parser(
         "gaps",
         help="the sample gaps over the limit of finished windows: each with the read time of the sample "
@@ -4283,6 +4414,16 @@ def _window_main(argv: list[str]) -> int:
         return 0
 
     if args.action == "memory":
+        if args.no_compute_visitors:
+            results = {}
+            for out in args.out:
+                res = no_compute_visitors(*read_window(out), args.max_visit_s)
+                results[str(out)] = res
+                print(f"== {out}")
+                print(render_no_compute_visitors(res))
+            if args.json_out:
+                args.json_out.write_text(json.dumps(results, indent=1, sort_keys=True) + "\n")
+            return 0 if all(r["admissible"] for r in results.values()) else 3
         for out in args.out:
             timeline = memory_timeline(*read_window(out), args.vram_total, args.holder_pgid)
             if args.foreign_starts:

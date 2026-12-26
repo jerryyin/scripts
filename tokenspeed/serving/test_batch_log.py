@@ -3343,3 +3343,100 @@ def test_rebalance_mode_cli_and_a_log_without_rebalances(tmp_path) -> None:
     bad = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log), "--span", "-1"],
                          capture_output=True, text=True)
     assert bad.returncode == 2
+
+
+# books (BOOKS_RULE): the pieces add up to the measured gaps, equal work by fits and bins, the P90 model's identity,
+# and carried_view's decode_bins
+
+
+def _books_inputs():
+    k, s, s_ref = 3.5, 0.06, 0.04
+    ld, ld_ref, lm, lm_ref = 30.0, 20.0, 500.0, 400.0
+    terms = [
+        {"term": "decode_only_length", "this": ld, "ref": ld_ref, "ms_per_token": (1 - s) * (ld - ld_ref) / k,
+         "fit_this": [10.0, 0.2], "fit_ref": [5.0, 0.2], "x_this": 80.0, "x_ref": 60.0, "equal_work_ms_a_pass": 5.0},
+        {"term": "mix_length", "this": lm, "ref": lm_ref, "ms_per_token": s * (lm - lm_ref) / k,
+         "fit_this": [100.0, 0.012], "fit_ref": [50.0, 0.011], "x_this": 30000.0, "x_ref": 32000.0,
+         "equal_work_ms_a_pass": 60.0},
+        {"term": "mix_row_share", "this": s, "ref": s_ref, "ms_per_token": (s - s_ref) * (lm_ref - ld_ref) / k},
+        {"term": "acceptance", "this": k, "ref": k, "ms_per_token": 0.0}]
+    this_rebuilt = ((1 - s) * ld + s * lm) / k
+    ref_rebuilt = ((1 - s_ref) * ld_ref + s_ref * lm_ref) / k
+    it = {"step_split_max": [{"terms": terms, "this_rebuilt_ms": this_rebuilt, "ref_rebuilt_ms": ref_rebuilt}],
+          "step_split": [{"ref_outside_steps_share_mean": 0.001}],
+          "timeline": {"summary": {"ranks": list(range(8)),
+                                   "carried_view": {"rows": {"decode-only": {"row_weighted": 560.0}}},
+                                   "carried": {"mix": {"prompt_tokens_sum_row_weighted": 200000.0}}},
+                       "reconciliation": {"acceptance": k, "host_gap_excess_ms_per_token": 0.15}},
+          "chunk_split": {"band_split": {
+              "terms": [{"term": "short_gap_length", "ms": 1.0}, {"term": "long_gap_length", "ms": 2.0},
+                        {"term": "long_gap_share", "ms": 1.5}, {"term": "tokens_per_chunk", "ms": 0.01},
+                        {"term": "tail", "ms": 0.0}, {"term": "band_offset", "ms": 0.05}],
+              "difference_ms": 4.56, "this_s": 0.058, "this_k": 3.48, "this_p90_ms": 20.0, "ref_p90_ms": 15.44,
+              "length_parts": [{"model": "max", "short_gap_length": {"band_selection": 0.1},
+                                "long_gap_length": {"band_selection": 0.3}}]}}}
+    st = {"ranks": {str(r): {} for r in range(8)},
+          "dp_steps": {"kinds": {"decode_only": {"sum_decode_rows_row_weighted": 400.0},
+                                 "prompt": {"sum_prompt_tokens_row_weighted": 210000.0}}}}
+    rt_this = {"throughput_terms": {"pooled_ms_per_token": this_rebuilt - 0.09}}
+    rt_ref = {"throughput_terms": {"pooled_ms_per_token": ref_rebuilt + 0.03}}
+    return it, st, rt_this, rt_ref
+
+
+def test_books_pieces_add_up_to_the_measured_gaps() -> None:
+    it, st, rt_this, rt_ref = _books_inputs()
+    b = batch_log.books_pieces(it, st, rt_this, rt_ref)
+    po, p9 = b["pooled"], b["p90"]
+    gap = rt_this["throughput_terms"]["pooled_ms_per_token"] - rt_ref["throughput_terms"]["pooled_ms_per_token"]
+    assert abs(sum(po["pieces"].values()) - gap) < 1e-12 and abs(po["measured_gap"] - gap) < 1e-12
+    assert abs(sum(p9["pieces"].values()) - 4.56) < 1e-12
+    d = b["per_pass"]["decode"]
+    # x_bar this 560 / 8 = 70, ref 400 / 8 = 50, phi_ref 60 / 50 = 1.2: imbalance 0.2 (80 - 84), load 0.2 x 1.2 x 20
+    assert abs(d["imbalance"] - (-0.8)) < 1e-12 and abs(d["load"] - 4.8) < 1e-12 and d["equal_work"] == 5.0
+    w = (1 - 0.06) / 3.5
+    assert abs(w * (d["equal_work"] + d["imbalance"] + d["load"] + d["rest"]) - d["term_ms_per_token"]) < 1e-12
+    assert abs(po["pieces"]["a_decode_only_equal_work"] - w * 5.0) < 1e-12
+    assert abs(po["pieces"]["e_host_gaps_and_outside"] - (0.15 - 0.001 * po["ref_rebuilt"])) < 1e-12
+    assert abs(po["pieces"]["f_client_against_server"] - (-0.09 - 0.03)) < 1e-12
+    wb = (1 - 0.058) / 3.48
+    assert abs(p9["pieces"]["a_decode_only_equal_work"] - wb * 5.0) < 1e-12
+    assert abs(p9["pieces"]["f_band_selection"] - 0.4) < 1e-12
+
+
+def test_books_p90_model_is_the_band_identity_on_the_clients_own_pieces() -> None:
+    pt = {"short_gap_length": 34.0, "long_gap_length": 580.0, "long_gap_share": 0.058, "tokens_per_chunk": 3.5}
+    sb, ms, ml, kb, off = 0.06, 36.0, 620.0, 3.48, -0.02
+    mean = ((1 - sb) * ms + sb * ml) / kb
+    band = {"band": {"terms": {"s": sb, "short_gap_ms": ms, "long_gap_ms": ml, "tokens_per_chunk": kb},
+                     "gap_itl_mean_ms": mean}, "itl_p90_ms": mean + off, "all": {"itl_mean_ms": 18.0}}
+    rounds = {"seen": {"LD_ms": 34.0, "LM_ms": 580.0, "mix_row_share": 0.058}, "tokens_a_step": 3.5}
+    m = batch_log.books_p90_model(rounds, band, pt, (band, pt))
+    assert abs(m["p90_own_selection_ms"] - (mean + off)) < 1e-9 and abs(m["p90_own_selection_error"]) < 1e-12
+    assert abs(m["p90_no_selection_ms"] - ((1 - 0.058) * 34.0 + 0.058 * 580.0) / 3.5) < 1e-12
+    assert abs(m["own_selection"]["r_s"] - sb / 0.058) < 1e-12
+
+
+def test_books_fit_se_and_bins() -> None:
+    xs = [float(x) for x in range(1, 41)]
+    ys = [2.0 + 0.5 * x + (0.3 if i % 2 else -0.3) for i, x in enumerate(xs)]
+    f = batch_log._fit_resid(xs, ys)
+    n, xm = len(xs), sum(xs) / len(xs)
+    sxx = sum((x - xm) ** 2 for x in xs)
+    want = f["rms"] * (1 / n + (10.0 - xm) ** 2 / sxx) ** 0.5
+    assert abs(batch_log._fit_se(f, 10.0) - want) < 1e-9
+    this = [{"lo": 0, "hi": 50, "passes": 40, "ms_p50": 12.0}, {"lo": 50, "hi": 100, "passes": 5, "ms_p50": 30.0}]
+    ref = [{"lo": 0, "hi": 50, "passes": 100, "ms_p50": 10.0}, {"lo": 50, "hi": 100, "passes": 100, "ms_p50": 11.0},
+           {"lo": 100, "hi": 150, "passes": 50, "ms_p50": 13.0}]
+    b = batch_log._bins_equal_work(this, ref, 30)
+    assert b["weighted_diff_ms"] == 2.0 and b["ref_passes_covered"] == 0.4 and len(b["bins"]) == 1
+
+
+def test_carried_view_decode_bins() -> None:
+    ps = [{"kind": "decode-only", "ms": 20.0 + i, "t0": i * 0.1, "T": 0, "Tmax": 0, "R": 40 + 30 * i, "Rmax": 6 + 4 * i,
+           "n": 8} for i in range(6)]
+    cv = batch_log.carried_view(ps, 1.0, fit_max_ms=1000.0)
+    sb = {(b["lo"], b["hi"]): b for b in cv["decode_bins"]["sum_rows"]}
+    assert sb[(0, 50)]["passes"] == 1 and sb[(50, 100)]["passes"] == 1 and sb[(100, 150)]["passes"] == 2
+    assert sb[(100, 150)]["ms_p50"] == 22.5 and sb[(100, 150)]["R_mean"] == 115.0
+    mb = {(b["lo"], b["hi"]): b for b in cv["decode_bins"]["max_rows"]}
+    assert sum(b["passes"] for b in mb.values()) == 6 and mb[(8, 16)]["R_mean"] == 85.0

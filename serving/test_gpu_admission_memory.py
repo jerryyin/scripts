@@ -179,5 +179,38 @@ class MemoryTimelineTest(unittest.TestCase):
             self.assertIn("88:200.0", text)
 
 
+class NoComputeVisitorTest(unittest.TestCase):
+    """no_compute_visitors (window memory --no-compute-visitors, NO_COMPUTE_VISITOR_RULE)."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.admission = load_module("gpu_admission_ncv", SHARED_DIR / "gpu_admission.py")
+
+    def window(self, visitor_active=False, server_after=123 * GiB, last=3.0):
+        meta = dict(META, max_gap_s=1.0)
+        s = [sample(0.5 * i, 0, 123 * GiB, {}) for i in range(4)]
+        t = 2.0
+        while t <= last:
+            s.append(sample(t, 0, 123 * GiB, {77: (GiB // 2, visitor_active)}))
+            t += 0.5
+        s += [sample(t + 0.5 * i, 0, server_after, {}) for i in range(4)]
+        return meta, s
+
+    def test_a_brief_visitor_without_compute_is_admissible(self) -> None:
+        res = self.admission.no_compute_visitors(*self.window())
+        self.assertFalse(res["window_verdict_admissible"])
+        self.assertTrue(res["admissible"])
+        (v,) = res["visitors"]
+        self.assertEqual((v["pid"], v["gpu"], v["max_cu_occupancy"], v["sdma_change_us"]), (77, 5, 0, 0))
+        self.assertTrue(all(v["checks"].values()))
+        self.assertEqual(v["server_vram_before"], v["server_vram_after"])
+
+    def test_compute_memory_change_or_a_long_visit_voids(self) -> None:
+        self.assertFalse(self.admission.no_compute_visitors(*self.window(visitor_active=True))["admissible"])
+        self.assertFalse(self.admission.no_compute_visitors(*self.window(server_after=124 * GiB))["admissible"])
+        self.assertFalse(self.admission.no_compute_visitors(*self.window(last=40.0))["admissible"])
+        self.assertTrue(self.admission.no_compute_visitors(*self.window(last=40.0), max_visit_s=60.0)["admissible"])
+
+
 if __name__ == "__main__":
     unittest.main()
