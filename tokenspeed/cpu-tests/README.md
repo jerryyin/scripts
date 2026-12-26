@@ -344,7 +344,12 @@ written to `--asm-out` is the first launch's; the others are in the Triton cache
 `test_petit_launch_needs_rows_and_takes_input_bf16_alone`, `test_petit_launch_compiles_every_stage_with_its_lds`).
 `compile_check.py compare A.s B.s` is generic: it compares the
 instruction lines of any two AMDGCN listings (no directives, labels, comments or debug lines), e.g.
-to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ. Run
+to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ. Listings that differ
+only in the immediates a `tl.device_assert` message's source path and line put into code (inside
+`__triton_assert_fail`, as message bytes, or in the block that calls it, as its length; `ASSERT_SITE_RULE`) get
+their own verdict, `same-but-assert-site`: `compare` prints `verdict=same-but-assert-site`, `compare-dirs` lists
+them apart and counts them in its summary line (`same-but-assert-site A, ` before `differ`, only when A > 0);
+never identical (exit 1; test `test_compare_tells_an_assert_sites_path_and_line_from_code`). Run
 `compile` under `board/no-gpu/no-gpu-run` too; `test_compile_check.py` tests the comparison, the
 usage against the kernel list, the TokenSpeed requirement message, the AMDHSA metadata fields
 `mxfp8_decode` reads and its `--mnk`/`--config` usage, `mxfp8_large`'s (3 ints, `--fp32-scales` without

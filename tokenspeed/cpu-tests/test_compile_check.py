@@ -58,6 +58,57 @@ def test_cli_compare_dirs_pairs_listings_by_name(tmp_path, capsys):
                                        "compared 2, identical 1, differ 1, only-old 1, only-new 0\n")
 
 
+# A kernel with a tl.device_assert as Triton lowers it (ASSERT_SITE_RULE): __triton_assert_fail with the message's
+# bytes folded into immediates ("/b/t" of the source path, "2018" its line) and the kernel's block that calls it with
+# the message's length
+ASM_ASSERT = """\t.text
+\t.type\t__triton_assert_fail,@function
+__triton_assert_fail:
+\tv_mov_b32_e32 v1, 0x742f622f
+\tv_mov_b32_e32 v0, 0x38313032
+\tv_mov_b32_e32 v3, 10
+\ts_setpc_b64 s[30:31]
+\t.type\tk,@function
+k:
+\t.loc\t2 2018 5 ; triton.py:2018:5
+\ts_cbranch_scc1 .LBB1_2
+\tv_add_f32_e32 v1, v2, v3
+\ts_endpgm
+.LBB1_2:
+\ts_add_u32 s4, s4, __triton_assert_fail@rel32@lo+4
+\tv_mov_b32_e32 v2, 0x160
+\ts_swappc_b64 s[30:31], s[4:5]
+"""
+ASM_ASSERT_H = (ASM_ASSERT.replace("0x742f622f", "0x742f682f").replace("0x38313032", "0x35343132")
+                .replace("2018", "2145").replace("v_mov_b32_e32 v2, 0x160", "v_bfrev_b32_e32 v2, 4.0"))
+
+
+def test_compare_tells_an_assert_sites_path_and_line_from_code(tmp_path, capsys):
+    """Two listings that differ only in a device_assert message's source path and line (r3-offpath's q_norm_swa and
+    swa_rope_scatter: "differ" before) are same-but-assert-site, never identical; any other difference is still
+    differ: an immediate that is no message text in __triton_assert_fail, a constant outside the assert path, another
+    instruction in the calling block."""
+    old, new = tmp_path / "old", tmp_path / "new"
+    for root, asm, site in ((old, ASM_A, ASM_ASSERT), (new, ASM_B, ASM_ASSERT_H)):
+        root.mkdir()
+        (root / "same.s").write_text(asm)
+        (root / "q_norm_swa.s").write_text(site)
+    assert pcc.main(["compare", str(old / "q_norm_swa.s"), str(new / "q_norm_swa.s")]) == 1
+    assert capsys.readouterr().out.startswith("identical=False verdict=same-but-assert-site assert_site_lines=3 ")
+    assert pcc.main(["compare-dirs", str(old), str(new)]) == 1
+    assert capsys.readouterr().out == ("same-but-assert-site q_norm_swa.s\n"
+                                       "compared 2, identical 1, same-but-assert-site 1, differ 0, only-old 0, "
+                                       "only-new 0\n")
+    r = pcc.compare(ASM_ASSERT, ASM_ASSERT_H)
+    assert (r["identical"], r["verdict"], r["assert_site_lines"]) == (False, "same-but-assert-site", 3)
+    assert pcc.compare(ASM_ASSERT, ASM_ASSERT)["verdict"] == "identical"
+    for other in (ASM_ASSERT_H.replace("0x35343132", "0x35340132"),  # a byte that is no text
+                  ASM_ASSERT_H.replace("v_add_f32_e32 v1, v2, v3", "v_add_f32_e32 v1, v2, 0x3f800000"),
+                  ASM_ASSERT_H.replace("v_bfrev_b32_e32 v2, 4.0", "v_add_f32_e32 v2, v2, v3"),
+                  ASM_ASSERT_H + "\ts_endpgm\n"):
+        assert pcc.compare(ASM_ASSERT, other)["verdict"] == "differ"
+
+
 def test_usage_describes_every_kernel_choice():
     table = [line.split("  ")[1] for line in pcc.__doc__.splitlines() if line.startswith("  ") and line[2] != " "]
     named = {k.strip(" ,") for row in table for k in row.split(", ")}
