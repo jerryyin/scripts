@@ -56,6 +56,8 @@ CONFIG_ENV = {
     "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD": "8192", "RECIPE_LANGUAGE_MODEL_ONLY": "on",
     "RECIPE_DECODE_LOG_INTERVAL": "1", "RECIPE_REQUEST_TIMEOUT_SECS": "14400", "RECIPE_HSA_NO_SCRATCH_RECLAIM": "1",
     "RECIPE_GPU_MEMORY_UTILIZATION": "0.9", "RECIPE_PREFILL_GRAPH": "on", "RECIPE_ENGRAM_HOST_TABLE": "off"}
+# the rebuilt configuration's live layout, whose entries name served_env (test_gpu_admission_rebuild_kv.py)
+REBUILT_LIVE_LAYOUT = "agentic-dp8ep8-petit-fp8-chunk32768-cap8192-gate16-c1024-vllm-baseline-r32-live-minload-rebuilt"
 # set R's --recipe-env overrides (r5-pair-a's a.emit.json recipe_env_overrides)
 OVERRIDES = {
     "RECIPE_GPU_MEMORY_UTILIZATION": "0.9", "RECIPE_SELECTED_WAVES": "on",
@@ -205,6 +207,8 @@ class SetRLayoutTest(unittest.TestCase):
         for name, layout in self.table["layouts"].items():
             if name in (LAYOUT, G_LAYOUT, S67_LAYOUT, S7_LAYOUT, S3_LAYOUT, *S0_LAYOUTS):  # S7, S3, S0a, S0b, S1:
                 # test_gpu_admission_side_kv.py
+                continue
+            if name == REBUILT_LIVE_LAYOUT:  # the forcing switches unset: test_gpu_admission_rebuild_kv.py
                 continue
             for method in layout.get("expected", {}).values():
                 for entry in method:
