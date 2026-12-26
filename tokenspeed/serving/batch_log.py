@@ -1266,7 +1266,29 @@ def rebalance_table(log_lines, layers_per_chunk=8, slot_bytes=EPLB_SLOT_BYTES, t
     return {"slot_bytes": slot_bytes, "layers_per_chunk": layers_per_chunk, "rounds": len(rounds),
             "median_round_ms": median_ms, "staging": staging, "rebalances": out,
             "cost_ms": sum(rb["cost_ms"] for rb in out), "net_cost_ms": sum(nets), "net_rebalances": len(nets),
-            "host_gaps": host_gaps}
+            "host_gaps": host_gaps, "totals": rebalance_totals(out, window, slot_bytes)}
+
+
+def rebalance_totals(rebalances, window=None, slot_bytes=EPLB_SLOT_BYTES):
+    """The kept rebalances' totals: their count, first and last k, the applied plan's moved slots (the target model's
+    commit, else the first model's) summed, in GB and their median, the net cost (rebalance_block_cost) summed over
+    those that have one and its median, and with a window (start, end) the net cost's share of it. r3-final and
+    r3-final2 (dsv41-mi355-dep8-rebuild-on-main) computed these for a profile window with an inline one-liner."""
+    slots = []
+    for rb in rebalances:
+        model = rb["models"].get("target") or next(iter(rb["models"].values()), None)
+        slots.append(model["commit"]["moved_slots"] if model else 0)
+    nets = [rb["net_cost_ms"] for rb in rebalances if rb.get("net_cost_ms") is not None]
+    span_ms = (window[1] - window[0]) * 1e3 if window is not None else None
+    return {"rebalances": len(rebalances),
+            "first_k": rebalances[0]["k"] if rebalances else None,
+            "last_k": rebalances[-1]["k"] if rebalances else None,
+            "moved_slots": sum(slots), "moved_gb": sum(slots) * slot_bytes / 1e9,
+            "median_moved_slots": statistics.median(slots) if slots else None,
+            "net_cost_ms": sum(nets), "net_rebalances": len(nets),
+            "median_net_cost_ms": statistics.median(nets) if nets else None,
+            "window_ms": span_ms,
+            "net_cost_share_of_window": sum(nets) / span_ms if span_ms and nets else None}
 
 
 def _rb_fmt(x, fmt="%.3f"):
@@ -1315,6 +1337,15 @@ def rebalance_markdown(res):
         rows += ["", f"Summed cost of {len(res['rebalances'])} rebalances: {_rb_fmt(res['cost_ms'], '%.1f')} ms "
                      f"(round excess, rebalance_cost); {_rb_fmt(res['net_cost_ms'], '%.1f')} ms over the "
                      f"{res['net_rebalances']} with every block's net cost (rebalance_block_cost)."]
+        t = res.get("totals")
+        if t:
+            share = t["net_cost_share_of_window"]
+            rows += ["", f"Totals of the {t['rebalances']} kept rebalances (k {t['first_k']} to {t['last_k']}): "
+                         f"{t['moved_slots']} moved slots ({_rb_fmt(t['moved_gb'], '%.1f')} GB, median "
+                         f"{_rb_fmt(t['median_moved_slots'], '%g')}), net cost {_rb_fmt(t['net_cost_ms'], '%.1f')} ms "
+                         f"over {t['net_rebalances']} (median {_rb_fmt(t['median_net_cost_ms'], '%.1f')} ms)"
+                         + ("" if share is None else
+                            f", {100 * share:.3f} % of the {t['window_ms'] / 1e3:.1f} s window") + "."]
         g = res.get("host_gaps")
         if g and g["decode_median_ms"] is not None:
             rows += ["", f"Host gaps (decode-only rounds >= {g['factor']:g} x the {g['decode_median_ms']:.1f} ms median): "
@@ -1357,7 +1388,8 @@ def rebalance_main(argv):
                     help=f"bytes of one expert slot (default {EPLB_SLOT_BYTES}: Gluon Petit's DeepSeek V4.1 Flash slot)")
     ap.add_argument("--layers-per-chunk", type=int, default=8,
                     help="the server's --eplb-rebalance-layers-per-chunk (default 8: main's min(8, 40 layers))")
-    ap.add_argument("--window", help="START,END: keep the rebalances whose commit falls inside (ISO 8601)")
+    ap.add_argument("--window", help="START,END: keep the rebalances whose commit falls inside (ISO 8601); the totals "
+                    "line then gives the net cost's share of the window")
     ap.add_argument("--peer-tol-ms", type=float, default=20.0, help="dp_rounds' pairing of the ranks' lines")
     ap.add_argument("--context-rounds", type=int, default=50,
                     help="reference rounds on each side of an op's round (rebalance_cost)")
