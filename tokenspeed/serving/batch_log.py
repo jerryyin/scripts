@@ -10585,12 +10585,22 @@ def rank_main(argv):
         if not sep or not lab or not ids:
             ap.error(f"--sum {x!r}: LABEL=ID,ID,...")
         sums.append((lab, ids.split(",")))
-    cands = json.load(open(a.candidates))
+    with open(a.books) as fh:
+        books_in = json.load(fh)
+    if not books_in.get("steer_fit"):
+        ap.error("--books: made without --steer-fit (RANK_RULE prices every prediction on the STEER_RULE closed loop)")
+    missing = [e for e in ("ts", "vllm") if not (books_in.get("spread_by_engine") or {}).get(e)]
+    if missing:
+        ap.error(f"--books: no --spread for {', '.join(missing)} (RANK_RULE's even bar needs both engines' spreads)")
+    with open(a.candidates) as fh:
+        cands = json.load(fh)
     known = {c["id"] for c in cands}
     for lab, ids in sums:
         if set(ids) - known:
             ap.error(f"--sum {lab}: unknown ids {sorted(set(ids) - known)}")
-    res = rank(json.load(open(a.itl)), json.load(open(a.books)), cands,
+    with open(a.itl) as fh:
+        itl_in = json.load(fh)
+    res = rank(itl_in, books_in, cands,
                tuple(float(x) for x in a.served.split(",")), sums, a.budget, a.hour, not a.no_solve)
     print(render_rank(res))
     if a.out_json:

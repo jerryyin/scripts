@@ -3523,3 +3523,10 @@ def test_rank_main_writes_json(tmp_path) -> None:
     assert out.returncode == 0, out.stderr
     r = json.loads((tmp_path / "r.json").read_text())
     assert r["rows"][0]["rank"] == 1 and "RANK_RULE" in out.stdout and r["sums"][0]["label"] == "s"
+    # books made without --steer-fit or without both engines' spreads: refused with the reason, no traceback
+    for drop, why in (("steer_fit", "--steer-fit"), ("spread_by_engine", "no --spread for ts, vllm")):
+        (tmp_path / "b2.json").write_text(json.dumps({k: v for k, v in books.items() if k != drop}))
+        bad = subprocess.run([sys.executable, str(Path(batch_log.__file__)), "rank", "--itl", str(tmp_path / "itl.json"),
+                              "--books", str(tmp_path / "b2.json"), "--candidates", str(tmp_path / "c.json")],
+                             capture_output=True, text=True)
+        assert bad.returncode == 2 and why in bad.stderr and "Traceback" not in bad.stderr
