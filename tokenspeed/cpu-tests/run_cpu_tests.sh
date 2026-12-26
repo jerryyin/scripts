@@ -19,6 +19,9 @@
 # with "-" is a pytest option for every pytest) runs only those instead of the sets above, each once per
 # switch set: the tokenspeed-kernel/ ones in one pytest from tokenspeed-kernel (as the kernel set runs),
 # the others in one from TREE; one line per set and directory. A named file not in TREE exits 2 first.
+# A pytest option that takes a value is written OPT=VALUE in CPU_TESTS_ONLY (--deselect=PATH::NODE, -k=WORD), since a
+# space would split it. CPU_TESTS_SELECT="EXPR" passes -k "EXPR" to every pytest, spaces included ('e4m3 or
+# prefill_fp8'), as tests-job.sh --select does on a GPU.
 # CPU_TESTS_PER_FILE=1 (with CPU_TESTS_ONLY) runs each named path in its own pytest instead: one line per set and
 # path, so each file's counts come from one invocation (a consolidation proof's per-file counts).
 # With --collect-only among the options the line lists each collected node ID on its own line, then the
@@ -71,7 +74,7 @@
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 NO_GPU=$HERE/../../board/no-gpu/no-gpu-run
-[[ $# -ge 2 ]] || { sed -n '2,69p' "$0" >&2; exit 2; }
+[[ $# -ge 2 ]] || { awk 'NR > 1 && /^set -euo pipefail/ { exit } NR > 1' "$0" >&2; exit 2; }
 TREE=$(cd "$1" && pwd); shift
 ASM_BASE=${CPU_TESTS_ASM_DIR:-}
 NSETS=$#
@@ -121,8 +124,10 @@ run() {  # DIR SWITCHES PYTEST-ARGS...
   local out rc=0 filter=summary
   case " $* " in *" --collect-only "*) filter=collected ;; esac
   # shellcheck disable=SC2086
+  local select=()
+  [[ -z ${CPU_TESTS_SELECT:-} ]] || select=(-k "$CPU_TESTS_SELECT")
   out=$(cd "$dir" && env ${sw/#OFF/} timeout "$T" "$NO_GPU" -- python3 -m pytest -q -p no:cacheprovider \
-        -p mi350_platform_plugin -rf "$@" 2>&1) || rc=$?
+        -p mi350_platform_plugin -rf "${select[@]}" "$@" 2>&1) || rc=$?
   if [[ -n ${CPU_TESTS_LOG:-} ]]; then  # the whole pytest output, which the one-line summary cuts to its counts
     mkdir -p "$CPU_TESTS_LOG"
     printf '%s\n' "$out" > "$CPU_TESTS_LOG/$(log_name "$sw ${dir#"$TREE"} $*").log"
