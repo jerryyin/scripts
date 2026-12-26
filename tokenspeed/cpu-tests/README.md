@@ -443,6 +443,7 @@ splits=<SPLIT_K>`, the marked weight's with `--b-preshuffled`), and on a tree wi
 TokenSpeed `aa21aedf`) a large-tile row's `MXFP8_BLOCK_M x MXFP8_BLOCK_N` tile with `_mxfp8_num_splits`' splits, so
 two trees' whole MXFP8 selections (an off switch against the commit before its feature) compare line for line; without
 it the output is unchanged (`test_route_configs_names_each_rows_config`).
+Each run ends in the MXFP8 launch flags its rows launch with beside `main`'s, only where on (`LAUNCH_FLAGS_RULE`; `--json` `launch_flags`): ` lds-scales` (T1c, `LDS_SCALES`) and ` scale-chunk=C` (T5a, `SCALE_CHUNK` > 1) on the decode kernel, ` desc-walk` and ` quadrant-store` (T5b) on the 256x256 tile, read from the tree's `decode._lds_scales`/`_scale_chunk` with `dep8_regions.uses_launch_options` and `mm._large_tile_launch_options` (or a937d3a1's `TOKENSPEED_MXFP8_*` switches, read once from route's environment). Rows a region leaves to `main` therefore print `main`'s line, and a tree without the flags (`main` `2e9b2d76`) prints what it did before (`test_route_prints_the_mxfp8_launch_flags_where_they_are_on`).
 With `--outside MODULE:TABLE` (`OUTSIDE_RULE`) each `--shape` routes only the rows of `--rows` that TREE's region
 table `TABLE` (a `tokenspeed_kernel.regions` `RegionTable`, imported from `MODULE` of TREE, e.g.
 `tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8.dep8_regions:DEP8_MXFP8_REGIONS`) leaves to `main`: the table's
