@@ -4278,13 +4278,15 @@ def infx_agentic_command(
     return command, env
 
 
-def infx_dataset_pin(inferencex: Path, revision: str, environ: dict[str, str] | None = None) -> dict:
+def infx_dataset_pin(inferencex: Path, revision: str, environ: dict[str, str] | None = None, load=None) -> dict:
     """Fetch the AgentX trace corpus an infx-agentic client replays at `revision` into the Hugging Face cache
     in use and point that cache's `main` at it, so a client run with HF_HUB_OFFLINE=1 reads that commit.
 
     The corpus is InferenceX's choice for MODEL_PREFIX and WEKA_LOADER_OVERRIDE (infx/bench/agentic/traces.py
     resolve, imported from the checkout). A cache whose `main` already names another commit is refused rather
-    than rewritten (a shared cache: give the job its own HF_HOME). Raises ValueError with the reason.
+    than rewritten (a shared cache: give the job its own HF_HOME). Online it builds the datasets library's cache of
+    the train split at `revision`; under HF_HUB_OFFLINE it checks that cache instead (INFX_OFFLINE_CACHE_RULE). Raises
+    ValueError with the reason. `load` stands in for datasets.load_dataset in tests.
     """
     from huggingface_hub import constants
 
@@ -4299,9 +4301,45 @@ def infx_dataset_pin(inferencex: Path, revision: str, environ: dict[str, str] | 
     # AIPerf's loader reads the corpus through datasets.load_dataset, which under HF_HUB_OFFLINE reads only the
     # datasets cache (HF_DATASETS_CACHE), never the hub snapshot above: build it at the revision while online
     # (without it every pinned client fails: "Couldn't reach <dataset> on the Hub (OfflineModeIsEnabled)").
-    cache = None if constants.HF_HUB_OFFLINE else infx_datasets_cache(dataset, revision)
+    if constants.HF_HUB_OFFLINE:
+        cache = infx_offline_datasets_cache(dataset, revision, load)
+    else:
+        cache = infx_datasets_cache(dataset, revision, load)
     return {"schema_version": 1, "loader": loader, "dataset": dataset, "revision": revision,
-            "snapshot": str(offline), "main_written": main_written, "datasets_cache": cache}
+            "snapshot": str(offline), "main_written": main_written, "datasets_cache": cache,
+            "offline": bool(constants.HF_HUB_OFFLINE)}
+
+
+INFX_OFFLINE_CACHE_RULE = (
+    "infx-dataset-pin under HF_HUB_OFFLINE builds nothing, so it checks the datasets library's cache the client will "
+    "read (HF_DATASETS_CACHE in use, datasets.config.HF_DATASETS_CACHE): the train split loaded from it as AIPerf "
+    "loads it (datasets.load_dataset, which offline reads the newest cached commit of the dataset whatever revision "
+    "it asks, datasets/packaged_modules/cache/cache.py _find_hash_in_cache) must come from the directory named "
+    "after the revision, and no directory of another commit may lie beside it (one a later write could make the "
+    "newest); otherwise the pin is refused with the cache's path (exit 4). Before, an offline pin checked only the "
+    "hub snapshot and recorded datasets_cache null, so a job whose datasets cache lacked the revision passed the "
+    "pin and failed in its client")
+
+
+def infx_offline_datasets_cache(dataset: str, revision: str, load=None) -> str:
+    """INFX_OFFLINE_CACHE_RULE: the datasets cache directory of `dataset`'s train split at `revision` that a client
+    run under HF_HUB_OFFLINE reads; ValueError naming the cache's path otherwise."""
+    import datasets.config
+
+    root = Path(datasets.config.HF_DATASETS_CACHE)
+    try:
+        directory, _ = hub_datasets_cache(dataset, revision, load)
+    except ValueError as error:
+        raise ValueError(f"{error}; under HF_HUB_OFFLINE the client reads the datasets cache {root}, which must hold "
+                         f"{dataset}'s train split at {revision}: pin it online once with this HF_HOME "
+                         f"(INFX_OFFLINE_CACHE_RULE)") from None
+    others = sorted(str(path) for path in Path(directory).parent.parent.glob("*/*")
+                    if path.is_dir() and path.name != revision)
+    if others:
+        raise ValueError(f"{dataset}: the datasets cache {root} holds another commit beside {revision} "
+                         f"({', '.join(others)}), which an offline load may read; run the client with its own HF_HOME "
+                         f"(INFX_OFFLINE_CACHE_RULE)")
+    return directory
 
 
 # HUB_RATE_LIMIT_RULE: with HUB_RATE_LIMIT_RETRIES=N (N > 0; unset or 0, no retry, as before), a hub download that

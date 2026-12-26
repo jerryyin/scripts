@@ -33,6 +33,29 @@ def resolve(model_prefix, override):
 '''
 
 
+def datasets_cache(root: Path, commit: str, mtime: float | None = None) -> Path:
+    """The datasets library's cache of the corpus's train split at `commit`, as load_dataset writes it online
+    (<root>/semianalysisai___cc-traces-weka-062126/default/0.0.0/<commit>/: dataset_info.json and the split's Arrow
+    stream), so the real library reads it offline; `mtime` orders it among others (the offline load reads the newest)."""
+    import pyarrow as pa
+    directory = root / "semianalysisai___cc-traces-weka-062126" / "default" / "0.0.0" / commit
+    directory.mkdir(parents=True)
+    table = pa.table({"conversation_id": ["s1", "s2"], "turns": ["[]", "[]"]})
+    with pa.OSFile(str(directory / "cc-traces-weka-062126-train.arrow"), "wb") as sink:
+        with pa.ipc.new_stream(sink, table.schema) as writer:
+            writer.write_table(table)
+    string = {"dtype": "string", "_type": "Value"}
+    (directory / "dataset_info.json").write_text(json.dumps({
+        "features": {"conversation_id": string, "turns": string}, "builder_name": "json",
+        "dataset_name": "cc-traces-weka-062126", "config_name": "default",
+        "version": {"version_str": "0.0.0", "major": 0, "minor": 0, "patch": 0},
+        "splits": {"train": {"name": "train", "num_bytes": 16, "num_examples": 2,
+                             "dataset_name": "cc-traces-weka-062126"}}}))
+    if mtime is not None:
+        os.utime(directory, (mtime, mtime))
+    return directory
+
+
 @unittest.skipUnless(AMD, "set AMD_TRACKING_ROOT to an amd-tracking checkout")
 class AgentxDatasetPinTest(unittest.TestCase):
     def checkout(self, tmp: Path) -> Path:
@@ -53,8 +76,9 @@ class AgentxDatasetPinTest(unittest.TestCase):
         return repo
 
     def pin(self, tmp: Path, inferencex: Path) -> subprocess.CompletedProcess:
-        env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1",
-               "HF_HUB_CACHE": str(tmp / "hub"), "HF_HUB_OFFLINE": "1", "MODEL_PREFIX": "dsv41flash"}
+        env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1", "HF_HOME": str(tmp / "hf"),
+               "HF_HUB_CACHE": str(tmp / "hub"), "HF_DATASETS_CACHE": str(tmp / "datasets"), "HF_HUB_OFFLINE": "1",
+               "MODEL_PREFIX": "dsv41flash"}
         return subprocess.run([sys.executable, str(PORT), "infx-dataset-pin", "--inferencex", str(inferencex),
                                "--revision", REV, "--output", str(tmp / "pin.json")],
                               env=env, text=True, capture_output=True)
@@ -64,6 +88,7 @@ class AgentxDatasetPinTest(unittest.TestCase):
             with self.subTest(main=main), tempfile.TemporaryDirectory() as name:
                 tmp = Path(name).resolve()  # the tool records resolved paths; TMPDIR may be a symbolic link
                 repo = self.cache(tmp, main)
+                datasets_cache(tmp / "datasets", REV)  # offline, the pin checks it (INFX_OFFLINE_CACHE_RULE)
                 done = self.pin(tmp, self.checkout(tmp))
                 self.assertEqual(done.returncode, code, done.stderr)
                 if code:
@@ -208,13 +233,54 @@ class AgentxDatasetPinTest(unittest.TestCase):
         self.assertEqual(m.hub_rate_limited(Exception("Too Many Requests (429). Retry after 9000 seconds")), 600.0)
         self.assertIsNone(m.hub_rate_limited(Exception("404 Not Found")))
 
-    def test_the_pin_record_offline_has_no_datasets_cache(self) -> None:
-        with tempfile.TemporaryDirectory() as name:
-            tmp = Path(name).resolve()
-            self.cache(tmp, None)
-            done = self.pin(tmp, self.checkout(tmp))  # HF_HUB_OFFLINE=1: nothing to build from
-            self.assertEqual(done.returncode, 0, done.stderr)
-            self.assertIsNone(json.loads((tmp / "pin.json").read_text())["datasets_cache"])
+    def test_the_offline_pin_checks_the_datasets_cache_the_client_reads(self) -> None:
+        """INFX_OFFLINE_CACHE_RULE: under HF_HUB_OFFLINE the pin builds nothing; it loads the train split from the
+        datasets cache with the real library, as the client will, and records that directory when it is the
+        revision's and alone; a cache without the corpus, with only another commit, or with another commit beside the
+        revision's (newer or older) is refused, naming the cache's path."""
+        old, new = 1_800_000_000, 1_800_000_100
+        cases = (("revision", [(REV, None)], 0, None),
+                 ("none", [], 4, "must hold semianalysisai/cc-traces-weka-062126's train split at " + REV),
+                 ("other", [(OTHER, None)], 4, f"is not the revision {REV}'s"),
+                 ("other-newer", [(REV, old), (OTHER, new)], 4, f"is not the revision {REV}'s"),
+                 ("other-older", [(OTHER, old), (REV, new)], 4, f"holds another commit beside {REV}"))
+        for label, commits, code, says in cases:
+            with self.subTest(case=label), tempfile.TemporaryDirectory() as name:
+                tmp = Path(name).resolve()
+                self.cache(tmp, None)
+                built = {commit: datasets_cache(tmp / "datasets", commit, mtime) for commit, mtime in commits}
+                done = self.pin(tmp, self.checkout(tmp))
+                self.assertEqual(done.returncode, code, done.stderr)
+                if code:
+                    self.assertIn(says, done.stderr)
+                    self.assertIn(f"the datasets cache {tmp / 'datasets'}", done.stderr)
+                    self.assertIn("INFX_OFFLINE_CACHE_RULE", done.stderr)
+                    self.assertFalse((tmp / "pin.json").exists())
+                    continue
+                record = json.loads((tmp / "pin.json").read_text())
+                self.assertEqual((record["datasets_cache"], record["offline"]), (str(built[REV]), True))
+
+    def test_the_offline_check_loads_the_train_split_at_the_revision(self) -> None:
+        """infx_offline_datasets_cache: one load of the train split at the revision (a stand-in loader here), its
+        directory returned; a load error is refused with the cache's path."""
+        m = self.module()
+        calls = []
+
+        class Built:
+            def __init__(self, directory):
+                self.cache_files = [{"filename": f"{directory}/cc-traces-weka-062126-train.arrow"}]
+
+        def load(name, split, revision):
+            calls.append((name, split, revision))
+            return Built(f"/nonexistent/c/semianalysisai___cc-traces-weka-062126/default/0.0.0/{revision}")
+
+        self.assertEqual(m.infx_offline_datasets_cache(DATASET, REV, load=load),
+                         f"/nonexistent/c/semianalysisai___cc-traces-weka-062126/default/0.0.0/{REV}")
+        self.assertEqual(calls, [(DATASET, "train", REV)])
+        with self.assertRaisesRegex(ValueError, "ConnectionError: offline; under HF_HUB_OFFLINE the client reads the "
+                                                "datasets cache "):
+            m.infx_offline_datasets_cache(DATASET, REV, load=lambda name, split, revision: (_ for _ in ()).throw(
+                ConnectionError("offline")))
 
     def test_only_a_full_commit_is_a_revision(self) -> None:
         m = self.module()
