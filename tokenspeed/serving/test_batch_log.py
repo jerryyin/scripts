@@ -3440,3 +3440,93 @@ def test_carried_view_decode_bins() -> None:
     assert sb[(100, 150)]["ms_p50"] == 22.5 and sb[(100, 150)]["R_mean"] == 115.0
     mb = {(b["lo"], b["hi"]): b for b in cv["decode_bins"]["max_rows"]}
     assert sum(b["passes"] for b in mb.values()) == 6 and mb[(8, 16)]["R_mean"] == 85.0
+
+
+def _rank_inputs():
+    summ = {"window_s": 2400.0, "ranks": list(range(8)),
+            "kinds": {"decode-only": {"mean": 34.0, "n": 34000}, "mix": {"n": 2160, "s": 1210.0},
+                      "prefill-only": {"n": 0, "s": 0.0}},
+            "cadence": {"decode_only_between": {"mean": 16.0}},
+            "fits": {"extend_by_max_tokens": {"a": -100.0, "b": 0.021},
+                     "decode_by_sum_rows": {"a": 18.6, "b": 0.0273, "x_mean": 550.0}},
+            "carried_view": {"extend": {"tokens_plain_mean": 187000.0, "tokens_max_rank_plain_mean": 31000.0,
+                                        "prompt_tokens_per_s": 169000.0}}}
+    itl = {"timeline": {"summary": summ, "reconciliation": {"acceptance": 3.49, "measured_pooled_ms_per_token": 19.0}},
+           "itl_band": {"itl_p90_ms": 20.3, "band": {"terms": {"s": 0.057, "short_gap_ms": 35.7, "long_gap_ms": 580.0,
+                                                                "tokens_per_chunk": 3.49}}}}
+    fit = {"busy_sessions": [1057.0, 4.91], "decode_tokens": [1116.4, -3.187], "output_tokens": [1117.4, -3.187],
+           "pause_s": [18.9, 0.0208], "prompt_tokens": [163495.0, -772.9], "runs": ["h1", "h2"]}
+    books = {"steer_fit": fit, "steer_base": {"open": {"terms": {"p_ms": 19.0, "ttft_s": 3.69, "measured_total": 480000.0}}},
+             "scores": {"total": [{"this_total": 496000.0}], "ref_total": 606000.0, "p90": {"ref": 72.6, "ratio": 49.26 / 72.6}},
+             "spread_by_engine": {"ts": {"P90 interactivity tok/s/user": [0.0015, "a"], "total tok/s/GPU": [0.002, "a"]},
+                                  "vllm": {"P90 interactivity tok/s/user": [0.0108, "b"], "total tok/s/GPU": [0.0048, "b"]}}}
+    return itl, books
+
+
+def test_rank_predict_baseline_and_directions() -> None:
+    itl, books = _rank_inputs()
+    z = batch_log.rank_predict(itl, books, {})
+    for k in ("A", "B", "Bc", "Ar", "Bcr"):
+        assert abs(z[k]["pooled_change_ms"]) < 1e-9 and abs(z[k]["total"] - 496000.0) < 1e-6
+        assert abs(z[k]["p90_interactivity"] - 1e3 / 20.3) < 1e-9
+    r = batch_log.rank_predict(itl, books, {"d": -2.0})
+    cp = batch_log.closed_loop_predict(itl["timeline"], {"d": -2.0}, itl["itl_band"])
+    assert abs(r["A"]["pooled_ms"] - cp["predictions"]["A"]["pooled_itl_ms"]) < 1e-12
+    # a faster decode round: the closed loop brings more prompt tokens (Bc above B) and frees decode rows (Ar below A)
+    assert r["Bc"]["rho_x"] > 1 and r["Bc"]["pooled_ms"] > r["B"]["pooled_ms"]
+    assert r["Ar"]["rows_d_ms"] < 0 and r["Ar"]["pooled_ms"] < r["A"]["pooled_ms"]
+    assert r["A"]["total"] > 496000.0 and r["A"]["lower_ratio"] == min(r["A"]["p90_ratio"], r["A"]["total_ratio"])
+    t = batch_log.rank_predict(itl, books, {"ttft_s": 0.3})
+    assert abs(t["A"]["pooled_change_ms"]) < 1e-12 and t["A"]["total"] < 496000.0
+
+
+def test_rank_scale_even_and_sums() -> None:
+    itl, books = _rank_inputs()
+    base = batch_log._rank_base(itl["timeline"])
+    assert abs(base["phi"] - 31000.0 / (187000.0 / 8)) < 1e-12
+    s = batch_log._rank_scale({"d": -2.0, "phi": 1.0, "rho_x": 0.9}, base, 0.5)
+    assert s["d"] == -1.0 and abs(s["phi"] - (base["phi"] + 0.5 * (1.0 - base["phi"]))) < 1e-12 and abs(s["rho_x"] - 0.95) < 1e-12
+    ev = batch_log.rank_even(books)
+    assert abs(ev["p90"]["bar"] - 72.6 * (1 - 2 * 0.0108)) < 1e-9 and abs(ev["total"]["bar"] - 606000.0 * (1 - 2 * 0.0048)) < 1e-6
+    cands = [{"id": "x", "name": "x", "spec": {"d": -2.0}, "discount": True, "node_h": 1.0, "eng_d": 1.0},
+             {"id": "y", "name": "y", "spec": {"a": -50.0}, "discount": False, "node_h": 1.0, "eng_d": 0.0},
+             {"id": "z", "name": "z", "spec": {"d": 1.0}, "discount": False, "node_h": 1.0, "eng_d": 0.0},
+             {"id": "p", "name": "p", "spec": {"phi": 1.1}, "discount": False, "node_h": 1.0, "eng_d": 0.0},
+             {"id": "q", "name": "q", "spec": {"phi": 1.2}, "discount": False, "node_h": 1.0, "eng_d": 0.0}]
+    res = batch_log.rank(itl, books, cands, (0.4, 0.8), [("xy", ["x", "y"])], solve=False)
+    rows = {r["candidate"]["id"]: r for r in res["rows"]}
+    assert rows["z"]["rank"] == len(cands) and rows["z"]["gain_lower_ratio"] < 0
+    assert set(rows["x"]["predictions"]) == {"mid", "lo", "hi"} and set(rows["y"]["predictions"]) == {"full"}
+    sm = res["sums"][0]["by_served"]
+    assert sm["lo"]["spec"] == {"d": -0.8, "a": -50.0} and sm["full"]["spec"] == {"d": -2.0, "a": -50.0}
+    try:
+        batch_log.rank(itl, books, cands, (0.4, 0.8), [("pq", ["p", "q"])], solve=False)
+        raise AssertionError("two phi in one sum must be refused")
+    except ValueError:
+        pass
+    one = batch_log.rank(itl, books, cands[:2], (0.4, 0.8), [("xy", ["x", "y"])])["sums"][0]["by_served"]["full"]
+    x = one["predictions"]["Ar"]
+    if x["extra_d_for_p90"] not in (None, 0.0):
+        spec = dict(one["spec"]) | {"d": one["spec"]["d"] + x["extra_d_for_p90"]}
+        assert batch_log.rank_predict(itl, books, spec)["Ar"]["p90_interactivity"] >= batch_log.rank_even(books)["p90"]["bar"] - 1e-6
+
+
+def test_rank_main_writes_json(tmp_path) -> None:
+    itl, books = _rank_inputs()
+    (tmp_path / "itl.json").write_text(json.dumps(itl))
+    (tmp_path / "books.json").write_text(json.dumps(books))
+    (tmp_path / "c.json").write_text(json.dumps([{"id": "x", "name": "x", "spec": {"d": -2.0}, "discount": True,
+                                                  "node_h": 1, "eng_d": 1}]))
+    out = subprocess.run([sys.executable, str(Path(batch_log.__file__)), "rank", "--itl", str(tmp_path / "itl.json"),
+                          "--books", str(tmp_path / "books.json"), "--candidates", str(tmp_path / "c.json"),
+                          "--sum", "s=x", "--out-json", str(tmp_path / "r.json")], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    r = json.loads((tmp_path / "r.json").read_text())
+    assert r["rows"][0]["rank"] == 1 and "RANK_RULE" in out.stdout and r["sums"][0]["label"] == "s"
+    # books made without --steer-fit or without both engines' spreads: refused with the reason, no traceback
+    for drop, why in (("steer_fit", "--steer-fit"), ("spread_by_engine", "no --spread for ts, vllm")):
+        (tmp_path / "b2.json").write_text(json.dumps({k: v for k, v in books.items() if k != drop}))
+        bad = subprocess.run([sys.executable, str(Path(batch_log.__file__)), "rank", "--itl", str(tmp_path / "itl.json"),
+                              "--books", str(tmp_path / "b2.json"), "--candidates", str(tmp_path / "c.json")],
+                             capture_output=True, text=True)
+        assert bad.returncode == 2 and why in bad.stderr and "Traceback" not in bad.stderr

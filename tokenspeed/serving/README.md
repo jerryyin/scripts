@@ -464,7 +464,14 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   against server) in pooled ms per output token and ITL p90 ms adding up to the measured gaps, priced in total
   tok/s/GPU by `request_times.py`'s `STEER_RULE` and in P90 interactivity, the reference's model from its rounds,
   the P90 model from the rounds and the band's selection, the spreads and the gap in each score against the rungs;
-  tests in `test_batch_log.py`. With `--carried-view`,
+  tests in `test_batch_log.py`. `batch_log.py rank --itl ITL_JSON --books BOOKS_JSON --candidates JSON [--served
+  LO,HI] [--sum LABEL=ID,...] [--budget N] [--hour] [--out-json F]` (`RANK_RULE`) predicts each candidate change (a
+  `closed_loop_predict` spec, plus `ttft_s`) on the run the books priced, with the prompt-carrying round held (A),
+  following its load (B), following the closed loop's prompt arrival (Bc) and with the decode rows the closed loop
+  frees (Ar, Bcr), in pooled ms, P90 interactivity and total tok/s/GPU (`STEER_RULE` closed loop over the books'
+  `--steer-fit`), discounted by the served-to-benchmark range, ranks the candidates by gain on the lower score ratio
+  per cost, and judges each `--sum` against even (the reference less twice the larger spread) with its shortfall and
+  the extra decode-only or prompt-carrying ms a round that would close it; tests in `test_batch_log.py`. With `--carried-view`,
   `--hold-replay LABEL=MS[@FLOOR]` (repeatable; `--hold-mix-slope US[,US...] --acceptance K [--hold-floor 14] [--hold-cap
   262144]`) replays the recorded Mix intervals under TokenSpeed's prefill-delay gate held in time
   (`--prefill-hold-ms`) against the count gate (`hold_replay`, `HOLD_REPLAY_RULE`, first order: each interval's

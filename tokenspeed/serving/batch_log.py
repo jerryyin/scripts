@@ -411,6 +411,13 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            busiest-GPU imbalance, host gaps, the rest) in pooled ms per output token and ITL p90 ms, priced in total
            tok/s/GPU (request_times.py STEER_RULE) and P90 interactivity, the reference's model from its rounds, the
            P90 model, the spreads and the gap in each score against the rungs.
+       batch_log.py rank --itl ITL_JSON --books BOOKS_JSON --candidates JSON [--served LO,HI] [--sum LABEL=ID,...]...
+                    [--budget 32768] [--hour] [--no-solve] [--out-json PATH]
+           candidate changes as closed-loop predictions (RANK_RULE): each predicted with the prompt-carrying round
+           held fixed (A), following its load (B) and following the closed loop's prompt arrival (Bc), in pooled ms,
+           P90 interactivity and total tok/s/GPU (STEER_RULE closed loop), discounted by the served-to-benchmark range,
+           ranked by gain on the lower score ratio per cost; sums judged against even with the shortfall per score and
+           the extra decode-only or prompt-carrying ms a round that would close it.
        batch_log.py startup LOG [--engine tokenspeed|vllm] [--json]
            what a server's startup log says shapes a step, one row per finding with the log line it came from
            (STARTUP_RULES, STARTUP_RULE): TokenSpeed (read up to its first batch line): the decode-graph batch
@@ -4141,7 +4148,8 @@ CLOSED_LOOP_PREDICT_RULE = (
     "share x (N + 1)/(N' + 1); with --predict-cycle TTFT,DECODE,PAUSE (seconds a request, request_times.py's cycle) "
     "requests per second and so total tok/s/GPU move by cycle / (TTFT + DECODE x ITL'/ITL + PAUSE), TTFT, the pause, "
     "busy sessions, rho and the decode rows held (what the closed loop takes back is not in it). Tmax' over --predict-"
-    "budget (a rank's prompt-token budget) is flagged: such a pass cannot carry its tokens.")
+    "budget (a rank's prompt-token budget) is flagged: such a pass cannot carry its tokens. A spec's rho_x (rank's "
+    "RANK_RULE) multiplies rho in (B) only: the prompt arrival the closed loop brings.")
 
 
 def closed_loop_predict(tl, spec, band=None, cycle=None, budget=32768, label="what-if"):
@@ -4159,6 +4167,7 @@ def closed_loop_predict(tl, spec, band=None, cycle=None, budget=32768, label="wh
     phi = tmax / (t / nr)
     beta = b * phi / nr
     spec = {k: v for k, v in spec.items() if k != "resolved_from"} | {"resolved_from": spec.get("resolved_from", [])}
+    rho_b = rho * spec.get("rho_x", 1.0)
     d2, a2 = d + spec.get("d", 0.0), a + spec.get("a", 0.0)
     b2, phi2 = spec.get("b", b), spec.get("phi", phi)
     beta2 = b2 * phi2 / nr
@@ -4179,13 +4188,13 @@ def closed_loop_predict(tl, spec, band=None, cycle=None, budget=32768, label="wh
     mb0 = a + beta * rho * ib0
     if "interval_s" in spec:
         ib = 1e3 * spec["interval_s"]
-        mb = a2 + beta2 * rho * ib
+        mb = a2 + beta2 * rho_b * ib
         n2b = (ib - mb) / d2
     else:
         n2b = n2
-        ib = (n2b * d2 + a2) / (1 - beta2 * rho) if beta2 * rho < 1 else float("inf")
-        mb = a2 + beta2 * rho * ib
-    pred["B"] = {"I_ms": ib, "M_ms": mb, "N": n2b, "d_ms": d2, "T": rho * ib, "Tmax": rho * ib * phi2 / nr,
+        ib = (n2b * d2 + a2) / (1 - beta2 * rho_b) if beta2 * rho_b < 1 else float("inf")
+        mb = a2 + beta2 * rho_b * ib
+    pred["B"] = {"I_ms": ib, "M_ms": mb, "N": n2b, "d_ms": d2, "T": rho_b * ib, "Tmax": rho_b * ib * phi2 / nr,
                  "itl_ratio": (ib / (n2b + 1)) / (ib0 / (nb + 1)), "M_base_ms": mb0, "I_base_ms": ib0}
     meas = rec.get("measured_pooled_ms_per_token")
     for x in pred.values():
@@ -4787,8 +4796,8 @@ def itl_budget_main(argv):
             spec = {kk: (vv if vv == "ref" else float(vv)) for kk, vv in (item.split(":", 1) for item in body.split(","))}
         except ValueError:
             ap.error(f"--predict {x!r}: LABEL=K:V[,K:V...]")
-        if set(spec) - {"d", "a", "b", "phi", "n_between", "interval_s", "mix"}:
-            ap.error(f"--predict {x!r}: keys d, a, b, phi, n_between, interval_s, mix")
+        if set(spec) - {"d", "a", "b", "phi", "n_between", "interval_s", "mix", "rho_x"}:
+            ap.error(f"--predict {x!r}: keys d, a, b, phi, n_between, interval_s, mix, rho_x")
         if any(vv == "ref" for vv in spec.values()) and not a.step_split:
             ap.error(f"--predict {x!r}: a value 'ref' needs --step-split (its first reference)")
         if "mix" in spec and spec["mix"] != "ref":
@@ -10276,6 +10285,330 @@ def books_main(argv):
     return 0
 
 
+RANK_RULE = (
+    "rank (batch_log.py rank; a model over measured records, not a measurement): each candidate change is a "
+    "closed_loop_predict spec (CLOSED_LOOP_PREDICT_RULE; d ms on a decode-only round, a ms on the prompt-carrying fit's "
+    "intercept, b its slope, phi the prompt balance, n_between, interval_s) over one TokenSpeed run's itl-budget "
+    "--timeline --carried-view --band result, predicted three ways: (A) the prompt-carrying round held fixed; (B) it "
+    "follows its load at the measured prompt arrival; (Bc) B with the closed loop's prompt arrival: rho x the ratio of "
+    "prompt tokens a second that request_times.py's STEER_RULE closed loop (the books' --steer-fit) gives at B's pooled "
+    "ms, iterated to a fixed point (what the closed loop takes back); (Ar) and (Bcr): A and Bc with the decode rows "
+    "the closed loop frees: rows in flight = requests a second x pooled ms x decode tokens a request / 1000 (Little's "
+    "law on the STEER_RULE closed loop), and the decode-only round moved by the run's decode_by_sum_rows slope x the "
+    "rows' change, iterated to a fixed point; beside A, the standing orders' bound A / (1 - the run's share of time in "
+    "prompt-carrying rounds) for a decode-only change. Total "
+    "tok/s/GPU = the run's hour estimate (the books' first side-to-hour basis, or the run itself with --hour) x the "
+    "STEER_RULE closed-loop ratio at the predicted pooled ms (TTFT held, or moved by a spec's ttft_s seconds); P90 "
+    "interactivity from the band identity. A "
+    "candidate marked discount scales its change by each --served ratio (served gain over the single-GPU or step "
+    "prediction: d, a x r; b, phi, n_between, interval_s moved r of the way from the run's value). Gain = the lower of "
+    "the two score ratios (TokenSpeed over the reference) after less before, at the middle --served ratio, on (Ar), or "
+    "on (Bcr) for a candidate that sets n_between or interval_s (a cadence change cannot hold its prompt tokens); "
+    "ranked by gain / (node_h + eng_d), each cost as the candidate file gives it (a candidate marked reference is "
+    "predicted, not ranked). A --sum combines its candidates' "
+    "specs (d, a, ttft_s add; rho_x multiplies; any other key set by one candidate only) and is judged against even: "
+    "each score at "
+    "least the reference's less twice the larger of the two engines' spreads (the books' spread_by_engine); its "
+    "shortfall per score and the extra d (decode-only ms a round) or a (prompt-carrying ms a round) beyond the sum "
+    "that would reach even in each score, by bisection on the same model (Ar and Bcr; None when no value in range "
+    "reaches it).")
+
+RANK_ADDITIVE = ("d", "a", "ttft_s")
+
+
+def _rank_scale(spec, base, r):
+    """RANK_RULE: a candidate's spec moved r of the way (d, a scaled; b, phi, n_between, interval_s from base)."""
+    out = {}
+    for k, v in spec.items():
+        if k in ("d", "a", "ttft_s"):
+            out[k] = v * r
+        elif k == "rho_x":
+            out[k] = 1.0 + r * (v - 1.0)
+        elif k in base and base[k] is not None:
+            out[k] = base[k] + r * (v - base[k])
+        else:
+            out[k] = v
+    return out
+
+
+def _rank_base(tl):
+    summ = tl["summary"]
+    fit = summ["fits"]["extend_by_max_tokens"]
+    cv = summ["carried_view"]["extend"]
+    nr = len(summ["ranks"])
+    km, kp = summ["kinds"]["mix"], summ["kinds"]["prefill-only"]
+    return {"b": fit["b"], "phi": cv["tokens_max_rank_plain_mean"] / (cv["tokens_plain_mean"] / nr),
+            "n_between": summ["cadence"]["decode_only_between"]["mean"],
+            "interval_s": summ["window_s"] / (km["n"] + kp["n"]) if (km["n"] + kp["n"]) else None}
+
+
+def rank_predict(itl, books, spec, rtm=None, budget=32768, hour=False):
+    """RANK_RULE: one spec's A, B and Bc predictions in pooled ms, P90 interactivity and total tok/s/GPU."""
+    rtm = rtm or _load_request_times_module()
+    tl, band = itl["timeline"], itl.get("itl_band")
+    fit = books["steer_fit"]
+    sb = books["steer_base"]["open"]["terms"]
+    p0, ttft0 = sb["p_ms"], sb["ttft_s"]
+    c0 = rtm.steer_predict(p0, ttft0, fit=fit)
+    spec = dict(spec)
+    ttft = ttft0 + spec.pop("ttft_s", 0.0)
+    pt0 = c0["requests_per_s"] * c0["terms"]["prompt_tokens"]
+    tot_this = books["scores"]["total"][0]["this_total"] if not hour else sb["measured_total"]
+    ref_total, ref_p90 = books["scores"]["ref_total"], books["scores"]["p90"]["ref"]
+    out = {}
+    cp = closed_loop_predict(tl, dict(spec), band, None, budget, "rank")
+    preds = {"A": cp["predictions"]["A"], "B": cp["predictions"]["B"]}
+    rx = spec.get("rho_x", 1.0)
+    bc = cp["predictions"]["B"]
+    for _ in range(50):
+        c = rtm.steer_predict(bc["pooled_itl_ms"], ttft, fit=fit)
+        rx2 = spec.get("rho_x", 1.0) * c["requests_per_s"] * c["terms"]["prompt_tokens"] / pt0
+        if abs(rx2 - rx) < 1e-9:
+            break
+        rx = rx2
+        bc = closed_loop_predict(tl, dict(spec) | {"rho_x": rx}, band, None, budget, "rank")["predictions"]["B"]
+    preds["Bc"] = dict(bc) | {"rho_x": rx}
+    # rows feedback (RANK_RULE): decode rows in flight follow the closed loop (Little's law), the decode-only round
+    # follows them by the run's decode_by_sum_rows slope
+    dfit = tl["summary"]["fits"]["decode_by_sum_rows"]
+    r_meas = dfit["x_mean"]
+    rows0 = c0["requests_per_s"] * p0 * c0["terms"]["decode_tokens"] / 1e3
+
+    def rows_fb(which):
+        dr, rxx, x = 0.0, spec.get("rho_x", 1.0), preds[which]
+        for _ in range(100):
+            c = rtm.steer_predict(x["pooled_itl_ms"], ttft, fit=fit)
+            rows = c["requests_per_s"] * x["pooled_itl_ms"] * c["terms"]["decode_tokens"] / 1e3
+            dr2 = dfit["b"] * r_meas * (rows / rows0 - 1)
+            if which == "Bc":
+                rxx = spec.get("rho_x", 1.0) * c["requests_per_s"] * c["terms"]["prompt_tokens"] / pt0
+            if abs(dr2 - dr) < 1e-9:
+                break
+            dr = dr2
+            s2 = dict(spec) | {"d": spec.get("d", 0.0) + dr} | ({"rho_x": rxx} if which == "Bc" else {})
+            x = closed_loop_predict(tl, s2, band, None, budget, "rank")["predictions"]["A" if which == "A" else "B"]
+        return dict(x) | {"rows_d_ms": dr, "rho_x": rxx}
+    preds["Ar"] = rows_fb("A")
+    preds["Bcr"] = rows_fb("Bc")
+    summ = tl["summary"]
+    share = (summ["kinds"]["mix"]["s"] + summ["kinds"]["prefill-only"]["s"]) / summ["window_s"]
+    for key, x in preds.items():
+        c = rtm.steer_predict(x["pooled_itl_ms"], ttft, fit=fit)
+        tr = c["total"] / c0["total"]
+        p90 = x.get("p90_interactivity")
+        out[key] = {"pooled_ms": x["pooled_itl_ms"], "pooled_change_ms": x["pooled_itl_ms"] - p0,
+                    "itl_p90_ms": x.get("itl_p90_ms"), "p90_interactivity": p90, "total_closed_ratio": tr,
+                    "total": tot_this * tr, "p90_ratio": p90 / ref_p90 if p90 else None,
+                    "total_ratio": tot_this * tr / ref_total, "over_budget": x["over_budget"], "N": x["N"],
+                    "M_ms": x["M_ms"], "d_ms": x["d_ms"], "rho_x": x.get("rho_x", 1.0),
+                    "rows_d_ms": x.get("rows_d_ms", 0.0)}
+        out[key]["lower_ratio"] = min(out[key]["p90_ratio"], out[key]["total_ratio"])
+    out["A"]["bound_change_ms"] = out["A"]["pooled_change_ms"] / (1 - share)
+    out["A"]["prompt_share"] = share
+    return out
+
+
+def rank_even(books):
+    """RANK_RULE: the even bar per score, the reference less twice the larger of the two engines' spreads."""
+    se = books["spread_by_engine"]
+    out = {}
+    for score, key, ref in (("p90", "P90 interactivity tok/s/user", books["scores"]["p90"]["ref"]),
+                            ("total", "total tok/s/GPU", books["scores"]["ref_total"])):
+        s = max(se["ts"][key][0], se["vllm"][key][0])
+        out[score] = {"ref": ref, "spread": s, "bar": ref * (1 - 2 * s), "bar_ratio": 1 - 2 * s}
+    return out
+
+
+def _rank_solve(itl, books, spec, key, score, bar, rtm, budget, hour, pred="A", lo=-400.0, hi=0.0):
+    """RANK_RULE: the extra key (d or a, ms; negative = shorter) that brings score to bar under pred, or None."""
+    def val(x):
+        s = dict(spec)
+        s[key] = s.get(key, 0.0) + x
+        r = rank_predict(itl, books, s, rtm, budget, hour)[pred]
+        return r["p90_interactivity"] if score == "p90" else r["total"]
+    if key == "d":
+        lo = max(lo, -0.95 * (itl["timeline"]["summary"]["kinds"]["decode-only"]["mean"] + spec.get("d", 0.0)))
+    if val(hi) >= bar:
+        return 0.0
+    prev, found = hi, None
+    for i in range(1, 81):  # the first grid point from 0 that reaches the bar, then bisection back toward 0
+        x = hi + (lo - hi) * i / 80
+        if val(x) >= bar:
+            found = x
+            break
+        prev = x
+    if found is None:
+        return None
+    lo, hi = found, prev
+    for _ in range(40):
+        mid = (lo + hi) / 2
+        if val(mid) >= bar:
+            lo = mid
+        else:
+            hi = mid
+    return lo
+
+
+def rank(itl, books, cands, served=(0.42, 0.78), sums=(), budget=32768, hour=False, solve=True):
+    """RANK_RULE over a candidate list [{id, name, spec, discount, node_h, eng_d, ...}]."""
+    rtm = _load_request_times_module()
+    base = _rank_base(itl["timeline"])
+    lo_r, hi_r = served
+    mid_r = (lo_r + hi_r) / 2
+    now = rank_predict(itl, books, {}, rtm, budget, hour)["A"]
+    now_lower = min(books["scores"]["p90"]["ratio"], now["total_ratio"])
+    rows = []
+    for c in cands:
+        rs = {"mid": mid_r, "lo": lo_r, "hi": hi_r} if c.get("discount") else {"full": 1.0}
+        pr = {lab: rank_predict(itl, books, _rank_scale(c["spec"], base, r), rtm, budget, hour) for lab, r in rs.items()}
+        key = "mid" if "mid" in pr else "full"
+        on = "Bcr" if set(c["spec"]) & {"n_between", "interval_s"} else "Ar"
+        gain = pr[key][on]["lower_ratio"] - now_lower
+        cost = (c.get("node_h") or 0.0) + (c.get("eng_d") or 0.0)
+        allp = [x[k] for x in pr.values() for k in ("A", "Ar", "B", "Bc", "Bcr")]
+        rows.append({"candidate": c, "served_ratios": rs, "predictions": pr, "gain_lower_ratio": gain, "ranked_on": on,
+                     "cost": cost, "gain_per_cost": gain / cost if cost > 0 else None,
+                     "range": {f: (min(x[f] for x in allp), max(x[f] for x in allp))
+                               for f in ("pooled_change_ms", "p90_interactivity", "total", "p90_ratio", "total_ratio")}})
+    def order(r):
+        if r["candidate"].get("reference"):
+            return (1, 0.0)
+        g = r["gain_per_cost"]
+        if g is None:
+            g = float("inf") if r["gain_lower_ratio"] > 0 else r["gain_lower_ratio"]
+        return (0, -g)
+    rows.sort(key=order)
+    for i, r in enumerate(rows, 1):
+        r["rank"] = None if r["candidate"].get("reference") else i
+    ev = rank_even(books)
+    by_id = {c["id"]: c for c in cands}
+    sums_out = []
+    for lab, ids in sums:
+        res = {"label": lab, "ids": ids, "by_served": {}}
+        disc = any(by_id[i].get("discount") for i in ids)
+        for rl, r in ((("lo", lo_r), ("hi", hi_r), ("full", 1.0)) if disc else (("full", 1.0),)):
+            spec = {}
+            for i in ids:
+                c = by_id[i]
+                s = _rank_scale(c["spec"], base, r) if c.get("discount") else dict(c["spec"])
+                for k, v in s.items():
+                    if k in RANK_ADDITIVE:
+                        spec[k] = spec.get(k, 0.0) + v
+                    elif k == "rho_x":
+                        spec[k] = spec.get(k, 1.0) * v
+                    elif k in spec:
+                        raise ValueError(f"--sum {lab}: {k} set by two candidates")
+                    else:
+                        spec[k] = v
+            pr = rank_predict(itl, books, spec, rtm, budget, hour)
+            one = {"spec": spec, "predictions": pr}
+            for pk, x in pr.items():
+                x["even_p90"] = x["p90_interactivity"] >= ev["p90"]["bar"]
+                x["even_total"] = x["total"] >= ev["total"]["bar"]
+                x["shortfall_p90"] = max(0.0, ev["p90"]["bar"] - x["p90_interactivity"])
+                x["shortfall_total"] = max(0.0, ev["total"]["bar"] - x["total"])
+                if solve and pk in ("Ar", "Bcr"):
+                    x["extra_d_for_p90"] = _rank_solve(itl, books, spec, "d", "p90", ev["p90"]["bar"], rtm, budget, hour, pk)
+                    x["extra_d_for_total"] = _rank_solve(itl, books, spec, "d", "total", ev["total"]["bar"], rtm, budget,
+                                                         hour, pk)
+                    x["extra_a_for_p90"] = _rank_solve(itl, books, spec, "a", "p90", ev["p90"]["bar"], rtm, budget, hour, pk)
+                    x["extra_a_for_total"] = _rank_solve(itl, books, spec, "a", "total", ev["total"]["bar"], rtm, budget,
+                                                         hour, pk)
+            res["by_served"][rl] = one
+        sums_out.append(res)
+    return {"rule": RANK_RULE, "served": list(served), "baseline": now, "baseline_lower_ratio": now_lower,
+            "baseline_p90_ratio": books["scores"]["p90"]["ratio"], "even": ev, "spec_base": base, "rows": rows,
+            "sums": sums_out}
+
+
+def render_rank(res):
+    f = lambda v, dd=3: "-" if v is None else f"{v:.{dd}f}"  # noqa: E731
+    ev = res["even"]
+    out = ["== rank (RANK_RULE)", "",
+           f"baseline: P90 ratio {res['baseline_p90_ratio']:.4f}, total ratio {res['baseline']['total_ratio']:.4f}, lower "
+           f"{res['baseline_lower_ratio']:.4f}; even: P90 >= {ev['p90']['bar']:.3f} ({ev['p90']['bar_ratio']:.4f} of "
+           f"{ev['p90']['ref']:.3f}), total >= {ev['total']['bar']:,.1f} ({ev['total']['bar_ratio']:.4f} of "
+           f"{ev['total']['ref']:,.1f}); served ratios {res['served']}", "",
+           "| rank | id | candidate | layer | round | served r | A: pooled ms change / P90 / total | A / (1 - prompt "
+           "share) | Ar: same | B: same | "
+           "Bcr: same "
+           "| gain on lower ratio (mid r; Ar or Bcr) | node h + eng d | gain / cost |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for r in res["rows"]:
+        c = r["candidate"]
+        for lab, pr in r["predictions"].items():
+            cells = [f"{f(pr[k]['pooled_change_ms'])} / {f(pr[k]['p90_interactivity'], 2)} / "
+                     f"{pr[k]['total']:,.0f}{' (over budget)' if pr[k]['over_budget'] else ''}" for k in ("A", "Ar", "B", "Bcr")]
+            head = (f"| {r['rank'] or 'ref'} | {c['id']} | {c['name']} | {c.get('layer', '')} | {c.get('round_kind', '')} | "
+                    if lab in ("mid", "full") else "| | | | | | ")
+            tail = (f" | {r['gain_lower_ratio']:+.4f} ({r['ranked_on']}) | {r['cost']:g} | {f(r['gain_per_cost'], 5)} |"
+                    if lab in ("mid", "full") else " | | | |")
+            cells.insert(1, f"{pr['A']['bound_change_ms']:.3f}")
+            out.append(head + f"{lab} {r['served_ratios'][lab]:g} | " + " | ".join(cells) + tail)
+    for s in res["sums"]:
+        out += ["", f"sum {s['label']} ({', '.join(s['ids'])}):", "",
+                "| served | pred | pooled ms | P90 | total | P90 ratio | total ratio | even P90 / total | shortfall P90 / "
+                "total | extra d for P90 / total | extra a for P90 / total |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+        for rl, one in s["by_served"].items():
+            for pk, x in one["predictions"].items():
+                out.append(f"| {rl} | {pk} | {f(x['pooled_ms'])} | {f(x['p90_interactivity'], 2)} | {x['total']:,.0f} | "
+                           f"{f(x['p90_ratio'], 4)} | {f(x['total_ratio'], 4)} | {x['even_p90']} / {x['even_total']} | "
+                           f"{f(x['shortfall_p90'], 2)} / {x['shortfall_total']:,.0f} | {f(x.get('extra_d_for_p90'))} / "
+                           f"{f(x.get('extra_d_for_total'))} | {f(x.get('extra_a_for_p90'), 1)} / "
+                           f"{f(x.get('extra_a_for_total'), 1)} |")
+    return "\n".join(out)
+
+
+def rank_main(argv):
+    """batch_log.py rank --itl ITL_JSON --books BOOKS_JSON --candidates JSON [--served LO,HI] [--sum LABEL=ID,...]..."""
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py rank", description="candidate changes predicted in both scores, "
+                                 "ranked by gain on the lower score ratio per cost, and sums judged against even (RANK_RULE)")
+    ap.add_argument("--itl", required=True, help="the TokenSpeed run's itl-budget --timeline --carried-view --band "
+                    "--out-json (the run the books priced)")
+    ap.add_argument("--books", required=True, help="batch_log.py books --out-json of that run against the reference "
+                    "(with --steer-fit)")
+    ap.add_argument("--candidates", required=True, help="JSON list of {id, name, spec {d,a,b,phi,n_between,interval_s,"
+                    "rho_x,ttft_s}, discount (bool), node_h, eng_d, and any descriptive keys (layer, round_kind, ...)}")
+    ap.add_argument("--served", default="0.42,0.78", help="served-to-benchmark ratio range LO,HI for discounted "
+                    "candidates (default 0.42,0.78)")
+    ap.add_argument("--sum", action="append", default=[], metavar="LABEL=ID,ID,...")
+    ap.add_argument("--budget", type=int, default=32768)
+    ap.add_argument("--hour", action="store_true", help="the run is an hour (default: a side, moved to an hour by the "
+                    "books' first side-to-hour basis)")
+    ap.add_argument("--no-solve", action="store_true", help="skip the extra-d / extra-a bisection of each --sum")
+    ap.add_argument("--out-json")
+    a = ap.parse_args(argv)
+    sums = []
+    for x in a.sum:
+        lab, sep, ids = x.partition("=")
+        if not sep or not lab or not ids:
+            ap.error(f"--sum {x!r}: LABEL=ID,ID,...")
+        sums.append((lab, ids.split(",")))
+    with open(a.books) as fh:
+        books_in = json.load(fh)
+    if not books_in.get("steer_fit"):
+        ap.error("--books: made without --steer-fit (RANK_RULE prices every prediction on the STEER_RULE closed loop)")
+    missing = [e for e in ("ts", "vllm") if not (books_in.get("spread_by_engine") or {}).get(e)]
+    if missing:
+        ap.error(f"--books: no --spread for {', '.join(missing)} (RANK_RULE's even bar needs both engines' spreads)")
+    with open(a.candidates) as fh:
+        cands = json.load(fh)
+    known = {c["id"] for c in cands}
+    for lab, ids in sums:
+        if set(ids) - known:
+            ap.error(f"--sum {lab}: unknown ids {sorted(set(ids) - known)}")
+    with open(a.itl) as fh:
+        itl_in = json.load(fh)
+    res = rank(itl_in, books_in, cands,
+               tuple(float(x) for x in a.served.split(",")), sums, a.budget, a.hour, not a.no_solve)
+    print(render_rank(res))
+    if a.out_json:
+        with open(a.out_json, "w") as fh:
+            json.dump(res, fh, indent=1, sort_keys=True, default=str)
+    return 0
+
+
 if __name__ == "__main__":
     sys.argv[1:] = join_utc_offset(sys.argv[1:])  # a negative --log-utc-offset given apart, in every mode
     if sys.argv[1:2] == ["vllm-steps"]:
@@ -10294,6 +10627,8 @@ if __name__ == "__main__":
         sys.exit(itl_budget_main(sys.argv[2:]))
     if sys.argv[1:2] == ["books"]:
         sys.exit(books_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["rank"]:
+        sys.exit(rank_main(sys.argv[2:]))
     if sys.argv[1:2] == ["carried-compare"]:
         sys.exit(carried_compare_main(sys.argv[2:]))
     if sys.argv[1:2] == ["split-mean"]:
