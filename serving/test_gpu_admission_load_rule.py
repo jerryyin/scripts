@@ -119,7 +119,7 @@ class LoadWindowRuleTest(unittest.TestCase):
             )
             self.assertFalse(point["admissible"])
 
-    def test_tolerable_load_counts_only_when_all_three_conditions_hold(self) -> None:
+    def test_tolerable_load_counts_when_no_foreign_process_and_every_window_admissible(self) -> None:
         clean = self.measurement_verdict(self.samples[:5])
         self.assertTrue(clean["admissible"])
         point = self.g.point_verdict(
@@ -170,7 +170,9 @@ class LoadWindowRuleTest(unittest.TestCase):
         self.assertFalse(span["admissible"])
         self.assertTrue(any(v["kind"] != "sampler-gap" for v in span["violations"]))
 
-    def test_kv_mismatch_or_no_expected_value_voids(self) -> None:
+    def test_kv_mismatch_or_no_expected_value_is_recorded_not_required(self) -> None:
+        # A load window's sampler gaps alone never void a point (the user's amendment of 2026-12-26): the KV pool
+        # against its expected value, once required beside a gap-only load window, is recorded beside it.
         clean = self.measurement_verdict(self.samples[:5])
         # the old guard's 186.069 GiB vs 165.269 expected (exact commit: no TokenSpeed checkout for ancestry)
         mismatch = self.kv(self.capacity)
@@ -188,8 +190,10 @@ class LoadWindowRuleTest(unittest.TestCase):
             None,
         ):
             point = self.g.point_verdict(self.load_verdict(), {"m": clean}, kv, self.samples)
-            self.assertFalse(point["admissible"], kv)
+            self.assertTrue(point["admissible"], kv)
+            self.assertEqual(point["basis"], "load window tolerable (sampler gaps only): conditions hold")
             self.assertFalse(point["conditions"]["kv_capacity"]["ok"])
+            self.assertFalse(point["conditions"]["kv_capacity"]["required"])
         guarded = self.kv(self.matching_capacity(), method="guarded")
         self.assertEqual(guarded["status"], "no-expected-value")
         self.assertIn("predicted", guarded)
@@ -258,7 +262,15 @@ class LoadWindowRuleTest(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
             point = json.loads((root / "point.json").read_text())
             self.assertEqual(point["load_window"]["status"], "tolerable")
+            # a KV mismatch is recorded, not required: a load window's gaps alone never void the point
             capacity.write_text(json.dumps(self.capacity), encoding="utf-8")
+            done = subprocess.run(argv, capture_output=True, text=True)
+            self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+            point = json.loads((root / "point.json").read_text())
+            self.assertEqual(point["conditions"]["kv_capacity"]["status"], "mismatch")
+            # another user's process present to the end of the measurement window (no bound within 30 s) voids it
+            foreign = self.measurement_verdict(self.with_foreign("999003", 4 << 30, from_sample=1)[:5])
+            (measure / "verdict.json").write_text(json.dumps(foreign), encoding="utf-8")
             done = subprocess.run(argv, capture_output=True, text=True)
             self.assertEqual(done.returncode, 3, done.stdout + done.stderr)
 

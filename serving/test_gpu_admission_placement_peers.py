@@ -121,13 +121,19 @@ class PlacementPeerRowsTest(unittest.TestCase):
         self.assertIn("placement-rank-missing", self.kinds(verdict))
 
     def test_a_small_process_in_a_measurement_window_is_still_foreign(self) -> None:
+        # Foreign, never own; doing no compute in one sample it is a no-compute visitor (NO_COMPUTE_VISITOR_RULE) that
+        # the window's verdict allows and lists; with GPU time of its own (cu_occupancy) it voids the window.
         meta, samples = self.window(MEASURE)
-        samples = copy.deepcopy(samples)
-        samples[2]["kfd"]["6666"] = {"4": {"cu_occupancy": 0, "queues": 0, "sdma_us": 0, "vram": 2 * 1024 * 1024}}
-        verdict = self.g.window_verdict(meta, samples)
-        self.assertFalse(verdict["admissible"])
-        self.assertIn("6666", self.g.window_foreign_pids(verdict))
-        self.assertIn("foreign-appeared", self.kinds(verdict))
+        for occupancy, admissible in ((0, True), (3, False)):
+            cut = copy.deepcopy(samples)
+            cut[2]["kfd"]["6666"] = {"4": {"cu_occupancy": occupancy, "queues": 0, "sdma_us": 0,
+                                           "vram": 2 * 1024 * 1024}}
+            verdict = self.g.window_verdict(meta, cut)
+            self.assertEqual(verdict["admissible"], admissible, occupancy)
+            self.assertIn("6666", self.g.window_foreign_pids(verdict))
+            self.assertNotIn("6666", verdict["own"]["kfd_pids"])
+            self.assertIn("foreign-appeared", self.kinds(verdict))
+            self.assertEqual(verdict.get("gap_rule", {}).get("allowed_visitors", []), ["6666"] if admissible else [])
 
     def test_dep8_load_newcomers_are_ours_by_count(self) -> None:
         meta, samples = self.window(LOAD)

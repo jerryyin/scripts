@@ -1,7 +1,10 @@
-"""SAMPLER_GAP_RULE (gpu_admission.gap_tolerance): a measurement window whose only violations are sampler gaps is
-admissible when no foreign process appears in it (none at its start, none in any sample), the process set and our
-server's memory per measured GPU are the same on both sides of every gap, no gap exceeds 30 s and all gaps
-together are under 1 % of the window. Synthetic windows: one own rank (KFD PID 1001, own PID 501) on GPU 0."""
+"""SAMPLER_GAP_RULE (gpu_admission.gap_tolerance) as the user amended the void rule on 2026-12-26 (only other users'
+processes void a window): a measurement window whose only violations are sampler gaps and no-compute visitors'
+presence (NO_COMPUTE_VISITOR_RULE) is admissible when no other user's process but such a visitor appears in it (none
+at its start, none in any sample), no gap exceeds 30 s and all gaps together are under 1 % of the window, whatever our
+own server's processes or memory did across a gap (recorded, not required); a load window's gaps alone never void a
+point (LOAD_WINDOW_RULE, the KV pool recorded beside it). Synthetic windows: one own rank (KFD PID 1001, own PID 501)
+on GPU 0."""
 # Toolkit port (jerryyin/scripts serving/) of lightseekorg/amd-tracking apps/shared/tests/test_gpu_admission_gap_rule.py at
 # 312e8f3099daeebd3105280acee3369d1f104b16: the tests of serving/gpu_admission.py, its fixtures in
 # serving/fixtures/gpu-admission/.
@@ -93,33 +96,97 @@ class GapRuleTest(unittest.TestCase):
         self.assertEqual(verdict["gap_rule"]["conditions"]["no_foreign_at_start"]["pids"], ["2002"])
 
     def test_foreign_process_in_a_sample_voids(self) -> None:
+        # another user's process with GPU time of its own (cu_occupancy) in a window with a gap
         samples = window(gaps={200: 2.0})
-        samples[300]["kfd"]["2002"] = {"0": {"vram": 4 * GIB, "queues": 1, "cu_occupancy": 0, "sdma_us": 0}}
+        samples[300]["kfd"]["2002"] = {"0": {"vram": 4 * GIB, "queues": 1, "cu_occupancy": 7, "sdma_us": 0}}
         verdict = self.verdict(samples)
         self.assert_void_by(verdict, ["only_sampler_gaps", "no_foreign_in_samples"])
         self.assertEqual(verdict["gap_rule"]["conditions"]["no_foreign_in_samples"]["pids"], ["2002"])
+        self.assertEqual(verdict["gap_rule"]["allowed_visitors"], [])
 
-    def test_process_set_change_across_a_gap_voids(self) -> None:
+    def visited(self, first: int = 300, last: int = 305, gaps: dict[int, float] | None = None,
+                server_after: int | None = None) -> list[dict]:
+        """A window with a gap (default 2 s before sample 200) and another user's process holding 4 GiB on GPU 0 in
+        samples first..last without compute; ``server_after``: our rank's VRAM from sample last + 1 on."""
+        samples = window(gaps={200: 2.0} if gaps is None else gaps)
+        for sample in samples[first:last + 1]:
+            sample["kfd"]["2002"] = {"0": {"vram": 4 * GIB, "queues": 1, "cu_occupancy": 0, "sdma_us": 0}}
+        for sample in samples[last + 1:] if server_after is not None else []:
+            sample["kfd"]["1001"]["0"]["vram"] = server_after
+            sample["own"]["501"]["drm_vram"] = server_after
+        return samples
+
+    def test_a_no_compute_visitor_beside_a_gap_is_admissible_and_listed(self) -> None:
+        """NO_COMPUTE_VISITOR_RULE with the gap rule: another user's process that holds memory, does no compute,
+        lasts at most 30 s and leaves our server's memory unchanged is allowed in a window with sampler gaps (and in
+        one without), and listed; across the gap too."""
+        for samples in (self.visited(), self.visited(gaps={}), self.visited(195, 205)):
+            verdict = self.verdict(samples)
+            self.assertTrue(verdict["admissible"], verdict.get("gap_rule", {}).get("failed"))
+            rule = verdict["gap_rule"]
+            self.assertEqual(rule["allowed_visitors"], ["2002"])
+            (visitor,) = rule["visitors"]
+            self.assertEqual((visitor["pid"], visitor["gpu"], visitor["passes"]), (2002, 0, True))
+            self.assertEqual(rule["conditions"]["no_foreign_in_samples"]["allowed_visitors"], ["2002"])
+            self.assertEqual(rule["conditions"]["no_foreign_in_samples"]["pids"], [])
+        # the point lists it and does not call it foreign
+        load = self.verdict(window(count=20), {**META, "load": True})
+        point = g.point_verdict(load, {"agentic-c1": self.verdict(self.visited())}, None)
+        self.assertTrue(point["admissible"], point["basis"])
+        self.assertEqual(point["measurement_windows"]["agentic-c1"]["allowed_visitors"], ["2002"])
+        self.assertEqual(point["measurement_windows"]["agentic-c1"]["foreign_pids"], [])
+        self.assertEqual(point["conditions"]["no_foreign_process"]["allowed_visitors"], {"agentic-c1": ["2002"]})
+
+    def test_a_visitor_over_30_s_or_moving_our_memory_or_without_samples_voids(self) -> None:
+        long = self.visited(300, 362)  # 31 s seen, 32 s bound
+        verdict = self.verdict(long)
+        self.assert_void_by(verdict, ["only_sampler_gaps", "no_foreign_in_samples"])
+        self.assertFalse(verdict["gap_rule"]["visitors"][0]["checks"]["within_max_s"])
+        moved = self.verdict(self.visited(server_after=V - GIB))  # our memory on its GPU fell while it was there
+        self.assert_void_by(moved, ["only_sampler_gaps", "no_foreign_in_samples"])
+        self.assertFalse(moved["gap_rule"]["visitors"][0]["checks"]["server_memory_unchanged"])
+        to_end = self.visited(1990, 1999)  # present in the last sample: no sample after it bounds the visit
+        self.assertFalse(self.verdict(to_end)["admissible"])
+        stored = self.verdict(self.visited())
+        bare = g.judge_gaps(dict(stored), None)  # no samples: no visitor can be checked
+        self.assertFalse(bare["admissible"])
+        self.assertEqual(bare["gap_rule"]["failed"], ["only_sampler_gaps", "no_foreign_in_samples"])
+
+    def assert_recorded(self, verdict, changed: list[str]) -> None:
+        """Admissible; our own processes and memory across the gap recorded (required false), not deciding."""
+        self.assertTrue(verdict["admissible"], verdict["gap_rule"]["failed"])
+        rule = verdict["gap_rule"]
+        self.assertEqual(rule["failed"], [])
+        start = rule["gaps"][0]["start_utc"]
+        for name in ("process_set_across_gaps", "own_memory_across_gaps"):
+            condition = rule["conditions"][name]
+            self.assertEqual((condition["ok"], condition["required"]), (True, False))
+            self.assertEqual(condition["changed_at"], [start] if name in changed else [])
+
+    def test_own_process_set_change_across_a_gap_is_recorded(self) -> None:
         samples = window(gaps={200: 2.0})
         for sample in samples[200:]:  # a second own rank appears in the sample after the gap
             sample["kfd"]["1002"] = {"0": {"vram": 2 * GIB, "queues": 1, "cu_occupancy": 0, "sdma_us": 0}}
             sample["own"]["502"] = {"comm": "python3", "drm_vram": 2 * GIB, "kfd_open": True, "pgid": 500}
         verdict = self.verdict(samples)
         self.assertEqual(g._violation_kinds(verdict), {"sampler-gap": 1})
-        self.assert_void_by(verdict, ["process_set_across_gaps", "own_memory_across_gaps"])
+        self.assert_recorded(verdict, ["process_set_across_gaps", "own_memory_across_gaps"])
         (gap,) = verdict["gap_rule"]["gaps"]
         self.assertEqual((gap["before"]["processes"], gap["after"]["processes"]), ({"0": [1001]}, {"0": [1001, 1002]}))
 
-    def test_own_memory_change_across_a_gap_voids(self) -> None:
-        samples = window(gaps={200: 2.0})
-        for sample in samples[200:]:
-            sample["kfd"]["1001"]["0"]["vram"] = V + (2 << 20)
-            sample["own"]["501"]["drm_vram"] = V + (2 << 20)
-        verdict = self.verdict(samples)
-        self.assertEqual(g._violation_kinds(verdict), {"sampler-gap": 1})
-        self.assert_void_by(verdict, ["own_memory_across_gaps"])
-        (gap,) = verdict["gap_rule"]["gaps"]
-        self.assertEqual((gap["before"]["own_vram"], gap["after"]["own_vram"]), ({"0": V}, {"0": V + (2 << 20)}))
+    def test_own_memory_change_across_a_gap_is_recorded(self) -> None:
+        """r1-vllm-hour-vllm-c1024-h1's warm-up gap: our server's VRAM moved across a 1.18 s gap, no other user's
+        process in the window; void under the old condition (3), admissible since the amendment."""
+        for delta in (2 << 20, -(2 << 20), 3 * GIB):
+            samples = window(gaps={200: 1.18})
+            for sample in samples[200:]:
+                sample["kfd"]["1001"]["0"]["vram"] = V + delta
+                sample["own"]["501"]["drm_vram"] = V + delta
+            verdict = self.verdict(samples)
+            self.assertEqual(g._violation_kinds(verdict), {"sampler-gap": 1})
+            self.assert_recorded(verdict, ["own_memory_across_gaps"])
+            (gap,) = verdict["gap_rule"]["gaps"]
+            self.assertEqual((gap["before"]["own_vram"], gap["after"]["own_vram"]), ({"0": V}, {"0": V + delta}))
 
     def grown(self, delta: int, gpus: tuple[int, ...] = (0,)) -> list[dict]:
         """A window whose own VRAM changes by ``delta`` bytes after its gap (our rank 1001 on each of ``gpus``)."""
@@ -131,13 +198,13 @@ class GapRuleTest(unittest.TestCase):
                 sample["kfd"]["1001"][str(gpu)]["vram"] = V + delta
         return samples
 
-    def test_own_memory_growth_tolerance_is_an_explicit_option(self) -> None:
-        """sampler_gap_rule's own_vram_growth_mib: off by default (a 2 MiB growth voids, the rule text unchanged); at
-        2 MiB a growth of up to 2 MiB on every GPU passes condition 3 and is listed; a larger growth, a decrease (what
-        another process's memory pressure can do to ours: an eviction) or a process-set change still void."""
+    def test_own_memory_growth_option_only_lists_the_growth(self) -> None:
+        """sampler_gap_rule's own_vram_growth_mib, kept for the records that used it: since the amendment it decides
+        nothing (every growth, decrease or own process-set change across a gap is admissible); at 2 MiB the growths of
+        up to 2 MiB per GPU are listed as tolerated_growth, larger ones and decreases are not."""
         meta = {**META, "gpu_ids": [0, 1, 2]}
         verdict = g.window_verdict(meta, self.grown(2 << 20, (0, 1, 2)))
-        self.assert_void_by(verdict, ["own_memory_across_gaps"])
+        self.assertTrue(verdict["admissible"])
         self.assertEqual(verdict["gap_rule"]["rule"], g.SAMPLER_GAP_RULE)
         self.assertNotIn("own_vram_growth_mib", verdict["gap_rule"])
         self.assertEqual(g.sampler_gap_rule(0.0), g.SAMPLER_GAP_RULE)
@@ -153,13 +220,8 @@ class GapRuleTest(unittest.TestCase):
         for delta, limit in (((2 << 20) + 1, 2.0), (-(1 << 20), 2.0), (2 << 20, 1.0)):
             samples = self.grown(delta, (0, 1, 2))
             judged = g.judge_gaps(g.window_verdict(meta, samples), samples, limit)
-            self.assert_void_by(judged, ["own_memory_across_gaps"])
-        samples = window(gaps={200: 2.0})
-        for sample in samples[200:]:  # a second own rank after the gap: the process set changed, whatever the limit
-            sample["kfd"]["1002"] = {"0": {"vram": 1 << 20, "queues": 1, "cu_occupancy": 0, "sdma_us": 0}}
-            sample["own"]["502"] = {"comm": "python3", "drm_vram": 1 << 20, "kfd_open": True, "pgid": 500}
-        judged = g.judge_gaps(g.window_verdict(META, samples), samples, 2.0)
-        self.assertIn("process_set_across_gaps", judged["gap_rule"]["failed"])
+            self.assertTrue(judged["admissible"])
+            self.assertEqual(judged["gap_rule"]["conditions"]["own_memory_across_gaps"]["tolerated_growth"], [])
 
     def test_gap_over_30_s_voids(self) -> None:
         samples = window(count=4200, gaps={2000: 30.5}, interval=0.9)  # 3809 s: 30.5 s is 0.8 %
@@ -184,7 +246,9 @@ class GapRuleTest(unittest.TestCase):
         self.assertNotIn("gap_rule", verdict)
         judgement = g.load_window_judgement(verdict, samples)
         self.assertEqual(judgement["status"], "tolerable")
-        self.assertEqual(judgement["gap_rule"]["failed"], ["own_memory_across_gaps"])
+        self.assertEqual(judgement["gap_rule"]["failed"], [])
+        self.assertNotIn("visitors", judgement["gap_rule"])  # a load window keeps its own foreign-process rule
+        self.assertEqual(len(judgement["gap_rule"]["conditions"]["own_memory_across_gaps"]["changed_at"]), 1)
         self.assertEqual(judgement["tolerated_gaps"][0]["gap_s"], 2.0)
 
     def test_point_lists_measurement_gaps(self) -> None:
@@ -232,18 +296,21 @@ class RejudgeTest(unittest.TestCase):
     def tree(self, point: Path) -> dict:
         return {str(p): p.read_bytes() for p in sorted(point.rglob("*")) if p.is_file()}
 
-    def test_rejudge_without_samples_cannot_check_across_gaps(self) -> None:
+    def test_rejudge_without_samples_judges_gaps_from_the_verdict(self) -> None:
+        """Without samples the across-gap records are unchecked (not required); the gaps, their limits and the
+        verdict's foreign PIDs still judge the window."""
         with tempfile.TemporaryDirectory() as tmp:
             point = self.make_point(Path(tmp), window(gaps={200: 4.189}), keep_samples=False)
             before = self.tree(point)
             result = g.rejudge_point(point)
             self.assertEqual(self.tree(point), before)
             rule = result["windows"]["agentic-c1"]["gap_rule"]
-            self.assertEqual(rule["failed"], ["process_set_across_gaps", "own_memory_across_gaps"])
+            self.assertEqual(rule["failed"], [])
             self.assertTrue(rule["conditions"]["own_memory_across_gaps"]["unchecked"])
+            self.assertFalse(rule["conditions"]["own_memory_across_gaps"]["required"])
             self.assertEqual(rule["gaps"][0]["gap_s"], 4.189)
             self.assertEqual(rule["gaps"][0]["start_utc"], g._utc(window(gaps={200: 4.189})[199]["t"]))
-            self.assertFalse(result["points"]["agentic-c1"]["admissible"])
+            self.assertTrue(result["points"]["agentic-c1"]["admissible"])
             # the samples kept elsewhere, checked against the stored verdict's sha256
             result = g.rejudge_point(point, samples={"agentic-c1": Path(tmp) / "samples.jsonl"})
             self.assertTrue(result["windows"]["agentic-c1"]["admissible"])
@@ -271,8 +338,8 @@ class RejudgeTest(unittest.TestCase):
             self.assertTrue(result["points"]["agentic-c1"]["admissible"])
 
     def test_rejudge_cli_own_vram_growth_option(self) -> None:
-        """rejudge --own-vram-growth-mib 2: a window void by a 2 MiB growth of our VRAM across its gap is admissible
-        under the option, which the window's gap_rule and rejudged record; without it the window stays void (exit 3)."""
+        """rejudge --own-vram-growth-mib 2: a window with a 2 MiB growth of our VRAM across its gap, admissible with or
+        without the option since the amendment (exit 0); the option is recorded in gap_rule and rejudged."""
         with tempfile.TemporaryDirectory() as tmp:
             samples = window(gaps={200: 2.14})
             for sample in samples[200:]:
@@ -283,9 +350,8 @@ class RejudgeTest(unittest.TestCase):
                 return subprocess.run([sys.executable, "-B", str(SHARED_DIR / "gpu_admission.py"), "rejudge",
                                        "--point", str(point), *extra], capture_output=True, text=True, check=False)
             run = rejudge()
-            self.assertEqual(run.returncode, 3, run.stderr)
-            self.assertEqual(json.loads(run.stdout)["windows"]["agentic-c1"]["gap_rule"]["failed"],
-                             ["own_memory_across_gaps"])
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(json.loads(run.stdout)["windows"]["agentic-c1"]["gap_rule"]["failed"], [])
             run = rejudge("--own-vram-growth-mib", "2")
             self.assertEqual(run.returncode, 0, run.stderr)
             verdict = json.loads(run.stdout)["windows"]["agentic-c1"]
@@ -343,8 +409,9 @@ class RejudgeTest(unittest.TestCase):
             point = self.kv_point(Path(tmp))
             before = self.tree(point)
             stored = g.rejudge_point(point)["points"]["agentic-c1"]
-            self.assertFalse(stored["admissible"])
+            self.assertTrue(stored["admissible"])  # a load window's gaps alone never void: the KV pool is recorded
             self.assertEqual(stored["conditions"]["kv_capacity"]["status"], "no-expected-value")
+            self.assertFalse(stored["conditions"]["kv_capacity"]["required"])
             self.assertEqual(stored["load_window"]["status"], "tolerable")
             match = g.rejudge_point(point, kv_table=self.kv_table(Path(tmp), 76.844))["points"]["agentic-c1"]
             self.assertTrue(match["admissible"])
@@ -353,15 +420,16 @@ class RejudgeTest(unittest.TestCase):
                              ("match", "agentic-dp2tp2-fp8-c384-slots256", 76.844))
             self.assertEqual(check["rechecked"]["stored_status"], "no-expected-value")
             off = g.rejudge_point(point, kv_table=self.kv_table(Path(tmp), 80.0))["points"]["agentic-c1"]
-            self.assertFalse(off["admissible"])
+            self.assertTrue(off["admissible"])
             self.assertEqual(off["conditions"]["kv_capacity"]["status"], "mismatch")
+            self.assertFalse(off["conditions"]["kv_capacity"]["ok"])
             self.assertEqual(self.tree(point), before)
 
     def test_rejudge_cli_kv_table(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             point = self.kv_point(Path(tmp))
             cmd = [sys.executable, "-B", str(SHARED_DIR / "gpu_admission.py"), "rejudge", "--point", str(point)]
-            self.assertEqual(subprocess.run(cmd, capture_output=True, text=True, check=False).returncode, 3)
+            self.assertEqual(subprocess.run(cmd, capture_output=True, text=True, check=False).returncode, 0)
             run = subprocess.run(cmd + ["--rule-only", "--kv-table", str(self.kv_table(Path(tmp), 76.844))],
                                  capture_output=True, text=True, check=False)
             self.assertEqual(run.returncode, 0, run.stderr)
@@ -373,7 +441,8 @@ class RejudgeTest(unittest.TestCase):
         """KV_REFERENCE_RULE (dsv41-mi355-dep8-catch-up-vllm r2-tk-fix): a vLLM point (its emit record's engine) whose
         stored KV check has no expected value (r2-trace's traced vLLM start: 'layout None not in the kv-capacity
         table') holds its KV condition as not-applicable, so its tolerable load window's point reads its measurement
-        windows' verdicts; a TokenSpeed point, or one whose emit record names no engine, keeps no-expected-value."""
+        windows' verdicts; a TokenSpeed point, or one whose emit record names no engine, keeps no-expected-value,
+        which is recorded, not required (a load window's gaps alone never void a point)."""
         layout = "agentic-vllm-dep8-ee51a202-c1024-traced"
         with tempfile.TemporaryDirectory() as tmp:
             vllm = self.kv_point(Path(tmp) / "vllm", layout, engine="vllm")
@@ -399,7 +468,7 @@ class RejudgeTest(unittest.TestCase):
                 with self.subTest(engine=engine):
                     ts = self.kv_point(Path(tmp) / f"ts-{engine}", engine=engine)
                     pv = g.rejudge_point(ts)["points"]["agentic-c1"]
-                    self.assertFalse(pv["admissible"])
+                    self.assertTrue(pv["admissible"])
                     kv = pv["conditions"]["kv_capacity"]
                     self.assertEqual((kv["ok"], kv["status"], kv["reason"]),
                                      (False, "no-expected-value", "layout None not in the kv-capacity table"))
@@ -408,14 +477,17 @@ class RejudgeTest(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stderr)
             self.assertEqual(json.loads(run.stdout)["points"]["agentic-c1"]["conditions"],
                              {"kv_capacity": {"status": "not-applicable", "layout": None}})
-            run = subprocess.run(cmd + ["--point", str(Path(tmp) / "ts-tokenspeed")], capture_output=True, text=True,
-                                 check=False)
-            self.assertEqual(run.returncode, 3, run.stderr)
+            run = subprocess.run(cmd + ["--point", str(Path(tmp) / "ts-tokenspeed" / "point")], capture_output=True,
+                                 text=True, check=False)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertEqual(json.loads(run.stdout)["points"]["agentic-c1"]["conditions"]["kv_capacity"]["status"],
+                             "no-expected-value")
 
     def test_a_reference_layout_with_its_pool_in_the_table_is_checked(self) -> None:
         """KV_REFERENCE_RULE's exception: a reference engine's layout with an expected pool in the table (the
-        reference's own entry, any TokenSpeed commit) is matched as any layout, a mismatch failing the point; one
-        whose table entry has no measured value for its start method is not-applicable."""
+        reference's own entry, any TokenSpeed commit) is matched as any layout, a mismatch failing the KV condition
+        (recorded, not required: the point stands on its windows); one whose table entry has no measured value for its
+        start method is not-applicable."""
         layout = "agentic-vllm-dep8-ee51a202-c1024"
         with tempfile.TemporaryDirectory() as tmp:
             point = self.kv_point(Path(tmp), layout, engine="vllm")
@@ -428,7 +500,8 @@ class RejudgeTest(unittest.TestCase):
                 with self.subTest(gib=gib):
                     pv = g.rejudge_point(point, kv_table=table)["points"]["agentic-c1"]
                     self.assertEqual(pv["conditions"]["kv_capacity"]["status"], status)
-                    self.assertEqual(pv["admissible"], ok)
+                    self.assertEqual(pv["conditions"]["kv_capacity"]["ok"], ok)
+                    self.assertTrue(pv["admissible"])
             guarded = Path(tmp) / "guarded.json"
             guarded.write_text(json.dumps({"tolerance_gib": 0.5, "layouts": {layout: {
                 "expected": {"unguarded": [], "guarded": [{"engine": "vllm", "kv_pool_gib_per_rank": 76.844}]}}}}))
@@ -453,24 +526,24 @@ class RejudgeTest(unittest.TestCase):
                    str(point / "load-window"), "--measure",
                    f"agentic-c1={point / 'measure' / 'agentic-c1' / 'admission'}",
                    "--capacity", str(point / "server-capacity.json"), "--start-method", "unguarded"]
-            for extra, code, status in (([], 3, "no-expected-value"), (["--engine", "vllm"], 0, "not-applicable"),
-                                        (["--engine", "tokenspeed"], 3, "no-expected-value")):
+            for extra, code, status in (([], 0, "no-expected-value"), (["--engine", "vllm"], 0, "not-applicable"),
+                                        (["--engine", "tokenspeed"], 0, "no-expected-value")):
                 with self.subTest(extra=extra):
                     run = subprocess.run(cmd + extra, capture_output=True, text=True, check=False)
                     self.assertEqual(run.returncode, code, run.stderr)
                     self.assertEqual(json.loads(run.stdout)["conditions"]["kv_capacity"]["status"], status)
 
     def test_rejudge_cli_rule_only_keeps_the_kv_status(self) -> None:
-        # a tolerable load window: the point holds or fails on the KV pool, so --rule-only keeps that condition's
-        # status and layout (and nothing else of conditions); every other field as the full output's
+        # a tolerable load window: the KV pool is recorded beside the point (not required), and --rule-only keeps that
+        # condition's status and layout (and nothing else of conditions); every other field as the full output's
         layout = "agentic-dp2tp2-fp8-c384-slots256"
         with tempfile.TemporaryDirectory() as tmp:
             point = self.kv_point(Path(tmp))
             cmd = [sys.executable, "-B", str(SHARED_DIR / "gpu_admission.py"), "rejudge", "--point", str(point)]
             for extra, code, kv in (
-                ([], 3, {"status": "no-expected-value", "layout": None}),  # the stored check
+                ([], 0, {"status": "no-expected-value", "layout": None}),  # the stored check
                 (["--kv-table", str(self.kv_table(Path(tmp), 76.844))], 0, {"status": "match", "layout": layout}),
-                (["--kv-table", str(self.kv_table(Path(tmp), 80.0))], 3, {"status": "mismatch", "layout": layout}),
+                (["--kv-table", str(self.kv_table(Path(tmp), 80.0))], 0, {"status": "mismatch", "layout": layout}),
             ):
                 with self.subTest(extra=extra):
                     short = subprocess.run(cmd + ["--rule-only"] + extra, capture_output=True, text=True, check=False)
