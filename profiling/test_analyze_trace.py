@@ -147,6 +147,54 @@ def test_geometry_durations(tmp_path):
     assert r.returncode != 0 and "bad bin" in r.stderr
 
 
+def test_launch_runs(tmp_path):
+    """--launch-runs SYMBOL=JOIN: one call tiled over launches of the same Y workgroups, with only JOIN kernels between
+    them, is one run (X summed); another Y, another symbol or any other kernel between ends a run; --launch-runs-mark
+    keeps only the steps holding a marked kernel."""
+    rows, t = [], 1_000_000
+    base = {"Workgroup_Size_X": 128, "Workgroup_Size_Y": 1, "Workgroup_Size_Z": 1, "Grid_Size_Z": 1,
+            "Agent_Id": "1", "Queue_Id": "0"}
+    # (name, x workgroups, y workgroups, us)
+    step = [("A_mark", 1, 1, 1), ("qtile", 152, 865, 1500), ("select", 1, 1, 300), ("qtile", 152, 865, 1500),
+            ("select", 1, 1, 300), ("qtile", 40, 865, 400), ("select", 1, 1, 10), ("pack", 1, 1, 9),
+            ("qtile", 213, 615, 1600), ("select", 1, 1, 270), ("qtile", 13, 55, 90), ("other", 1, 1, 5)]
+    for steps in (step, [("A_plain", 1, 1, 1), ("qtile", 152, 865, 1500)]):
+        for name, wx, wy, us in steps:
+            rows.append(dict(base, Kernel_Name=name, Start_Timestamp=t, End_Timestamp=t + us * 1000,
+                             Grid_Size_X=128 * wx, Grid_Size_Y=wy))
+            t += us * 1000 + 1000
+    trace = tmp_path / "t_kernel_trace.csv"
+    with open(trace, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [], "default": "other"}))
+
+    def run(out, *extra):
+        subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out",
+                        str(out), "--step-mode", "anchor", "--anchor", "^A_", "--skip-steps", "0",
+                        "--launch-runs", "^qtile$=^select$", *extra, str(trace)], check=True, capture_output=True)
+        return [(r["kernel"], int(r["wg_y"]), int(r["run_wg_x"]), int(r["runs"]), int(r["launches"]), r["us_total"],
+                 r["runs_per_step"]) for r in csv.DictReader(open(out / "launch_runs.csv"))]
+
+    assert run(tmp_path / "all") == [
+        ("qtile", 55, 13, 1, 1, "90.0", "0.5000"),
+        ("qtile", 615, 213, 1, 1, "1600.0", "0.5000"),
+        ("qtile", 865, 152, 1, 1, "1500.0", "0.5000"),  # the unmarked step's one-launch run
+        ("qtile", 865, 344, 1, 3, "3400.0", "0.5000"),  # 152 + 152 + 40 x workgroups: one call of 1,376 rows
+    ]
+    assert run(tmp_path / "marked", "--launch-runs-mark", "^A_mark$") == [
+        ("qtile", 55, 13, 1, 1, "90.0", "1.0000"),
+        ("qtile", 615, 213, 1, 1, "1600.0", "1.0000"),
+        ("qtile", 865, 344, 1, 3, "3400.0", "1.0000"),
+    ]
+    r = subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out",
+                        str(tmp_path / "bad"), "--step-mode", "anchor", "--anchor", "^A_", "--launch-runs", "^qtile$",
+                        str(trace)], capture_output=True, text=True)
+    assert r.returncode != 0 and "SYMBOL_REGEX=JOIN_REGEX" in r.stderr
+
+
 def test_anchor_run_select(tmp_path):
     """--anchor-run: requests whose decodes are separated only by a short busy stretch (no long GPU idle)."""
     trace = tmp_path / "t_kernel_trace.csv"
