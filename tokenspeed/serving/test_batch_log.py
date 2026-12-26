@@ -1091,6 +1091,15 @@ def test_gate_equal_work_weighs_bin_medians_by_the_reference_runs_rounds() -> No
                                                  "mix-d0-19-c0k-32k": {"class": "mixed", "rounds": 5,
                                                                        "step_ms": {"median": 99.0}}}}]}
     assert batch_log.equal_work_bins(doc, "x", "decode") == {"dec-g8-c0k-32k": (5, 9.0)}
+    assert d["share_of_window"] is None
+    # with the weights run's window: sum n x delta (50 ms) over its 10 s is 0.5 % of it (r3-final's first-order split)
+    timed = batch_log.gate_equal_work(runs, [("A", "B")], None, "A", window_s=10.0)
+    shared = timed["compare"][0]["groups"]["all"]
+    assert abs(shared["sum_n_delta"] - 50.0) < 1e-9 and abs(shared["share_of_window"] - 0.005) < 1e-12
+    assert "50.0 ms over A's 10 s window = +0.500 %" in batch_log.render_gate_equal_work(timed, ["A", "B"])
+    import pytest
+    with pytest.raises(ValueError):
+        batch_log.gate_equal_work(runs, [("A", "B")], None, "A", window_s=0)
 
 
 def test_gate_equal_work_pool_of_repeats() -> None:

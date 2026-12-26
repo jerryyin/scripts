@@ -3517,18 +3517,22 @@ def equal_work_pool(runs, members, min_rounds):
 
 
 def gate_equal_work(runs, compare, repeat, weights, groups=None, min_rounds=100, decimals=None, work="decode",
-                    pools=None):
+                    pools=None, window_s=None):
     """GATE_EQUAL_WORK_RULE over runs {label: equal_work_bins}: compare and repeat [(X, Y), ...] labels, weights the
     reference run's label, groups [(name, [bin, ...])] (default one group "all" of every weighed bin), pools
     [(name, [member label, ...])] pseudo-runs of repeats (equal_work_pool). Per --compare pair and group the terms
     [bin, n_ref, med_X, med_Y, delta], sum n x delta, sum n and the weighted difference, and with a pool in the pair
     its members' pair RMS and the SE of the difference; per group the --repeat pairs' weighted differences and their
-    RMS. ValueError on an unknown label, no pair, or min_rounds below 1."""
+    RMS. window_s, the weights run's window in seconds: each pair's sum n x delta also as its share of that window
+    (share_of_window), the first-order share of the window the difference takes at the weights run's round counts.
+    ValueError on an unknown label, no pair, min_rounds below 1 or window_s not above 0."""
     pairs = list(compare or []) + list(repeat or [])
     if not pairs:
         raise ValueError("--equal-work needs a --compare or --repeat pair")
     if min_rounds < 1:
         raise ValueError(f"--min-rounds {min_rounds}: expected at least 1")
+    if window_s is not None and not window_s > 0:
+        raise ValueError(f"--weights-window-s {window_s}: expected above 0")
     pool_left = {}
     if pools:
         runs = dict(runs)
@@ -3563,10 +3567,12 @@ def gate_equal_work(runs, compare, repeat, weights, groups=None, min_rounds=100,
                 num += n * d
                 den += n
         return {"x": x, "y": y, "terms": terms, "sum_n_delta": num, "sum_n": den,
-                "weighted_ms": num / den if den else None}
+                "weighted_ms": num / den if den else None,
+                "share_of_window": num / (window_s * 1e3) if window_s is not None and den else None}
 
     out = {"rule": GATE_EQUAL_WORK_RULE, "work": work, "weights": weights, "min_rounds": min_rounds,
            "min_rounds_of": [weights, *first], "median_decimals": decimals, "weighed_bins": weighed,
+           "weights_window_s": window_s,
            "groups": [{"name": n, "bins": ks, "left_out": left_out[n]} for n, ks in groups],
            "medians": {lab: {str(k): list(v) for k, v in runs[lab].items()} for lab in runs},
            "compare": [], "repeats": []}
@@ -3637,8 +3643,11 @@ def render_gate_equal_work(res, labels):
         if not d["sum_n"]:
             return "no bins"
         terms = " + ".join(f"{t['n_ref']:,} x ({fd(t['delta_ms'])})" for t in d["terms"])
+        share = d.get("share_of_window")
         return (f"({terms}) / {d['sum_n']:,} = {d['sum_n_delta']:,.1f} / {d['sum_n']:,} = "
-                f"**{d['weighted_ms']:+.3f} {unit}**")
+                f"**{d['weighted_ms']:+.3f} {unit}**"
+                + ("" if share is None else f"; {d['sum_n_delta']:,.1f} ms over {w}'s {res['weights_window_s']:g} s "
+                                            f"window = {100 * share:+.3f} %"))
 
     for c in res["compare"]:
         for gname, d in c["groups"].items():
@@ -3721,7 +3730,7 @@ def gate_equal_work_main(ap, a):
                         raise ValueError(f"--group {g!r}: a Mix bin is its lower edge in summed prompt tokens") from None
                 groups.append((gname, ks))
         res = gate_equal_work(runs, compare, repeat, weights, groups, a.min_rounds, a.median_decimals, a.equal_work,
-                              pools or None)
+                              pools or None, a.weights_window_s)
     except (ValueError, KeyError, TypeError) as e:
         print(f"batch_log.py gate: {e}", file=sys.stderr)
         return 2
@@ -3814,6 +3823,11 @@ def gate_main(argv):
                     help="with --equal-work: round each median to D decimals before differencing, as the owners' "
                          "tables print them (1: 0.1 ms), and take the repeats' RMS from their weighted differences as "
                          "printed (3 decimals); default unrounded")
+    ew.add_argument("--weights-window-s", type=float, metavar="S",
+                    help="with --equal-work: the weights run's window in seconds; each pair's sum n x delta is also "
+                         "given as its share of that window, the first-order share of the window the difference "
+                         "takes at the weights run's round counts (times the run's ms per output token, its share of "
+                         "a token)")
     ew.add_argument("--pool", action="append", default=[], metavar="NAME=[LABEL=]PATH,[LABEL=]PATH,...",
                     help="with --equal-work: a pseudo-run NAME of repeats, usable in --compare / --repeat / --weights: "
                          "per bin every member holds at --min-rounds or more, the mean of their medians (the others "
