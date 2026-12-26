@@ -1192,6 +1192,37 @@ class ManageServerPortTest(unittest.TestCase):
         self.assertEqual(refused.returncode, 2)
         self.assertIn("--server-profile-phase needs --server-profile", refused.stderr)
 
+    def test_server_profile_phase_reads_only_the_lines_this_client_writes(self) -> None:
+        """A resumed start's run directory still holds the earlier start's aiperf.log, with both phase lines, and AIPerf
+        appends to it: the watch reads only what follows (r3-place's drift-o control posted /start_profile and
+        /stop_profile at once and framed 0 routes); a client that rewrites the log is read whole."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name).resolve()
+            line = "2026-12-06 16:33:03.777 - PhaseRunner - NOTICE - Phase profiling (profiling) {} | x"
+            measures = []
+            for measure, first in (("appended", ">>"), ("rewritten", ">")):
+                log = tmp / "run" / measure / "result" / "aiperf_artifacts" / "logs" / "aiperf.log"
+                log.parent.mkdir(parents=True)
+                stale = "".join(f"stale start {line.format(x)}\n" for x in ("started", "complete"))
+                log.write_text(stale)
+                q = shlex.quote(str(log))
+                measures += ["--measure", f"{measure}=echo 'Phase warmup (warmup) started' {first} {q}; sleep 1.5; "
+                             f"echo {shlex.quote(line.format('started'))} >> {q}; sleep 1.5; "
+                             f"echo {shlex.quote(line.format('complete'))} >> {q}; sleep 1.5"]
+            done, summary, calls = self.profile_server_run(
+                tmp, "--keep-going", *measures, "--server-profile", "EXPERT_LOAD", "--server-profile-phase", "profiling")
+            self.assertEqual(summary["status"], "ok", done.stderr[-3000:])
+            self.assertEqual([c["path"] for c in calls], ["/start_profile", "/stop_profile"] * 2)
+            utc = lambda text: datetime.datetime.strptime(text[:19], "%Y-%m-%dT%H:%M:%S").timestamp()  # noqa: E731
+            for k, client in enumerate(summary["clients"]):
+                record = client["server_profile"]
+                self.assertEqual((record["phase_started"], record["start"]["status"], record["stop"]["status"]),
+                                 (True, 200, 200))
+                # the calls frame this client's phase: 1.5 s apart, the start 1.5 s after the client began
+                self.assertGreaterEqual(calls[2 * k + 1]["t"] - calls[2 * k]["t"], 1.0, k)
+                self.assertGreaterEqual(utc(record["start"]["requested_at"]), utc(client["started_at"]) + 1)
+                self.assertEqual(record["aiperf_log_skipped_bytes"], len(stale.encode()))
+
     def test_a_refused_server_profile_skips_its_client_and_no_option_posts_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             tmp = Path(name).resolve()

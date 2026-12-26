@@ -249,7 +249,10 @@ SERVER_PROFILE_RULE = (
     "warm-up was 31 % of a recorded hour): /start_profile once the client's aiperf.log "
     "(RUN_DIR/<measure>/result/aiperf_artifacts/logs/aiperf.log) has 'Phase profiling (profiling) started', "
     "/stop_profile once it has 'Phase profiling (profiling) complete' or the client ends (a phase that never "
-    "starts gives no profile, recorded with phase_started false)"
+    "starts gives no profile, recorded with phase_started false). Only lines this client writes count: an aiperf.log "
+    "already there when the watch starts (a resumed start's run directory, to which AIPerf appends) is read from its "
+    "end at that time, unless the client replaces or truncates it (another inode, a smaller size or other first "
+    "bytes), which is read whole; the bytes skipped are recorded as aiperf_log_skipped_bytes"
 )
 SERVER_PROFILE_PHASE_LINES = ("Phase profiling (profiling) started", "Phase profiling (profiling) complete")
 SERVER_PROFILE_PHASE_POLL_SECONDS = 0.5
@@ -2651,6 +2654,9 @@ class _ProfilePhaseWatch:
         self.record: dict[str, object] = {"phase": "profiling", "activities": [
             x.strip() for x in args.server_profile.split(",") if x.strip()], "output_dir": self.output_dir,
             "aiperf_log": str(self.log), "phase_started": False}
+        # a log already there is another start's (a resumed run directory): only what follows it is this client's
+        self._stale = self._identity()
+        self.record["aiperf_log_skipped_bytes"] = self._stale[1] if self._stale else 0
         self._done = threading.Event()
         self._lock = threading.Lock()
         self._thread = threading.Thread(target=self._watch, name="server-profile-phase", daemon=True)
@@ -2658,11 +2664,28 @@ class _ProfilePhaseWatch:
     def start(self) -> None:
         self._thread.start()
 
+    _HEAD_BYTES = 4096  # the stale log's first bytes, to tell an appended log from a rewritten one
+
+    def _identity(self) -> tuple[int, int, bytes] | None:
+        """(inode, size, first bytes) of the log now; None when there is none."""
+        try:
+            with self.log.open("rb") as handle:
+                return os.fstat(handle.fileno()).st_ino, os.fstat(handle.fileno()).st_size, handle.read(self._HEAD_BYTES)
+        except OSError:
+            return None
+
     def _seen(self) -> tuple[bool, bool]:
         try:
-            text = self.log.read_text(encoding="utf-8", errors="replace")
+            with self.log.open("rb") as handle:
+                data = handle.read()
+                inode = os.fstat(handle.fileno()).st_ino
         except OSError:
             return False, False
+        if self._stale is not None:
+            stale_inode, stale_size, stale_head = self._stale
+            if inode == stale_inode and len(data) >= stale_size and data[:len(stale_head)] == stale_head:
+                data = data[stale_size:]  # appended to the stale log: its old lines are not this client's
+        text = data.decode("utf-8", errors="replace")
         return SERVER_PROFILE_PHASE_LINES[0] in text, SERVER_PROFILE_PHASE_LINES[1] in text
 
     def _step(self) -> bool:
