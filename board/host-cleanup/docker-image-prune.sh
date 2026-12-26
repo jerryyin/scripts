@@ -52,7 +52,9 @@ if [ "$DRY_RUN" = 1 ]; then
   echo "dry run: would remove $(wc -l < "$out/delete.tsv") images (sizes include layers shared with kept images)"
   docker system df | awk '/^Build Cache/ { print "   build cache now: " $4 }'
 else
-  cut -f1 "$out/delete.tsv" | while read -r id; do docker rmi "$id" >/dev/null 2>&1 || echo "   kept (in use as a parent): $id"; done
+  cut -f1 "$out/delete.tsv" | while read -r id; do
+    if docker rmi "$id" >/dev/null 2>&1; then echo "$id"; else echo "   kept (in use as a parent): $id" >&2; fi
+  done > "$out/removed.txt"
   docker builder prune -f --filter "until=$((days * 24))h" | tail -1
-  echo "removed $(wc -l < "$out/delete.tsv") images; free space $before -> $(df -h "$(docker info -f '{{.DockerRootDir}}')" | awk 'NR==2 { print $4 }')"
+  echo "removed $(wc -l < "$out/removed.txt") of $(wc -l < "$out/delete.tsv") images; free space $before -> $(df -h "$(docker info -f '{{.DockerRootDir}}')" | awk 'NR==2 { print $4 }')"
 fi

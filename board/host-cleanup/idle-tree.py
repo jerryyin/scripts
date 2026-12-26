@@ -7,8 +7,11 @@ and last uses up to every ancestor, and finds the highest directories that are i
 
 With ``--delete``, an idle directory is removed when its path marks it as one of these kinds:
 
-- reproducible: caches, kernel caches, builds, Python environments and installs, package caches, model and
-  dataset downloads, unpacked image filesystems, raw profiler output;
+- reproducible: caches, kernel caches, package caches, model and dataset downloads and raw profiler output (any
+  part of one), and builds, Python environments and installs and unpacked image filesystems (only as a whole: an
+  idle piece of an environment or build that is otherwise in use is kept, since deleting it would break the rest;
+  an environment is a directory holding pyvenv.cfg or named like one, and nothing under an interpreter's
+  lib/pythonX.Y, site-packages or dist-packages is ever a unit of its own);
 - run output: one-off output of runs, sweeps, jobs, agents and tests (runs, attempts, workers, jobs, sweeps,
   scratch, tmp, out, outputs, artifacts, traces, profiles, logs, dry and mock runs, staging, .analysis).
 
@@ -35,14 +38,21 @@ from pathlib import Path
 
 SECONDS_PER_DAY = 86400
 BYTES_PER_BLOCK = 512  # find's %b unit
+FIELDS_PER_FILE = 5  # directory, blocks, atime, mtime, path
+READ_CHUNK = 1 << 20
 CHECKOUT_STATE = Path(__file__).resolve().with_name("git-checkout-state.sh")
 
-REPRODUCIBLE = re.compile(
+# Caches: deleting part of one is harmless, the owner refetches or recompiles what is missing.
+CACHE = re.compile(
     r"/(\.cache|cache|caches|\.triton[^/]*|triton[-_]?cache[^/]*|tcache[^/]*|[A-Z2-7]{52}|comgr|\.comgr-cache"
-    r"|torchinductor[^/]*|\.torchinductor-cache|\.?torch[-_]extensions|kernel_cache|\.?ccache|build|build-[^/]*"
-    r"|_build|cmake-build-[^/]*|target|dist|node_modules|__pycache__|site-packages|site-[^/]*|\.?venvs?[^/]*"
-    r"|[^/]*[-_]venv|\.rocprofv3|hf|huggingface|models--[^/]+|datasets--[^/]+|uv-cache|aiperf_mmap[^/]*"
-    r"|mmap-[^/]*|rootfs|runtimes?)(/|$)")
+    r"|torchinductor[^/]*|\.torchinductor-cache|\.?torch[-_]extensions|kernel_cache|\.?ccache|__pycache__"
+    r"|\.rocprofv3|hf|huggingface|models--[^/]+|datasets--[^/]+|uv-cache|aiperf_mmap[^/]*|mmap[-_][^/]*)(/|$)")
+# Environments and builds: reproducible only as a whole; a missing piece breaks the rest of it.
+WHOLE = re.compile(
+    r"(\.?venv([-_.0-9][^/]*)?|[^/]*[-_.]venv|site-(?!packages$)[^/]+|build|build-[^/]+|_build"
+    r"|cmake-build-[^/]+|target|dist|node_modules|rootfs|runtimes?)")
+# Inside a Python installation (an interpreter's or an environment's library tree): never a unit on its own.
+PYTHON_PART = re.compile(r"/(lib(64)?/python[0-9.]+|site-packages|dist-packages)(/|$)")
 RUN_OUTPUT = re.compile(
     r"/(runs?|attempts?|workers?|jobs?|sweeps?|[^/]*-sweep[^/]*|scratch[^/]*|\.?tmp[^/]*|temp|out|outputs?"
     r"|artifacts?|traces?|[^/]*-trace|profiles?|logs?|dry[^/]*|mock[^/]*|\.codex-tmp|\.analysis|stage[^/]*|shm)"
@@ -52,6 +62,7 @@ RUN_OUTPUT = re.compile(
 class Kind(enum.Enum):
     REPRODUCIBLE = "reproducible"
     RUN_OUTPUT = "run output"
+    PART = "part of env"  # inside an environment or build that is not idle as a whole
     OTHER = "other"
 
 
@@ -78,16 +89,28 @@ class Plan:
 def collect(roots: list[str], writes_only: set[str]) -> dict[str, Usage]:
     """Per-directory totals of on-disk size and newest file use, including every ancestor up to its root."""
     usage: dict[str, Usage] = {}
-    command = ["find", *roots, "-xdev", "-type", "f", "-printf", "%h\\t%b\\t%A@\\t%T@\\t%p\\n"]
-    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                          errors="surrogateescape") as find:
+    # NUL-separated fields: file names may contain tabs and newlines, never NUL.
+    command = ["find", *roots, "-xdev", "-type", "f", "-printf", "%h\\0%b\\0%A@\\0%T@\\0%p\\0"]
+    with subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL) as find:
         assert find.stdout is not None
-        for line in find.stdout:
-            directory, blocks, atime, mtime, path = line.rstrip("\n").split("\t", 4)
-            used = float(mtime) if path in writes_only else max(float(atime), float(mtime))
-            entry = usage.setdefault(directory, Usage())
-            entry.size_bytes += int(blocks) * BYTES_PER_BLOCK
-            entry.last_use = max(entry.last_use, used)
+        pending = b""
+        fields: list[bytes] = []
+        for chunk in iter(lambda: find.stdout.read(READ_CHUNK), b""):
+            parts = (pending + chunk).split(b"\0")
+            pending = parts.pop()
+            for part in parts:
+                fields.append(part)
+                if len(fields) < FIELDS_PER_FILE:
+                    continue
+                directory, path = os.fsdecode(fields[0]), os.fsdecode(fields[4])
+                atime, mtime = float(fields[2]), float(fields[3])
+                used = mtime if path in writes_only else max(atime, mtime)
+                entry = usage.setdefault(directory, Usage())
+                entry.size_bytes += int(fields[1]) * BYTES_PER_BLOCK
+                entry.last_use = max(entry.last_use, used)
+                fields.clear()
+        if pending or fields:
+            raise RuntimeError("find output ended inside a record")
     if find.returncode not in (0, 1):  # 1: some subdirectories were unreadable
         raise RuntimeError(f"find exited with {find.returncode}")
 
@@ -121,8 +144,21 @@ def classify(path: str, roots: list[str]) -> Kind:
     """Kind by the path below its root (the root's own components, such as /tmp, do not count)."""
     root = max((r for r in roots if path == r or path.startswith(r + "/")), key=len)
     relative = "/" + os.path.relpath(path, root)
-    if REPRODUCIBLE.search(relative):
+    if CACHE.search(relative):
         return Kind.REPRODUCIBLE
+    if os.path.isfile(os.path.join(path, "pyvenv.cfg")):
+        return Kind.REPRODUCIBLE  # a virtual environment's root: reproducible as a whole
+    if PYTHON_PART.search(relative):
+        return Kind.PART
+    ancestor = os.path.dirname(path)
+    while ancestor != root and ancestor.startswith(root):
+        if os.path.isfile(os.path.join(ancestor, "pyvenv.cfg")):
+            return Kind.PART
+        ancestor = os.path.dirname(ancestor)
+    components = relative.strip("/").split("/")
+    whole = [i for i, component in enumerate(components) if WHOLE.fullmatch(component)]
+    if whole:
+        return Kind.REPRODUCIBLE if whole == [len(components) - 1] else Kind.PART
     if RUN_OUTPUT.search(relative):
         return Kind.RUN_OUTPUT
     return Kind.OTHER
@@ -207,6 +243,9 @@ def plan_deletions(rolled: dict[str, Usage], cutoff: float, min_bytes: int, root
         reason = ""
         if path in protected:
             reason = "a root or a home"
+        elif kind == Kind.PART:
+            plan.keep.append(Decision(path, usage, kind, "part of an environment or build still in use"))
+            return
         elif kind == Kind.OTHER:
             reason = "not a reproducible or run-output kind"
         elif path in busy:

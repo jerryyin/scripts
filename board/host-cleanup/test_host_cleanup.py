@@ -92,6 +92,11 @@ def test_home_prune() -> None:
         make_file(home / "stage/sgl-0ead1260e3ce.tar", age_seconds=2 * DAY)
         make_file(home / "stage/sgl-eval-0.1.3.tar", age_seconds=2 * DAY)
         make_file(home / "results/metrics.csv", age_seconds=10 * DAY)
+        make_file(home / "deps/kfenv/pyvenv.cfg", content=b"home = /usr/bin\n", age_seconds=3 * DAY)
+        make_file(home / "deps/kfenv/lib/python3.12/site-packages/pkg.py", age_seconds=3 * DAY)
+        make_file(home / ".local/lib/python3.10/site-packages/tool/x.py", age_seconds=10 * DAY)
+        make_file(home / "live.venv/lib/python3.12/site-packages/pkg/build/x.py", age_seconds=3 * DAY)
+        make_file(home / "live.venv/bin/python", age_seconds=1 * HOUR)
 
         remote = Path(tmp, "remote.git")
         git("init", "--bare", "-q", str(remote), cwd=Path(tmp))
@@ -132,6 +137,10 @@ def test_home_prune() -> None:
         assert not (home / "stage/sgl-0ead1260e3ce.tar").exists()
         assert (home / "stage/sgl-eval-0.1.3.tar").exists()
         assert (home / "results/metrics.csv").exists()
+        assert not (home / "deps/kfenv").exists(), "a pyvenv.cfg environment goes as a whole"
+        assert (home / "deps").exists()
+        assert (home / ".local/lib/python3.10/site-packages/tool").exists(), "user site-packages are never deleted"
+        assert (home / "live.venv/lib/python3.12/site-packages/pkg/build").exists(), "nothing inside an installed package"
         assert not (home / "pushed").exists()
         assert (home / "unpushed").exists() and (home / "dirty").exists()
 
@@ -181,6 +190,7 @@ def test_idle_tree() -> None:
         root = Path(tmp, "r")
         make_file(root / "old/a/x", MB, age_seconds=40 * DAY)
         make_file(root / "old/b/y", MB, age_seconds=50 * DAY)
+        make_file(root / "old/b/odd\nname\twith tab", MB, age_seconds=50 * DAY)  # find output must survive these
         make_file(root / "mixed/stale/z", MB, age_seconds=40 * DAY)
         make_file(root / "mixed/live/w", MB, age_seconds=1 * DAY)
         out = subprocess.run([str(HERE / "idle-tree.py"), "--days", "30", "--min-gb", "0", str(root)],
@@ -199,6 +209,16 @@ def test_idle_tree_delete() -> None:
         make_file(user / "proj/.cache/blob", MB, age_seconds=10 * DAY)
         make_file(user / "proj/notes/plan.md", MB, age_seconds=10 * DAY)
         make_file(root / "idle-user/report.txt", MB, age_seconds=10 * DAY)
+        make_file(user / "envs/py.venv/lib/torch/lib.so", MB, age_seconds=10 * DAY)
+        make_file(user / "envs/py.venv/bin/python", MB, age_seconds=1 * DAY)
+        make_file(user / "envs/old.venv/lib/torch/lib.so", MB, age_seconds=10 * DAY)
+        make_file(user / ".local/lib/python3.10/site-packages/tool/x.py", MB, age_seconds=10 * DAY)
+        make_file(user / ".local/bin/tool", MB, age_seconds=1 * DAY)
+        make_file(user / "sdk-install/lib/python3.12/site-packages/bindings.so", MB, age_seconds=10 * DAY)
+        make_file(user / "sdk-install/bin/sdk", MB, age_seconds=1 * DAY)
+        make_file(user / "deps/env/pyvenv.cfg", content=b"home = /usr/bin\n", age_seconds=10 * DAY)
+        make_file(user / "deps/env/lib/python3.12/site-packages/pkg.py", MB, age_seconds=10 * DAY)
+        make_file(user / "deps/notes.md", MB, age_seconds=1 * DAY)
 
         remote = Path(tmp, "remote.git")
         git("init", "--bare", "-q", str(remote), cwd=Path(tmp))
@@ -238,6 +258,11 @@ def test_idle_tree_delete() -> None:
         assert not (repo / "build").exists() and (repo / "src/kernel.py").exists()
         assert (repo / ".git/logs").exists(), "nothing inside a .git directory is deleted"
         assert (wt / "local.py").exists(), "a checkout with local-only commits is kept"
+        assert (user / "envs/py.venv/lib/torch").exists(), "a piece of an environment in use is kept"
+        assert not (user / "envs/old.venv").exists(), "an idle environment goes as a whole"
+        assert (user / ".local/lib/python3.10/site-packages/tool").exists(), "user site-packages are never a unit"
+        assert (user / "sdk-install/lib/python3.12/site-packages").exists(), "an install prefix keeps its packages"
+        assert not (user / "deps/env").exists(), "a pyvenv.cfg environment goes as a whole"
 
 
 if __name__ == "__main__":

@@ -12,7 +12,9 @@ Deletes, under HOME_DIR, items whose files nobody read or wrote for N hours (def
   - Triton IR dumps outside kernel caches (.amdgcn .ttgir .ttir .llir .source .glir)
   - build directories (target, build, build-*, _build, cmake-build-*) and ~/.cache pip, uv and *cargo-target*
   - exported image tars (sgl-<hex>.tar) and packed environments (venv-*.tar.zst)
-  - Python install copies (site-*, venv*, .venv*) idle for --install-hours (default 48); HOME_DIR/venvs and HOME_DIR/.venv* are kept
+  - Python environments and install copies (a directory holding pyvenv.cfg, venv*, .venv*, *-venv, *.venv, site-* other
+    than site-packages) idle for --install-hours (default 48), always as a whole; HOME_DIR/venvs and HOME_DIR/.venv* are
+    kept, and nothing under an interpreter's lib/pythonX.Y, site-packages or dist-packages is a candidate
   - top-level git checkouts that git-checkout-state.sh reports DELETABLE; worktree records are pruned in their main repository
 Run as root to cover another user's home. Lists of deleted paths stay in the state directory (see README.md).
 EOF
@@ -51,11 +53,20 @@ awk -F'\t' -v c=$cut '{ t = $1 > $2 ? $1 : $2 }
 rm -f "$files"
 
 find "$B" -xdev \( -path "$B/.vscode-server" -o -path "$B/.rustup" -o -path "$B/.codex" -o -path "$B/.claude/projects" \) -prune -o \
-  -type d \( -name target -o -name build -o -name 'build-*' -o -name _build -o -name 'cmake-build-*' -o -name 'site-*' -o -name 'venv*' -o -name '.venv*' \) \
-  -prune -print 2>/dev/null | grep -vE "^$B/venvs(/|$)|^$B/\.venv" > "$out/dir-candidates.txt"
+  -type d \( -name target -o -name build -o -name 'build-*' -o -name _build -o -name 'cmake-build-*' \
+     -o \( -name 'site-*' ! -name site-packages \) -o -name 'venv*' -o -name '.venv*' -o -name '*[-_.]venv' \) \
+  -prune -print 2>/dev/null > "$out/dir-candidates.txt"
+# Virtual environments of any name: the directory holding pyvenv.cfg.
+find "$B" -xdev \( -path "$B/.vscode-server" -o -path "$B/.rustup" -o -path "$B/.codex" -o -path "$B/.claude/projects" \) -prune -o \
+  -name pyvenv.cfg -printf '%h\n' 2>/dev/null > "$out/venv-roots.txt"
+cat "$out/venv-roots.txt" >> "$out/dir-candidates.txt"
+grep -vE "^$B/venvs(/|$)|^$B/\.venv" "$out/dir-candidates.txt" | grep -vE '/(lib(64)?/python[0-9.]+|site-packages|dist-packages)/' |
+  sort -u > "$out/dir-candidates.tmp" && mv "$out/dir-candidates.tmp" "$out/dir-candidates.txt"
 find "$B/.cache" -maxdepth 1 -type d \( -name pip -o -name uv -o -name '*cargo-target*' \) 2>/dev/null >> "$out/dir-candidates.txt"
 xargs -r -P 32 -d '\n' -I{} bash -c 'hc_dir_age "$1"' _ {} < "$out/dir-candidates.txt" |
-  awk -F'\t' -v c=$cut -v ci=$cut_install '$2 > 0 { lim = ($3 ~ /\/(site-[^\/]*|venv[^\/]*|\.venv[^\/]*)$/) ? ci : c; if ($2 < lim) print $3 }' > "$out/dirs-idle.txt"
+  awk -F'\t' -v c=$cut -v ci=$cut_install -v roots="$out/venv-roots.txt" '
+    BEGIN { while ((getline r < roots) > 0) venv[r] = 1 }
+    $2 > 0 { env = ($3 ~ /\/(site-[^\/]*|venv[^\/]*|\.venv[^\/]*|[^\/]*[-_.]venv)$/) || ($3 in venv); if ($2 < (env ? ci : c)) print $3 }' > "$out/dirs-idle.txt"
 
 hc_open_paths "$B/" > "$out/open.txt"
 cat "$out/triton-kernels.txt" "$out/dirs-idle.txt" | hc_drop_open "$out/open.txt" > "$out/delete-dirs.txt"
