@@ -3499,6 +3499,186 @@ def test_books_against_books_each_change_to_its_kind_of_round() -> None:
     assert "## Against F (BOOKS_AGAINST_RULE)" in batch_log.render_books_against(a)
 
 
+def _books_fit(a, b, x_mean, n=200, r2=0.9, rms=2.0):
+    return {"a": a, "b": b, "n": n, "r2": r2, "rms": rms, "x_mean": x_mean}
+
+
+def _books_bins(lo_step, ms, passes):
+    return [{"lo": lo_step * i, "hi": lo_step * (i + 1), "passes": p, "ms_p50": m} for i, (m, p) in enumerate(zip(ms, passes))]
+
+
+def _books_cli_files(d: Path, label="H", slower=0.0):
+    """books' four inputs as their producers write them, small: TokenSpeed's itl-budget --timeline --carried-view
+    --band --chunk-split --step-split --step-split-model both --out-json (it), the reference's vllm-steps --dp-steps
+    --carried-view --acceptance --json (st) and itl-budget --aiperf --band --out-json (ref_itl), and request_times.py
+    --json (rt) with the TokenSpeed run `label`, the reference v, sides s1, s2, hours h1, h2 and the reference's v2, and
+    two groups. `slower` ms on the TokenSpeed run's decode-only rounds (an earlier run for --against)."""
+    it, st, _, _ = _books_inputs()
+    ssx = it["step_split_max"][0]
+    for t in ssx["terms"]:
+        if t["term"] == "decode_only_length":
+            t["this"] += slower; t["equal_work_ms_a_pass"] += slower; t["ms_per_token"] += (1 - 0.06) * slower / 3.5
+    ssx["this_rebuilt_ms"] += (1 - 0.06) * slower / 3.5
+    it["step_split"] = [{"terms": ssx["terms"], "ref_outside_steps_share_mean": 0.001}]
+    su = it["timeline"]["summary"]
+    su.update({"window_s": 3600.0, "outside_rounds_s": 1.5, "host_gaps": {"n": 40, "s": 3.0, "excess_s": 1.5},
+               "cadence": {"decode_only_between": {"mean": 16.0}, "seconds_between": {"mean": 1.1}},
+               "kinds": {"decode-only": {"n": 50000, "per_s": 13.9, "mean": 30.0 + slower, "p50": 29.0, "p90": 35.0,
+                                         "p99": 40.0, "s": 1500.0, "share": 0.4167},
+                         "mix": {"n": 3000, "s": 1700.0, "mean": 500.0, "p50": 480.0, "p90": 700.0, "p99": 900.0},
+                         "prefill-only": {"n": 300, "s": 90.0}},
+               "fits": {"decode_by_sum_rows": _books_fit(10.0 + slower, 0.03, 560.0),
+                        "decode_by_max_rows": _books_fit(10.0 + slower, 0.2, 80.0),
+                        "extend_by_sum_tokens": _books_fit(100.0, 0.0015, 200000.0),
+                        "extend_by_max_tokens": _books_fit(100.0, 0.012, 30000.0)}})
+    su["carried_view"].update({"balance": {"mean_max_rows": 80.0, "max_over_mean": 1.14},
+                               "extend": {"tokens_plain_mean": 190000.0, "tokens_row_weighted": 200000.0,
+                                          "tokens_max_rank_plain_mean": 30000.0, "prompt_tokens_per_s": 170000.0},
+                               "decode_bins": {"sum_rows": _books_bins(100, [25.0, 30.0, 34.0], [40, 50, 60]),
+                                               "max_rows": _books_bins(40, [26.0, 31.0], [50, 60])},
+                               "extend_bins": {"sum_tokens": _books_bins(100000, [400.0, 520.0], [35, 40]),
+                                               "max_tokens": _books_bins(20000, [410.0, 530.0], [35, 40])}})
+    su["carried"].update({"decode-only": {"decode_rows_sum": {"mean": 550.0}, "decode_rows_max_row_weighted": 82.0},
+                          "mix": {"prompt_tokens_sum_row_weighted": 200000.0, "decode_rows_sum": {"mean": 540.0},
+                                  "decode_rows_max_rank": {"mean": 78.0}}})
+    it["timeline"]["reconciliation"].update({
+        "acceptance_source": "aiperf", "predicted_pooled_ms_per_token": ssx["this_rebuilt_ms"],
+        "measured_pooled_ms_per_token": ssx["this_rebuilt_ms"] - 0.09,
+        "parts_ms_per_token": {"decode-only": 7.6, "mix": 8.6}, "imbalance_ms_per_token": 0.3})
+    gaps = {"short_gap_length": (34.0, 22.0), "long_gap_length": (580.0, 450.0), "long_gap_share": (0.058, 0.04),
+            "tokens_per_chunk": (3.48, 3.5)}
+    it["chunk_split"]["terms"] = [{"term": k, "this": a, "ref": b} for k, (a, b) in gaps.items()]
+
+    def band(s_, short, long_, k, p90, mean):
+        return {"band": {"terms": {"s": s_, "short_gap_ms": short, "long_gap_ms": long_, "tokens_per_chunk": k},
+                         "gap_itl_mean_ms": ((1 - s_) * short + s_ * long_) / k}, "itl_p90_ms": p90,
+                "all": {"itl_mean_ms": mean}}
+    it["itl_band"] = band(0.058, 36.0, 620.0, 3.48, 20.0, 18.0)
+    ref_itl = {"itl_band": band(0.04, 23.0, 470.0, 3.5, 15.44, 11.5)}
+    st["seconds"] = 3600.0
+    dp = st["dp_steps"]
+    dp["kinds"]["decode_only"].update({"steps": 90000, "per_s": 25.0, "s": 1800.0, "max_decode_rows_row_weighted": 60.0,
+                                       "max_ms": {"mean": 20.0, "p50": 19.0, "p90": 24.0, "p99": 30.0},
+                                       "mean_ms": {"mean": 19.5}, "sum_decode_rows": {"mean": 390.0},
+                                       "max_decode_rows": {"mean": 58.0}})
+    dp["kinds"]["prompt"].update({"steps": 3500, "per_s": 0.97, "s": 1400.0, "max_prompt_tokens_row_weighted": 32000.0,
+                                  "max_ms": {"mean": 400.0, "p50": 390.0, "p90": 500.0, "p99": 650.0},
+                                  "mean_ms": {"mean": 398.0}, "sum_prompt_tokens": {"mean": 205000.0},
+                                  "max_prompt_tokens": {"mean": 31000.0}, "sum_decode_rows": {"mean": 380.0},
+                                  "max_decode_rows": {"mean": 57.0}})
+    dp["kinds"]["idle"] = {"s": 2.0}
+    dp["carried_view"] = {"balance": {"max_over_mean": 1.19},
+                          "extend": {"seconds_between": {"mean": 1.03}, "prompt_tokens_per_s": 199000.0},
+                          "decode_bins": {"sum_rows": _books_bins(100, [17.0, 19.0, 21.0], [100, 120, 30]),
+                                          "max_rows": _books_bins(40, [18.0, 20.0], [150, 100])},
+                          "extend_bins": {"sum_tokens": _books_bins(100000, [300.0, 410.0], [60, 70]),
+                                          "max_tokens": _books_bins(20000, [305.0, 415.0], [60, 70])}}
+    dp["row_weighted_dp_steps"] = {"per_token": {"acceptance": 3.5, "ms_per_token": 7.85, "prompt_part": 4.6,
+                                                 "decode_only_part": 3.25},
+                                   "decode_only": {"ms": 20.0}, "prompt": {"ms": 400.0, "row_share": 0.04}}
+    dp["fits"] = {"decode_by_sum_rows": _books_fit(8.0, 0.03, 400.0), "decode_by_max_rows": _books_fit(8.0, 0.2, 60.0),
+                  "prompt_by_sum_tokens": _books_fit(50.0, 0.0017, 210000.0),
+                  "prompt_by_max_tokens": _books_fit(50.0, 0.011, 32000.0)}
+
+    def rec(lab, total, p90, pooled, cycle, pause):
+        return {"label": lab, "total_tput_per_gpu": total, "output_tput_per_gpu": total / 120, "intvty_p90": p90,
+                "throughput_terms": {"pooled_ms_per_token": pooled, "ttft_part_s": 3.6, "decode_tokens_per_request": 300.0,
+                                     "input_tokens_mean": 60000.0, "output_tokens_mean": 500.0},
+                "request_time_mean_s": 9.0, "ttft_mean_s": 3.6, "ttft_p50_s": 1.2, "ttft_p90_s": 9.5, "requests": 30000,
+                "span_s": 3600.0, "requests_per_s": 8.3,
+                "session_rule": {"busy_sessions": 900.0 + 10 * cycle, "pause_per_request_s": pause, "cycle_s": cycle},
+                "num_gpus": 8}
+    this_pooled = ssx["this_rebuilt_ms"] - 0.09
+    ref_pooled = ssx["ref_rebuilt_ms"] + 0.03
+    recs = [rec(label, 490000.0 - 3000.0 * slower, 49.0, this_pooled, 30.0 + slower, 20.0),
+            rec("v", 600000.0, 75.0, ref_pooled, 26.0, 19.0), rec("v2", 606000.0, 73.5, ref_pooled + 0.05, 26.5, 19.2),
+            rec("s1", 480000.0, 48.0, this_pooled + 0.1, 30.5, 20.3), rec("s2", 484000.0, 48.4, this_pooled + 0.05, 30.2, 20.1),
+            rec("h1", 491000.0, 49.1, this_pooled - 0.02, 29.8, 19.9), rec("h2", 492000.0, 49.2, this_pooled - 0.03, 29.6, 19.8)]
+    groups = [{"labels": ["h1", "h2"], "rows": [{"metric": "total tok/s/GPU", "sd_rel": 0.002},
+                                                {"metric": "P90 interactivity tok/s/user", "sd_rel": 0.0015},
+                                                {"metric": "pooled decode ms/token", "sd_rel": 0.002}]},
+              {"labels": ["v", "v2"], "rows": [{"metric": "total tok/s/GPU", "sd_rel": 0.006},
+                                               {"metric": "P90 interactivity tok/s/user", "sd_rel": 0.02},
+                                               {"metric": "pooled decode ms/token", "sd_rel": 0.004}]}]
+    files = {}
+    for name, obj in (("itl-ts", it), ("steps-v", st), ("itl-v", ref_itl), ("rt", {"inputs": recs, "groups": groups})):
+        files[name] = d / f"{name}-{label}.json"
+        files[name].write_text(json.dumps(obj))
+    return files
+
+
+def _books_cli(files, label, *extra):
+    return subprocess.run([sys.executable, str(HERE / "batch_log.py"), "books", "--ts", f"{label}={files['itl-ts']}",
+                           "--ref", f"v={files['steps-v']}", "--ref-itl", str(files["itl-v"]),
+                           "--request-times", str(files["rt"]), "--steer-fit", "h1,h2,s1",
+                           "--side-hour", "B=s1,s2:h1,h2", "--spread", "ts-hours=ts:h1,h2",
+                           "--spread", "v-hours=vllm:v,v2", *extra], capture_output=True, text=True)
+
+
+def test_books_cli_end_to_end_from_small_inputs(tmp_path) -> None:
+    """books_main and render_books through the CLI on small inputs of the four producers' shapes: the report and
+    --out-json are books() of the same files in process (labels, --side-hour, --spread, --steer-fit and --hour parsed
+    as documented), every section is rendered, the pooled pieces add up to the measured gap, a side is moved to an hour
+    by the hours' mean over the sides' mean and the even bars take the larger spread; --hour, --read and --rungs; --against
+    an earlier run's --out-json adds its section, whose pieces' differences add up to the measured difference; a
+    missing input is a usage error."""
+    files = _books_cli_files(tmp_path)
+    out = tmp_path / "books-H.json"
+    done = _books_cli(files, "H", "--out-json", str(out))
+    assert done.returncode == 0, done.stderr
+    load = lambda k: json.loads(files[k].read_text())  # noqa: E731
+    want = batch_log.books(load("itl-ts"), load("steps-v"), load("itl-v"), load("rt"), "H", "v", ["h1", "h2", "s1"],
+                           [("B", ["s1", "s2"], ["h1", "h2"])], True, (0.75, 0.80, 0.85, 0.90, 0.95, 1.0),
+                           [("ts-hours", "ts", ["h1", "h2"]), ("v-hours", "vllm", ["v", "v2"])], 30, [])
+    assert done.stdout == batch_log.render_books(want) + "\n"
+    got = json.loads(out.read_text())
+    assert got == json.loads(json.dumps(want, sort_keys=True, default=str))
+    for section in ("# books: H against v (BOOKS_RULE)", "## Reads (request_times.py)", "## Per-round table",
+                    "## Equal work (fits at the reference's row-weighted work)", "## Pieces a pass (busiest-rank fits)",
+                    "## The books: pieces of the gap (H - v)", "## Models", "## Spreads (relative sd)",
+                    "## The gap in each score against the rungs", "Even (BOOKS_EVEN_RULE)"):
+        assert section in done.stdout, section
+    assert "## Against" not in done.stdout
+    po = got["pieces"]["pooled"]
+    assert abs(sum(po["pieces"].values()) - po["measured_gap"]) < 1e-12
+    rts = {r["label"]: r for r in load("rt")["inputs"]}
+    assert abs(po["measured_gap"] - (rts["H"]["throughput_terms"]["pooled_ms_per_token"]
+                                     - rts["v"]["throughput_terms"]["pooled_ms_per_token"])) < 1e-12
+    sc = got["scores"]
+    side = (491000.0 + 492000.0) / (480000.0 + 484000.0)
+    assert abs(sc["side_to_hour"][0]["hour_over_side"] - side) < 1e-12
+    assert sc["total"][0]["basis"].startswith("side x B") and abs(sc["total"][0]["this_total"] - 490000.0 * side) < 1e-6
+    assert [x["basis"] for x in sc["total"]][1:] == ["steering model, closed loop over the --steer-fit hours (estimate)",
+                                                     "side against hour as measured (lengths differ: not a verdict)"]
+    bars = {x["score"]: x for x in sc["even"]["bars"] if x["basis"] == "verdict"}
+    assert bars["total"]["engine"] == "vllm" and abs(bars["total"]["bar"] - 600000.0 * (1 - 2 * 0.006)) < 1e-6
+    assert abs(bars["p90"]["bar"] - 75.0 * (1 - 2 * 0.02)) < 1e-9
+    assert [r["label"] for r in got["reads"]] == ["H", "v"] and got["steer_fit"]["runs"] == ["h1", "h2", "s1"]
+    # --hour: the run is an hour (one basis, hour against hour); --read picks the reads' rows; --rungs the rungs
+    hour = _books_cli(files, "H", "--hour", "--read", "h1", "--read", "v2", "--rungs", "0.8,0.82",
+                      "--out-json", str(tmp_path / "hour.json"))
+    assert hour.returncode == 0, hour.stderr
+    h = json.loads((tmp_path / "hour.json").read_text())
+    assert [x["basis"] for x in h["scores"]["total"]] == ["hour against hour"] and h["scores"]["rungs"] == [0.8, 0.82]
+    assert h["scores"]["total"][0]["rungs_met"] == [0.8] and [r["label"] for r in h["reads"]] == ["h1", "v2"]
+    assert "| hour against hour | 490,000.0 | 600,000.0 | 0.8167 | 0.8 |" in hour.stdout
+    # --against an earlier run's books (F: its decode-only rounds 2 ms slower), the same reference
+    earlier = _books_cli_files(tmp_path, "F", slower=2.0)
+    assert _books_cli(earlier, "F", "--out-json", str(tmp_path / "books-F.json")).returncode == 0
+    ag = _books_cli(files, "H", "--against", str(tmp_path / "books-F.json"), "--out-json", str(tmp_path / "ag.json"))
+    assert ag.returncode == 0, ag.stderr
+    assert ag.stdout.startswith(done.stdout.rstrip("\n")) and "## Against F (BOOKS_AGAINST_RULE): what changed" in ag.stdout
+    a = json.loads((tmp_path / "ag.json").read_text())["against"]
+    assert a["same_reference"] is True and a["this"] == "H" and a["earlier"] == "F"
+    m = a["measured"]
+    assert abs(m["pooled_pieces_sum"] - m["pooled_ms"]) < 1e-12 and m["pooled_ms"] < 0  # H is the faster
+    assert abs(m["pooled_ms"] + (1 - 0.06) * 2.0 / 3.5) < 1e-12
+    assert abs(a["by_kind"]["decode-only"]["pooled_difference"] + (1 - 0.06) * 2.0 / 3.5) < 1e-12
+    bad = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "books", "--ref", f"v={files['steps-v']}"],
+                         capture_output=True, text=True)
+    assert bad.returncode == 2 and "--ts" in bad.stderr
+
+
 def test_rebalance_totals_give_the_plans_balance_medians() -> None:
     """r1-books2: rebalance_totals' medians of the live plan's observed balance at the snapshot, the committed plan's
     expected balance and the layers the gain gate kept"""
