@@ -1959,20 +1959,45 @@ IFIT_NAMES = ("fixed_per_round", "per_request", "per_new_token", "per_cached_tok
 
 
 def prefill_round_clusters(lines, tol_s):
-    """Global prefill rounds from every rank's Prefill/Mix lines (time-ordered): a round starts at the earliest
-    unassigned line and takes each other rank's first line dispatched within tol_s of it (attention-DP ranks step
-    together, one line per rank per round). Returns [(ts, {rank: line}, widest line)], the widest line being the one
-    with the most #new-token (the round lasts as long as its slowest rank)."""
-    out, cur = [], None
-    for e in lines:
-        if cur is not None and e["ts"] - cur[0] <= tol_s and e["dp_rank"] not in cur[1]:
-            cur[1][e["dp_rank"]] = e
-            if e.get("new_token", 0) > cur[2].get("new_token", 0):
-                cur[2] = e
-            continue
-        cur = [e["ts"], {e["dp_rank"]: e}, e]
-        out.append(cur)
-    return [tuple(c) for c in out]
+    """Global rounds from every rank's lines (time-ordered; Prefill/Mix, or every batch line for dp_rounds): the
+    lines split, in their order, into runs each of distinct ranks within tol_s of the run's first line (attention-DP
+    ranks step together, one line per rank per round), the fewest such rounds and among those the least summed
+    spread (PAIRING_RULE). Returns [(ts, {rank: line}, widest line)], the widest line being the one with the most
+    #new-token (the round lasts as long as its slowest rank)."""
+    lines = list(lines)
+    n = len(lines)
+    best = [(0, 0.0)] + [None] * n  # per prefix: (rounds, summed spread)
+    cut = [0] * (n + 1)  # the start of the prefix's last round
+    for i in range(1, n + 1):
+        ranks, last = set(), lines[i - 1]["ts"]
+        for j in range(i - 1, -1, -1):  # the last round lines[j:i], shortest first
+            e = lines[j]
+            if e["dp_rank"] in ranks or last - e["ts"] > tol_s:
+                break
+            ranks.add(e["dp_rank"])
+            cand = (best[j][0] + 1, best[j][1] + (last - e["ts"]))
+            if best[i] is None or cand <= best[i]:  # ties: the longer last round, as the greedy pairing chose
+                best[i], cut[i] = cand, j
+    out, i = [], n
+    while i > 0:
+        j = cut[i]
+        by, widest = {}, lines[j]
+        for e in lines[j:i]:
+            by[e["dp_rank"]] = e
+            if e.get("new_token", 0) > widest.get("new_token", 0):
+                widest = e
+        out.append((lines[j]["ts"], by, widest))
+        i = j
+    return out[::-1]
+
+
+# PAIRING_RULE: the ranks' lines are cut, in time order, into rounds of distinct ranks each within tol_s of its first
+# line, the fewest rounds and among those the least summed spread (last line - first line of each round): a dynamic
+# program over the cuts. The greedy pairing it replaces (a round takes each other rank's next line within tol_s of
+# its first) gave as many rounds but could lock out of phase: a rank's lone line followed, within tol_s, by every
+# rank's next round paired rank r of each round with rank r' of the round before until a gap above tol_s (r3-tk-flaky:
+# the step proxy's fake, rounds 4-12 ms apart under 20 ms; TokenSpeed's own logs where a Decode line came 15 ms before
+# a run of Prefill rounds 1.7 ms apart). Where the greedy pairing is in phase the two agree.
 
 
 def interval_fit(events, start, end, interval=40, peer_tol_s=0.05, trim_mad=4.0, lockstep=True, count_rule="tokenspeed",
