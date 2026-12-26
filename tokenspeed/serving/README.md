@@ -644,7 +644,11 @@ model and fit.
     context (Decode line `avg_seq_len`), the rank's KV tokens, and for mixed rounds the rank's prompt tokens, the
     round's largest rank's prompt tokens and `#cached-token`; each as weighted p10 / p25 / p50 / p75 / p90 / p99, mean
     and max, a histogram of time shares, and the rows x context cells largest first (the representative shapes of a
-    kernel suite); in the JSON as `shapes` per run;
+    kernel suite); in the JSON as `shapes` per run; `--step-kinds-shapes-row-edges E1,E2,...` (requests a rank,
+    strictly ascending) replaces the rows and graph rows histograms' edges, so a band around each row count a kernel
+    bench times (graph rows x verify rows = its GEMM M) reads that shape's share of the class's time directly
+    (r2-kprep: bands around the decode GEMM rows of DEP8 C=1024's single-GPU kernel window); `graph_rows_rounds_hist`
+    beside it counts each round once (the share of the class's rounds a bin holds: the weight of a cost in ms a round);
   - `--step-kinds-spec OUT` writes the first `--log`'s `step-proxy-spec/1` JSON (`--spec-commit`, `--spec-configuration`
     FILE, `--spec-chunk-tokens`, `--spec-acceptance`, `--spec-layout`, `--spec-point NAME=SHA256SUMS` per `--log`;
     `--spec-recipe-env RECIPE_X=V`, repeatable, records as `recipe_env` the recipe variables the run set beyond its

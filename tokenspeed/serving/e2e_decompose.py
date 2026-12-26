@@ -2252,7 +2252,8 @@ def trace_decode_share(trace, decode, prompt, verify_rows=6):
 
 def step_kinds(events, window, tol_s=0.02, lag=1, verify_rows=6, decode_edges=STEP_KIND_DECODE_EDGES,
                mix_edges=STEP_KIND_MIX_EDGES, stall_ms=1000.0, coverage=0.95, spans=None, finished=None,
-               interval=1, kinds_from=None, max_context_age_s=300.0, split_extend=False, shapes=False):
+               interval=1, kinds_from=None, max_context_age_s=300.0, split_extend=False, shapes=False,
+               shape_row_edges=None):
     """Classify every round of one window (step_rounds, round_kind) and summarize: per class (prefill / mixed / decode,
     jointly over the DP ranks, and per rank by its own line), per kind (step_kind_summary), the smallest set of kinds
     covering `coverage` of the rank time (largest shares first; stalls are not a kind), lockstep (ranks per round,
@@ -2374,7 +2375,8 @@ def step_kinds(events, window, tol_s=0.02, lag=1, verify_rows=6, decode_edges=ST
                                     "prefix_hit_share": c / p if p else None}
     if shapes:
         out["shapes_rule"] = STEP_SHAPES_RULE
-        out["shapes"] = {c: step_shapes([r for r in rounds if r["kind"] != "stall" and r["joint"] == c])
+        out["shapes"] = {c: step_shapes([r for r in rounds if r["kind"] != "stall" and r["joint"] == c],
+                                        row_edges=tuple(shape_row_edges or STEP_SHAPE_ROW_EDGES))
                          for c in ("decode", "mixed") if any(r["kind"] != "stall" and r["joint"] == c for r in rounds)}
     if kinds_from:
         out["shares_of_given_kinds"] = {k: kinds[k]["share_of_rank_time"] if k in kinds else 0.0 for k in kinds_from}
@@ -2397,7 +2399,9 @@ STEP_SHAPES_RULE = (
     "round, weighted by its ms) and #cached-token; each as weighted quantiles "
     "(STEP_SHAPE_QUANTILES), weighted mean and a histogram of time shares over bins (lower edge inclusive); and the joint "
     "rows x context histogram (time share per cell, largest first) from which representative (rows, context) shapes are "
-    "read. Rank-rounds of a decode round with 0 rows (an idle rank) count in rows only.")
+    "read. Rank-rounds of a decode round with 0 rows (an idle rank) count in rows only. graph_rows_rounds_hist counts "
+    "rounds instead (each round once, unweighted by its ms): the share of the class's rounds at each graph-rows bin, "
+    "the weight of a per-round cost (ms a round) at that bin.")
 
 
 def _wq(pairs, qs=STEP_SHAPE_QUANTILES):
@@ -2438,11 +2442,12 @@ def step_shapes(rounds, row_edges=STEP_SHAPE_ROW_EDGES, ctx_edges=STEP_SHAPE_CTX
                 prompt_edges=STEP_SHAPE_PROMPT_EDGES):
     """STEP_SHAPES_RULE over one class's rounds (step_rounds output with r['joint'])."""
     rows, graph, ctx, kv, prompt, cached, joint = [], [], [], [], [], [], collections.Counter()
-    prompt_max = []
+    prompt_max, graph_rounds = [], []
     for r in rounds:
         w = r["ms"] / 1e3
         xs = list(r["ranks"].values())
         g = max((x["decode"] for x in xs), default=0)
+        graph_rounds.append((g, 1.0))
         for x in xs:
             rows.append((x["decode"], w)); graph.append((g, w))
             if x["decode"] and x["context"] is not None:
@@ -2455,6 +2460,7 @@ def step_shapes(rounds, row_edges=STEP_SHAPE_ROW_EDGES, ctx_edges=STEP_SHAPE_CTX
     tot = sum(joint.values())
     out = {"rank_rounds": len(rows), "rows": _wq(rows), "rows_hist": _whist(rows, row_edges),
            "graph_rows": _wq(graph), "graph_rows_hist": _whist(graph, row_edges),
+           "rounds": len(graph_rounds), "graph_rows_rounds_hist": _whist(graph_rounds, row_edges),
            "context": _wq(ctx), "context_hist": _whist(ctx, ctx_edges), "rank_kv_tokens": _wq(kv),
            "rows_x_context": [{"rows": a, "context": b, "share": v / tot} for (a, b), v in joint.most_common()]
            if tot else []}
@@ -2478,9 +2484,10 @@ def step_shapes_markdown(label, shapes, verify_rows, top=12):
             if s.get(k):
                 out.append(f"| {c} | {name} | {q(s[k])} |")
     for c, s in shapes.items():
-        for k in ("rows_hist", "graph_rows_hist", "context_hist", "prompt_tokens_hist"):
+        for k in ("rows_hist", "graph_rows_hist", "graph_rows_rounds_hist", "context_hist", "prompt_tokens_hist"):
             if s.get(k):
-                out.append(f"\n{c} {k} (time share): " + ", ".join(f"{b} {v:.3f}" for b, v in s[k].items() if v))
+                share = "round share" if k == "graph_rows_rounds_hist" else "time share"
+                out.append(f"\n{c} {k} ({share}): " + ", ".join(f"{b} {v:.3f}" for b, v in s[k].items() if v))
         if s.get("rows_x_context"):
             cum = 0.0; cells = []
             for x in s["rows_x_context"][:top]:
@@ -2699,7 +2706,8 @@ def main_step_kinds(a, ap):
                          a.step_kinds_coverage, spans, finished, interval,
                          kinds_from=results[0]["chosen"] if results else None,
                          max_context_age_s=a.step_kinds_context_age_s, split_extend=a.step_kinds_split_extend,
-                         shapes=a.step_kinds_shapes)
+                         shapes=a.step_kinds_shapes,
+                         shape_row_edges=edges(a.step_kinds_shapes_row_edges) if a.step_kinds_shapes_row_edges else None)
         res["log"] = lg; res["log_sha256"] = sha256(lg)
         if interval > 1:
             print(f"WARNING: {os.path.basename(lg)}: --decode-log-interval {interval}: decode-only rounds between "
@@ -3141,6 +3149,11 @@ def main():
                     help="add per class the per-rank shapes weighted by time (rows, graph rows, context, KV tokens, "
                          "prompt and cached tokens: weighted quantiles, histograms, rows x context cells; "
                          "STEP_SHAPES_RULE)")
+    sk.add_argument("--step-kinds-shapes-row-edges", metavar="E1,E2,...",
+                    help="with --step-kinds-shapes: the rows and graph rows histograms' edges (requests a rank, "
+                         "ascending; lower edge inclusive) in place of STEP_SHAPE_ROW_EDGES, e.g. bands around the "
+                         "rows a kernel bench times (graph rows x verify rows = its GEMM M), so each timed shape's "
+                         "share of the class's time is read directly")
     sk.add_argument("--step-kinds-spec", metavar="OUT", help="write the step-proxy-spec/1 JSON of the first --log")
     sk.add_argument("--step-kinds-request-sample", type=int, default=0, metavar="N",
                     help="each spec kind with request spans lists up to N of its prefilled requests' [prompt, cached] "
@@ -3163,6 +3176,15 @@ def main():
     sk.add_argument("--spec-point", action="append", default=[], metavar="NAME=SHA256SUMS",
                     help="per --log: the kept point's name and its SHA256SUMS file (its SHA-256 is recorded)")
     a = ap.parse_args()
+    if a.step_kinds_shapes_row_edges:
+        if not a.step_kinds_shapes:
+            ap.error("--step-kinds-shapes-row-edges needs --step-kinds-shapes")
+        try:
+            row_edges = [int(x) for x in a.step_kinds_shapes_row_edges.split(",")]
+        except ValueError:
+            ap.error("--step-kinds-shapes-row-edges: comma-separated integers")
+        if not row_edges or any(x <= 0 for x in row_edges) or row_edges != sorted(set(row_edges)):
+            ap.error("--step-kinds-shapes-row-edges: positive, strictly ascending integers")
     from batch_log import apply_record_time_zone
     apply_record_time_zone(a, a.log or a.server_log)
     if a.decode_contexts:
