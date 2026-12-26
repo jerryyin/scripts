@@ -3796,6 +3796,106 @@ def test_rank_main_writes_json(tmp_path) -> None:
         assert bad.returncode == 2 and why in bad.stderr and "Traceback" not in bad.stderr
 
 
+
+def _spacing_rows():
+    """A hold_replay count row and a time hold's row (RANK_SPACING_KEYS and what rank --spacing reads besides)."""
+    c = {"decode_only_between": 16.0, "decode_only_ms_mean": 33.74, "extend_ms_mean": 526.0, "extend_ms_p90": 643.8,
+         "ms_per_token": 18.47, "seconds_between": {"mean": 1.066}, "prompt_wait_total_s": 0.554, "prompt_wait_s": 0.5,
+         "intervals": 100, "hold_ms": None, "floor": 16}
+    h = {"decode_only_between": 17.21, "decode_only_ms_mean": 32.9, "extend_ms_mean": 527.5, "extend_ms_p90": 606.1,
+         "ms_per_token": 18.155, "seconds_between": {"mean": 1.0662}, "prompt_wait_total_s": 0.580, "prompt_wait_s": 0.52,
+         "intervals": 100, "hold_ms": 1013.93, "floor": 1, "label": "m"}
+    return c, h
+
+
+def test_rank_spacing_reproduces_the_replay_and_adds_the_closed_loop() -> None:
+    itl, books = _rank_inputs()
+    band = itl["itl_band"]
+    c, h = _spacing_rows()
+    sp = {"count": {k: c[k] for k in batch_log.RANK_SPACING_KEYS}, "hold": {k: h[k] for k in batch_log.RANK_SPACING_KEYS}}
+    r = batch_log.rank_predict(itl, books, {"spacing": sp})
+    # (A) with nothing else: the replay's own pooled ratio and its tail-band (and mean-band) ITL p90 on this band,
+    # exactly hold_replay_band's
+    hr = batch_log.hold_replay_band({"count": dict(c), "holds": [dict(h)]}, band)
+    assert abs(r["A"]["pooled_ms"] - 19.0 * 18.155 / 18.47) < 1e-12
+    assert abs(r["A"]["itl_p90_ms"] - hr["holds"][0]["itl_p90_ms_tail"]) < 1e-12
+    assert abs(r["A"]["itl_p90_ms_mean_band"] - hr["holds"][0]["itl_p90_ms"]) < 1e-12
+    assert abs(r["A"]["p90_interactivity"] - 1e3 / hr["holds"][0]["itl_p90_ms_tail"]) < 1e-12
+    # the tail band: the shorter p90 round lowers the ITL p90 more than the mean band does
+    assert r["A"]["itl_p90_ms"] < r["A"]["itl_p90_ms_mean_band"] < band["itl_p90_ms"]
+    # the closed loop: the faster pooled ms brings more prompt tokens (Bc above B), frees decode rows (Ar below A)
+    assert r["Bc"]["rho_x"] > 1 and r["Bc"]["pooled_ms"] > r["B"]["pooled_ms"]
+    assert r["Ar"]["rows_d_ms"] < 0 and r["Ar"]["pooled_ms"] < r["A"]["pooled_ms"]
+    assert r["A"]["total"] > 496000.0 and r["A"]["spacing"]["pooled_x"] == 18.155 / 18.47
+    # the hold sets the interval: at this run's own spacing B follows the load at it (N = (I - M) / d), and the
+    # closed loop's extra prompt tokens lengthen the extend pass and take decode-only passes away
+    base = batch_log._rank_base(itl["timeline"])
+    ri = batch_log.rank_predict(itl, books, {"spacing": sp, "interval_s": base["interval_s"]})
+    assert ri["Bcr"]["M_ms"] > ri["B"]["M_ms"] and ri["Bcr"]["N"] < ri["B"]["N"]
+    assert ri["Bcr"]["pooled_ms"] > ri["A"]["pooled_ms"] * 0.99
+    # r = 0 (a discount's scale) is no change; a half moves every factor half way
+    z = batch_log.rank_predict(itl, books, batch_log._rank_scale({"spacing": sp}, base, 0.0))
+    n = batch_log.rank_predict(itl, books, {})
+    for k in ("A", "Ar", "B", "Bc", "Bcr"):
+        assert abs(z[k]["pooled_ms"] - n[k]["pooled_ms"]) < 1e-9
+        assert abs(z[k]["p90_interactivity"] - n[k]["p90_interactivity"]) < 1e-9
+    half = batch_log._spacing_factors(batch_log._rank_scale({"spacing": sp}, base, 0.5)["spacing"])
+    assert abs(half["pooled_x"] - (1 + 0.5 * (18.155 / 18.47 - 1))) < 1e-12
+    # ranked on Bcr like any cadence change; a row without a key is refused
+    cands = [{"id": "s", "name": "s", "spec": {"spacing": sp}, "discount": False, "node_h": 1.0, "eng_d": 1.0}]
+    res = batch_log.rank(itl, books, cands, (0.4, 0.8), solve=False)
+    assert res["rows"][0]["ranked_on"] == "Bcr"
+    assert "spacing candidates (RANK_SPACING_RULE)" in batch_log.render_rank(res)
+    bad = {"count": sp["count"], "hold": {k: v for k, v in sp["hold"].items() if k != "extend_ms_p90"}}
+    try:
+        batch_log.rank_predict(itl, books, {"spacing": bad})
+        raise AssertionError("a hold row without extend_ms_p90 must be refused")
+    except ValueError as e:
+        assert "extend_ms_p90" in str(e)
+
+
+def test_rank_main_spacing_from_a_replay(tmp_path) -> None:
+    itl, books = _rank_inputs()
+    c, h = _spacing_rows()
+    (tmp_path / "itl.json").write_text(json.dumps(itl))
+    (tmp_path / "books.json").write_text(json.dumps(books))
+    (tmp_path / "c.json").write_text(json.dumps([{"id": "x", "name": "x", "spec": {"d": -2.0}, "discount": False,
+                                                  "node_h": 1, "eng_d": 1}]))
+    replay = {"timeline": {"summary": {"carried_view": {"hold_replay": [{"count": c, "holds": [h]}]}}}}
+    (tmp_path / "rp.json").write_text(json.dumps(replay))
+    cli = [sys.executable, str(Path(batch_log.__file__)), "rank", "--itl", str(tmp_path / "itl.json"), "--books",
+           str(tmp_path / "books.json"), "--candidates", str(tmp_path / "c.json")]
+    out = subprocess.run(cli + ["--spacing", f"S5={tmp_path / 'rp.json'}:m:1.6:2", "--sum", "both=x,S5",
+                                "--no-solve", "--out-json", str(tmp_path / "r.json")], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    r = json.loads((tmp_path / "r.json").read_text())
+    row = next(x for x in r["rows"] if x["candidate"]["id"] == "S5")
+    spec = row["candidate"]["spec"]
+    assert abs(spec["interval_s"] - 2400.0 / 2160 * 1.0662 / 1.066) < 1e-12
+    assert abs(spec["ttft_s"] - (0.580 - 0.554 + 1.5 / 1e3)) < 1e-12
+    assert spec["spacing"]["hold"]["extend_ms_p90"] == 606.1 and set(spec["spacing"]["count"]) == set(batch_log.RANK_SPACING_KEYS)
+    assert row["cost"] == 3.6 and row["ranked_on"] == "Bcr" and "spacing candidates" in out.stdout
+    assert r["sums"][0]["by_served"]["full"]["spec"]["spacing"] == spec["spacing"]
+    # the same candidate from the file prices the same
+    (tmp_path / "c2.json").write_text(json.dumps([row["candidate"]]))
+    two = subprocess.run(cli[:-1] + [str(tmp_path / "c2.json"), "--no-solve", "--out-json", str(tmp_path / "r2.json")],
+                         capture_output=True, text=True)
+    assert two.returncode == 0, two.stderr
+    r2 = json.loads((tmp_path / "r2.json").read_text())["rows"][0]["predictions"]["full"]["Bcr"]
+    assert r2 == row["predictions"]["full"]["Bcr"]
+    # no prompt_wait_total_s (a replay without the per-rank queue): the plain prompt wait
+    c2, h2 = dict(c), dict(h)
+    del c2["prompt_wait_total_s"], h2["prompt_wait_total_s"]
+    cand = batch_log.spacing_candidate(itl, {"timeline": {"summary": {"carried_view": {"hold_replay": [
+        {"count": c2, "holds": [h2]}]}}}}, "m", "S5", 1.0, 1.0)
+    assert abs(cand["spec"]["ttft_s"] - (0.52 - 0.5 + 1.5 / 1e3)) < 1e-12
+    for args, why in ((["--spacing", f"S5={tmp_path / 'rp.json'}:nope:1:1"], "0 hold_replay cadences labelled 'nope'"),
+                      (["--spacing", f"S5={tmp_path / 'rp.json'}:m:1"], "ID=REPLAY_JSON:LABEL:NODE_H:ENG_D"),
+                      (["--spacing", f"S5={tmp_path / 'rp.json'}:m:a:1"], "NODE_H and ENG_D are numbers"),
+                      (["--spacing", f"x={tmp_path / 'rp.json'}:m:1:1"], "candidate id x already in --candidates")):
+        bad = subprocess.run(cli + args, capture_output=True, text=True)
+        assert bad.returncode == 2 and why in bad.stderr and "Traceback" not in bad.stderr, (args, bad.stderr)
+
 def _queue_passes(ext_tr, decode_n, ext_ms=500.0, dec_ms=100.0, rows=10, q_new=10):
     """carried_view-style passes for hold_replay's per-rank queue (QUEUE_REPLAY_RULE): an extend pass per entry of
     ext_tr (each rank's prompt tokens) at ext_ms, each followed (but the last) by decode_n decode-only passes of
