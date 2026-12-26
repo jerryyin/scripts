@@ -95,6 +95,7 @@ replica, else the node's first) or `row` (TokenSpeed main's live per-row hash un
 `row_hash_columns`, no TokenSpeed function); `routing_inputs` records the choice, slots and experts.
 `--replica-balance --replica-dispatch row [--row-tokens T]` weighs the row hash (the shares of the columns T rows
 hash to; without T the even limit, as `hash`), and `--stage-balance --replica-dispatch row` draws it per token row.
+`--replica-balance` refuses a record that counted 0 routes of its `--count-kind`, naming each (`EMPTY_RECORD_RULE`: a profile that framed nothing, never an idle source rank).
 `--switch-to PLAN2` (with `--routing counts --placement PLAN --replica-dispatch row --mode graph`) times main's
 live rebalancing move on the layer: a layer built at PLAN behind the row dispatch over the placement's device
 tables is captured in one graph, its slots move to PLAN2 and back `--reps` times by main's `ExpertLocationUpdater`
