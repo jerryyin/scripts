@@ -3431,6 +3431,90 @@ def test_books_fit_se_and_bins() -> None:
     assert b["weighted_diff_ms"] == 2.0 and b["ref_passes_covered"] == 0.4 and len(b["bins"]) == 1
 
 
+def test_books_even_bars_take_the_larger_spread_and_label_context_groups() -> None:
+    """r1-books2: the even bar is the reference less twice the larger of the two engines' spreads; a context group
+    gives a labelled alternative bar (never below TokenSpeed's own spread)"""
+    scores = {"total": [{"basis": "hour against hour", "this_total": 490000.0}], "ref_total": 600000.0,
+              "p90": {"this": 49.0, "ref": 75.0}}
+    sp_by = {"ts": {"total tok/s/GPU": (0.002, "ts-hours"), "P90 interactivity tok/s/user": (0.0015, "ts-hours")},
+             "vllm": {"total tok/s/GPU": (0.006, "v2"), "P90 interactivity tok/s/user": (0.02, "v2")}}
+    spreads = [{"name": "v3", "engine": "context", "total tok/s/GPU": 0.005, "P90 interactivity tok/s/user": 0.014},
+               {"name": "c512", "engine": "context", "total tok/s/GPU": 0.001, "P90 interactivity tok/s/user": 0.002}]
+    ev = batch_log.books_even(scores, sp_by, spreads)["bars"]
+    by = {(x["score"], x["basis"]): x for x in ev}
+    v = by[("total", "verdict")]
+    assert v["engine"] == "vllm" and abs(v["bar"] - 600000.0 * 0.988) < 1e-6 and abs(v["bar_over_ref"] - 0.988) < 1e-12
+    assert abs(v["this"][0]["over_bar"] - 490000.0 / (600000.0 * 0.988)) < 1e-12 and v["this"][0]["met"] is False
+    assert abs(by[("p90", "verdict")]["bar"] - 75.0 * 0.96) < 1e-9
+    assert abs(by[("p90", "context: v3")]["bar"] - 75.0 * 0.972) < 1e-9
+    c = by[("total", "context: c512")]  # TokenSpeed's 0.2 % is larger than the group's 0.1 %
+    assert c["engine"] == "ts" and abs(c["bar"] - 600000.0 * 0.996) < 1e-6
+
+
+def _books_like(label, ref_measured, this_measured, p90_this, pieces, p90_pieces, dec_rows, gaps_excess):
+    rounds = {"window_s": 3600.0, "decode_only": {"per_s": 14.0, "ms": {"mean": 35.0}, "share": 0.5,
+                                                  "rows_rank_mean": 70.0, "rows_busiest_mean": dec_rows,
+                                                  "rows_busiest_over_avg": dec_rows / 70.0},
+              "prompt_carrying": {"per_s": 0.9, "decode_only_between_mean": 16.0, "seconds_between_mean": 1.1,
+                                  "ms": {"mean": 560.0}, "share": 0.5, "prompt_tokens_sum_mean": 187000.0,
+                                  "prompt_tokens_busiest_over_avg": 1.33, "rows_busiest_over_avg": 1.15,
+                                  "prompt_tokens_per_s": 169000.0},
+              "host_gaps": {"excess_s": gaps_excess}, "outside_rounds_s": 0.0, "tokens_a_step": 3.49,
+              "seen": {"LD_ms": 35.0, "LM_ms": 580.0, "mix_row_share": 0.057}, "rebuilt_pooled_ms": this_measured}
+    pp = {k: {"equal_work": 6.0, "imbalance": -1.0, "load": 5.0, "rest": 0.5, "phi_this": 1.2, "x_bar_this": 70.0,
+              "x_max_this": dec_rows} for k in ("decode", "prompt")}
+    return {"this": label, "ref": "v", "rounds": {label: rounds},
+            "pieces": {"per_pass": pp,
+                       "pooled": {"pieces": pieces, "this_measured": this_measured, "ref_measured": ref_measured},
+                       "p90": {"pieces": p90_pieces, "this_p90_ms": p90_this}},
+            "steer_base": {"open": {"terms": {"p_ms": this_measured, "ttft_s": 3.6, "gpus": 8}}, "closed": None},
+            "steer_fit": None}
+
+
+def test_books_against_books_each_change_to_its_kind_of_round() -> None:
+    """r1-books2: books --against: against the same reference the pieces' differences add up to the measured
+    differences of pooled ms and ITL p90, and each is booked to the kind of round it acts on"""
+    pa = {"a_decode_only_equal_work": 1.70, "b_prompt_carrying_equal_work": 2.48, "c_cadence_mix_row_share": 2.47,
+          "c_prompt_work_a_round": -1.06, "d_imbalance_decode_only": -0.05, "d_imbalance_prompt_carrying": 0.88,
+          "e_host_gaps_and_outside": 0.14, "f_decode_rows_carried": 1.25}
+    pe = dict(pa, d_imbalance_decode_only=-0.43, f_decode_rows_carried=1.37)
+    qa = {"a_decode_only_equal_work": 1.7, "c_cadence_long_gap_share": 1.65, "d_imbalance_decode_only": -0.05,
+          "f_band_selection": 0.15}
+    qe = dict(qa, c_cadence_long_gap_share=1.32, f_band_selection=0.62)
+    b = _books_like("H", 11.47, 11.47 + sum(pa.values()), 13.4 + sum(qa.values()), pa, qa, 87.4, 26.6)
+    e = _books_like("F", 11.47, 11.47 + sum(pe.values()), 13.4 + sum(qe.values()), pe, qe, 79.0, 18.8)
+    a = batch_log.books_against(b, e)
+    m = a["measured"]
+    assert a["same_reference"] is True
+    assert abs(m["pooled_pieces_sum"] - m["pooled_ms"]) < 1e-12 and abs(m["pooled_ms"] - (0.38 - 0.12)) < 1e-12
+    assert abs(m["p90_pieces_sum"] - m["itl_p90_ms"]) < 1e-12
+    names = [x["piece"] for x in a["pieces"]]
+    assert "c_cadence_long_gap_share" not in names and names.count("f_band_selection") == 1
+    assert abs(a["by_kind"]["decode-only"]["pooled_difference"] - 0.38) < 1e-12
+    assert abs(a["by_kind"]["load"]["pooled_difference"] + 0.12) < 1e-12
+    assert abs(a["by_kind"]["cadence"]["p90_difference"] - 0.33) < 1e-12
+    rows = {r["row"]: r for r in a["rows"]}
+    assert abs(rows["decode-only: busiest rank's rows"]["difference"] - 8.4) < 1e-9
+    assert abs(rows["host gaps: excess share of window"]["difference"] - 7.8 / 3600.0) < 1e-12
+    assert "## Against F (BOOKS_AGAINST_RULE)" in batch_log.render_books_against(a)
+
+
+def test_rebalance_totals_give_the_plans_balance_medians() -> None:
+    """r1-books2: rebalance_totals' medians of the live plan's observed balance at the snapshot, the committed plan's
+    expected balance and the layers the gain gate kept"""
+    def rb(k, s_mean, c_mean, kept):
+        return {"k": k, "net_cost_ms": 100.0 * k,
+                "models": {"target": {"snapshot": {"mean": s_mean, "busiest_over_mean_of_mean": 1 / s_mean},
+                                      "commit": {"moved_slots": 10 * k, "mean": c_mean,
+                                                 "busiest_over_mean_of_mean": 1 / c_mean},
+                                      "hold": {"kept": kept, "layers": 40, "min_gain": 0.01}}}}
+    t = batch_log.rebalance_totals([rb(1, 0.98, 0.995, 10), rb(2, 0.99, 0.997, 20), rb(3, 0.97, 0.999, 30)],
+                                   (0.0, 100.0))
+    assert t["median_snapshot_mean"] == 0.98 and t["median_commit_mean"] == 0.997 and t["median_layers_kept"] == 20
+    assert abs(t["median_snapshot_busiest_over_mean"] - 1 / 0.98) < 1e-12 and t["moved_slots"] == 60
+    assert abs(t["net_cost_share_of_window"] - 600.0 / 100000.0) < 1e-12
+
+
 def test_carried_view_decode_bins() -> None:
     ps = [{"kind": "decode-only", "ms": 20.0 + i, "t0": i * 0.1, "T": 0, "Tmax": 0, "R": 40 + 30 * i, "Rmax": 6 + 4 * i,
            "n": 8} for i in range(6)]
