@@ -145,6 +145,29 @@ class VllmStepsTest(unittest.TestCase):
         self.assertNotEqual(empty.returncode, 0)
         self.assertIn("no vllm-step line (serve with RECIPE_STEP_RECORD=on)", empty.stderr)
 
+    def test_prefill_hold_lines(self) -> None:
+        """r1-vllm-hour: vllm-hold lines (the hook's HOLD_LINE) are read beside the steps, not as delayer lines: in the
+        window, decisions by reason, releases after a hold with their held_s, and the held time clipped to it"""
+        h = hook()
+        mk = lambda t, reason, hold, prev, held: h.HOLD_LINE.format(  # noqa: E731
+            dp=0, t=T0 + t, step=int((t + 1) * 4), reason=reason, hold=hold, prev=prev, run=1, held_s=held, work=2, x=900,
+            x_max=500, queued=3, decodes=40, t_dec_ms=30.0, f_ms=5.0, a_ms_ktok=1.0, b_ms_ktok=2.0)
+        lines = [mk(-1.0, "wait", 1, "cold", -1.0), mk(0.5, "cost", 0, "wait", 1.5), mk(1.0, "idle", 1, "cost", -1.0),
+                 mk(1.25, "deadline", 0, "idle", 0.25), mk(2.0, "no_decode", 0, "deadline", -1.0),
+                 mk(3.0, "wait", 1, "no_decode", -1.0)]
+        holds = []
+        steps, anchors, delayer = batch_log.parse_vllm_steps(["x INFO other"] + lines, holds)
+        self.assertEqual((steps, anchors, delayer), ([], [], []))
+        self.assertEqual([d["reason"] for d in holds], ["wait", "cost", "idle", "deadline", "no_decode", "wait"])
+        self.assertEqual(batch_log.parse_vllm_steps(lines), ([], [], []))  # without a list: skipped as before
+        res = batch_log.vllm_hold_summary(holds, T0, T0 + 4.0)
+        self.assertEqual(res["decisions"], 5)
+        self.assertEqual(res["releases_after_hold"], 2)
+        self.assertEqual(res["release_reasons"], {"cost": 1, "deadline": 1})
+        self.assertAlmostEqual(res["held_s_before_release"]["mean"], 0.875)
+        self.assertAlmostEqual(res["held_s"], 0.5 + 0.25 + 1.0)  # from the window start, 1.0-1.25, 3.0 to the end
+        self.assertAlmostEqual(res["held_share"], 1.75 / 4.0)
+        self.assertIn("2 releases after a hold (0.500 /s), by reason cost 1, deadline 1", batch_log.render_vllm_holds(res))
 
     def test_dp_steps(self) -> None:
         """--dp-steps: the two engines' steps matched into 40 DP steps; engine 1's dummy at i = 20 rides in a
