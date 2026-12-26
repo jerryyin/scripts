@@ -919,11 +919,15 @@ def inverse(x):
     return 1.0 / x if x else None
 
 
+REBALANCE_COST_EVENTS = ("snapshot_cost", "chunk_cost", "chunk_balance")  # the updater's lines, each naming k
+
+
 def group_rebalances(events, layers_per_chunk=8):
     """The live-rebalancing events of a log (rebalance_events, log order) grouped into rebalances. Every rank writes
     its own copy of each Rust line, so a rebalance's window, snapshot and commit are the copies seen since the last
-    'applied' line, and its 'applied' copies close it (the copies of one rebalance share k). Returns (staging,
-    rebalances): staging the startup lines; per rebalance k (the applied count; None while unfinished), per model the
+    'applied' line, and its 'applied' copies close it (the copies of one rebalance share k); a cost line naming the
+    same k among those copies stays in it (REBALANCE_COST_EVENTS: the ranks write theirs at their own pace).
+    Returns (staging, rebalances): staging the startup lines; per rebalance k (the applied count; None while unfinished), per model the
     copies' window forwards, observed (snapshot) and expected (commit) balancedness with their inverses, the commit
     copies' moved slots (one per rank, unattributed), and the Python per-layer lines in chunks of layers_per_chunk
     layers (layer // layers_per_chunk): their slot counts summed over the ranks' lines and their log times."""
@@ -934,10 +938,15 @@ def group_rebalances(events, layers_per_chunk=8):
         return {"k": None, "window": [], "snapshot": [], "commit": [], "applied": [], "layer": [], "snapshot_cost": [],
                 "chunk_cost": [], "chunk_balance": [], "hold": []}
 
+    def own_cost_line(e):
+        # a rank's cost line written after another rank's 'applied' copy (the ranks' lines interleave) names its
+        # rebalance: it stays with that rebalance rather than closing it (r3-place: 135 groups for l2's 29)
+        return e["event"] in REBALANCE_COST_EVENTS and e.get("k") == cur["applied"][0]["k"]
+
     for e in events:
         if e["event"] == "staging":
             continue
-        if cur is None or (cur["applied"] and e["event"] != "applied"):
+        if cur is None or (cur["applied"] and e["event"] != "applied" and not own_cost_line(e)):
             if cur is not None:
                 out.append(cur)
             cur = fresh()
