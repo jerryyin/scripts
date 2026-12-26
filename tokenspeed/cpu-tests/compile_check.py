@@ -163,13 +163,17 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                copies wherever K is a multiple of 256), with the tile and split
                                _native_launch_config picks or --config BLOCK_M,BLOCK_N,SPLITS (installed as a one-row
                                _NATIVE_TUNED_CONFIGS override for the call, as the kernel benchmark's
-                               large_tile_config does); its JIT launches become warmup() and the split-K scratch a
-                               CPU stand-in (the reduce, when it splits, is compiled but not reported). Prints the
-                               config, waves (WARPS_M x WARPS_N), scale mode, grid, MFMA instruction and count and
-                               the same resources as dsv41_selected; a tile the tree cannot compile exits 1 with the
-                               compiler's message. --fp32-scales: the FP32 block-scale contract instead (FP32
-                               [M, K/128] and [N/128, K/128] scales, block_size [128, 128]) with the tile, waves and
-                               split _fp32_launch_config picks (no --config)
+                               large_tile_config does, and read at any row: where mm.py reads that table only at
+                               dep8_regions.uses_tables rows, uses_tables is forced for this launch's N, K and M,
+                               restored after; the launch options stay the row's own); its JIT launches become
+                               warmup() and the split-K scratch a CPU stand-in (the reduce, when it splits, is
+                               compiled but not reported). Prints the config, waves (WARPS_M x WARPS_N), scale mode,
+                               grid, MFMA instruction and count and the same resources as dsv41_selected; a tile the
+                               tree cannot compile exits 1 with the compiler's message; a compiled tile or split
+                               other than --config's (the launcher chose its own) exits 2, naming both.
+                               --fp32-scales: the FP32 block-scale contract instead (FP32 [M, K/128] and [N/128,
+                               K/128] scales, block_size [128, 128]) with the tile, waves and split
+                               _fp32_launch_config picks (no --config)
   mxfp8_grouped                not MoE: the gfx950 grouped MXFP8 GEMM of DeepSeek V4.1's wo_a (gemm/mxfp8/grouped.py,
                                TOKENSPEED_DSV41_WO_A_FP8) at --groups G (default 8) groups of --mnk M,N,K (N and K
                                per group, A token-major [M, G, K]) as grouped._launch_grouped launches it (its device
@@ -1296,7 +1300,12 @@ def _compile_mxfp8_large(m: int, n: int, k: int, config=None, fp32_scales: bool 
     """The UE8M0 large-tile GEMM as launch_gluon_mm_mxfp8_gfx950 launches it, with its JIT launches replaced by
     warmup() (compile only), its CUDA-device check seeing CPU tensors as device tensors and the split-K scratch a CPU
     stand-in. ``config`` (block_m, block_n, splits) is installed for row M only, as a one-row _NATIVE_TUNED_CONFIGS
-    override (the kernel benchmark's large_tile_config); without it the tree's own _native_launch_config decides.
+    override (the kernel benchmark's large_tile_config), and read at row M whatever the tree's regions say: a tree
+    whose _native_launch_config reads that table only where dep8_regions.uses_tables(N, K, M) holds (the DEP8 table's
+    TABLES rows; elsewhere main's 256x256 policy) gets uses_tables forced for this N, K and M during the call,
+    restored after (the launch options, dep8_regions.uses_launch_options, stay the row's own). A compile whose
+    BLOCK_M, BLOCK_N and SPLITS still differ from ``config`` exits 2 naming both (CONFIG_MISMATCH_EXIT); without
+    ``config`` the tree's own _native_launch_config decides.
     ``fp32_scales``: the FP32 block-scale contract ([128, 128] blocks), its config from the tree's
     _fp32_launch_config. ``b_preshuffled``: B as the preshuffled weight (b_preshuffled=True). ``shuffled_scales``:
     the weight scales also passed in main's (#4563) shuffled order, shuffled_B_scales, as main's served call does
@@ -1348,8 +1357,17 @@ def _compile_mxfp8_large(m: int, n: int, k: int, config=None, fp32_scales: bool 
     table = getattr(mm, "_NATIVE_TUNED_CONFIGS", None)
     missing = object()
     saved_entry = table.get((n, k), missing) if table is not None else missing
+    # the DEP8 regions gate mm's reading of the table by the row (dep8_regions.uses_tables): forced for this launch
+    regions = getattr(mm, "dep8_regions", None)
+    saved_uses_tables = getattr(regions, "uses_tables", None) if config else None
     if config:
         table[(n, k)] = ((m, m, mm._NativeLaunchConfig(*config)),)
+    if saved_uses_tables is not None:
+        if not saved_uses_tables(n, k, m):
+            print(f"compile_check.py: mxfp8_large mnk={m},{n},{k}: dep8_regions runs no tables at these rows; "
+                  f"--config's entry is read there for this compile (uses_tables forced)", file=sys.stderr)
+        regions.uses_tables = lambda n_, k_, rows, _orig=saved_uses_tables: (
+            (n_, k_, rows) == (n, k, m) or _orig(n_, k_, rows))
     for name in names:
         setattr(mm, name, _WarmupLaunch(saved[name], compiled, name))
     if psh_saved is not None:
@@ -1371,11 +1389,23 @@ def _compile_mxfp8_large(m: int, n: int, k: int, config=None, fp32_scales: bool 
         if psh_saved is not None:
             setattr(psh_tile, psh_name, psh_saved)
         mm.growing_stream_scratch = saved_scratch
+        if saved_uses_tables is not None:
+            regions.uses_tables = saved_uses_tables
         if config:
             if saved_entry is missing:
                 table.pop((n, k), None)
             else:
                 table[(n, k)] = saved_entry
+    if config:
+        launched = compiled.get(psh_name) or compiled["gluon_mm_mxfp8_gfx950"]
+        kw = launched[2]
+        got = (kw["BLOCK_M"], kw["BLOCK_N"], 1 if psh_name in compiled else kw["SPLITS"])
+        got = tuple(int(getattr(v, "value", v)) for v in got)
+        if got != tuple(config):
+            print(f"compile_check.py: mxfp8_large mnk={m},{n},{k}: --config {','.join(map(str, config))} was not "
+                  f"compiled: the tree's launcher compiled config={','.join(map(str, got))} "
+                  f"({psh_name if psh_name in compiled else 'gluon_mm_mxfp8_gfx950'})", file=sys.stderr)
+            raise SystemExit(CONFIG_MISMATCH_EXIT)
     if psh_name in compiled:
         k_, grid, kw = compiled[psh_name]
         asm, info = _listing_info(k_)
@@ -1398,6 +1428,9 @@ def _compile_mxfp8_large(m: int, n: int, k: int, config=None, fp32_scales: bool 
                  "reduce": "gluon_mm_mxfp8_reduce_gfx950" in compiled, "compile_s": round(time.time() - t0, 1),
                  **info, "mfma_op": ",".join(sorted(mfma))}
 
+
+# compile --kernel mxfp8_large --config: the compiled BLOCK_M, BLOCK_N, SPLITS differ from the request
+CONFIG_MISMATCH_EXIT = 2
 
 GROUPED_QUANT_RULE = "def launch_gluon_grouped_mm_mxfp8_decode_quant_gfx950("
 
@@ -2245,9 +2278,10 @@ def main(argv=None) -> int:
                    help="mxfp8_decode, mxfp8_large, mxfp8_grouped: M,N,K (mxfp8_grouped: N and K a group)")
     c.add_argument("--config", default=None, type=lambda s: tuple(int(x) for x in s.split(",")),
                    help="mxfp8_decode: 8 ints instead of _choose_config's; mxfp8_large: BLOCK_M,BLOCK_N,SPLITS "
-                        "instead of _native_launch_config's; mxfp8_grouped: 8 ints instead of "
-                        "grouped_decode_config's decode tile; router_splitk_gemm: BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS"
-                        "[,WAVES[,XCD_SLABS]] instead of router_splitk_config's")
+                        "instead of _native_launch_config's at any row (dep8_regions.uses_tables forced for the "
+                        "launch; exit 2 if the launcher still compiles another tile); mxfp8_grouped: 8 ints "
+                        "instead of grouped_decode_config's decode tile; router_splitk_gemm: "
+                        "BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES[,XCD_SLABS]] instead of router_splitk_config's")
     c.add_argument("--fp32-scales", action="store_true",
                    help="mxfp8_large: the FP32 block-scale contract, _fp32_launch_config's tile (no --config)")
     c.add_argument("--groups", type=int, default=None, help="mxfp8_grouped: groups (default 8)")
