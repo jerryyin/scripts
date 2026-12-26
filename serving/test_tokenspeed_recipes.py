@@ -29,6 +29,9 @@ no server, no TokenSpeed import.
 - RECIPE_LONG_PREFILL_TOKEN_THRESHOLD adds --long-prefill-token-threshold N and long_prefill_threshold=N after the
   other scheduler variants; unset or default, every layout's record is byte for byte the same; 0, a non-integer and N
   above the step budget are refused.
+- RECIPE_PREFILL_CHUNK_BALANCE=ALPHA[:KEEP] (with the prefill gate) adds --prefill-chunk-balance VALUE right after the
+  gate's flags and prefill_chunk_balance=VALUE right after the gate's items; unset or default, every layout's record
+  is byte for byte the same; without the gate, with disaggregation and a bad value are refused.
 - RECIPE_SHORT_PREFILL_AGING (with RECIPE_SHORT_PREFILL_FIRST=on) and RECIPE_PREFILL_INTERVAL_MIN_DECODING (with
   RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS) add their flag and item right after their prerequisite's; unset or default,
   every layout's record is byte for byte the same; without the prerequisite, bypass and a bad value are refused.
@@ -1486,6 +1489,91 @@ class LongPrefillThresholdVariantTest(unittest.TestCase):
                           f"RECIPE_LONG_PREFILL_TOKEN_THRESHOLD={value}: expected 'default' or a positive integer"))
         for env, says in cases:
             assert_refused(self, petit, env, says)
+
+
+class PrefillChunkBalanceVariantTest(unittest.TestCase):
+    """RECIPE_PREFILL_CHUNK_BALANCE (the port's own scheduler variant, candidate S1's switch; no amd-tracking needed):
+    unset or default changes no byte of any layout's record, with the prefill gate or without; ALPHA or ALPHA:KEEP
+    with the gate adds exactly --prefill-chunk-balance VALUE right after the gate's flags (after
+    --prefill-single-round when that is on) and prefill_chunk_balance=VALUE right after the gate's items, nothing
+    else; without the gate, with a --disaggregation-mode other than null, and a bad value are refused."""
+
+    GATE = {"RECIPE_PREFILL_ATTEMPT_INTERVAL": "14", "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "14"}
+    DP = ("dp2tp2", "dp4ep4-petit", "dp8ep8-petit")
+
+    def test_unset_or_default_changes_no_byte(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            envs = [{}, {"RECIPE_MIXED_BATCH": "on"}]
+            if layout in self.DP:
+                envs += [self.GATE, {**self.GATE, "RECIPE_PREFILL_SINGLE_ROUND": "on"}]
+            for env in envs:
+                with self.subTest(layout=layout, env=env):
+                    base = print_argv(recipe, env)
+                    got = print_argv(recipe, {**env, "RECIPE_PREFILL_CHUNK_BALANCE": "default"})
+                    self.assertEqual((got.returncode, got.stdout, got.stderr),
+                                     (base.returncode, base.stdout, base.stderr))
+
+    def test_a_value_adds_its_flag_and_item_after_the_gate(self) -> None:
+        for layout in self.DP:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            for single in ("off", "on"):
+                env = {**self.GATE, "RECIPE_PREFILL_SINGLE_ROUND": single, "RECIPE_MIXED_BATCH": "on",
+                       "RECIPE_SHORT_PREFILL_FIRST": "on", "RECIPE_DECODE_LOG_INTERVAL": "1"}
+                base = record(print_argv(recipe, env))
+                after = ["--prefill-single-round"] if single == "on" else ["--prefill-any-attempt-interval", "14"]
+                item_after = ("prefill_single_round=on" if single == "on" else "prefill_any_attempt_interval=14")
+                at = next(i for i in range(len(base["argv"]))
+                          if base["argv"][i:i + len(after)] == after) + len(after)
+                for value in ("1.5", "2", "1.25:3", "4:0"):
+                    with self.subTest(layout=layout, single=single, value=value):
+                        got = record(print_argv(recipe, {**env, "RECIPE_PREFILL_CHUNK_BALANCE": value}))
+                        self.assertEqual(got["argv"], base["argv"][:at] + ["--prefill-chunk-balance", value]
+                                         + base["argv"][at:])
+                        self.assertEqual(got["argv"][at + 2], "--enable-short-prefill-first")
+                        self.assertEqual(got["env"], base["env"])
+                        self.assertEqual(got["variant"], {**base["variant"], "prefill_chunk_balance": value})
+                        self.assertEqual(got["variant_id"], base["variant_id"].replace(
+                            item_after, f"{item_after},prefill_chunk_balance={value}"))
+                        self.assertEqual({k for k in set(got) | set(base) if got.get(k) != base.get(k)},
+                                         {"argv", "variant", "variant_id"})
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        petit = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        cases = []
+        for value in ("1", "1.0", "0.5", "1.", ".5", "2:", ":3", "2:-1", "2:1.5", "2:3:4", "on", "-2", "1e2"):
+            cases.append(({**self.GATE, "RECIPE_PREFILL_CHUNK_BALANCE": value},
+                          f"RECIPE_PREFILL_CHUNK_BALANCE={value}: expected 'default', ALPHA or ALPHA:KEEP"))
+        for env in ({}, {"RECIPE_PREFILL_SINGLE_ROUND": "off"}):
+            cases.append(({**env, "RECIPE_PREFILL_CHUNK_BALANCE": "1.5"},
+                          "RECIPE_PREFILL_CHUNK_BALANCE=1.5: needs the prefill gate"))
+        for env, says in cases:
+            assert_refused(self, petit, env, says)
+        # no attention DP: the gate itself is refused, so the balance is too
+        assert_refused(self, PORT / "tokenspeed-dspark5-tp2ep1.sh",
+                       {**self.GATE, "RECIPE_PREFILL_CHUNK_BALANCE": "1.5"}, "set the attention-DP prefill gate")
+
+    def test_disaggregation_is_refused(self) -> None:
+        """No layout here sets --disaggregation-mode: a layout recipe of this test's own (dp8ep8-petit's with the mode
+        set) shows the refusal, and that null passes."""
+        layout = (PORT / "tokenspeed-dspark5-dp8ep8-petit.sh").read_text()
+        source = 'source "$(dirname "${BASH_SOURCE[0]}")/tokenspeed-dspark5-common.sh"'
+        self.assertIn(source, layout)
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode, says in (("prefill", "--disaggregation-mode prefill: the server refuses --prefill-chunk-balance "
+                                "with disaggregation"), ("null", None)):
+                recipe = Path(tmp) / f"tokenspeed-dspark5-disagg-{mode}.sh"
+                recipe.write_text(layout.replace(source, f'source "{PORT}/tokenspeed-dspark5-common.sh"').replace(
+                    "RECIPE_LAYOUT_PREFILL_CHUNK=1024",
+                    f"recipe_insert_after --ep-size --disaggregation-mode {mode}\nRECIPE_LAYOUT_PREFILL_CHUNK=1024"))
+                env = {**self.GATE, "RECIPE_PREFILL_CHUNK_BALANCE": "1.5"}
+                if says:
+                    assert_refused(self, recipe, env, says)
+                    self.assertEqual(print_argv(recipe, self.GATE).returncode, 0)
+                else:
+                    got = record(print_argv(recipe, env))
+                    self.assertIn("--prefill-chunk-balance", got["argv"])
+                    self.assertEqual(got["argv"][got["argv"].index("--disaggregation-mode") + 1], "null")
 
 
 class SchedulerAgingAndMinDecodingVariantTest(unittest.TestCase):

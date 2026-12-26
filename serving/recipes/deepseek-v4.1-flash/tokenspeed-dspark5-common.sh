@@ -173,6 +173,16 @@
 #                          (ServerArgs.prefill_delay). These three gate variables are refused without
 #                          attention DP (--data-parallel-size > 1): without a DP group only the gate's
 #                          batching effect remains (prefill-delay.md section 3)
+#   RECIPE_PREFILL_CHUNK_BALANCE default | ALPHA | ALPHA:KEEP (toolkit port only) -> --prefill-chunk-balance
+#                          VALUE (server default: off): at the gate's prefill rounds each rank's prompt chunk is
+#                          capped at ALPHA x the round's mean chunk, the rest carried to the next prefill pass,
+#                          oldest first; :KEEP holds no token back more than KEEP passes (candidate S1 of
+#                          dsv41-mi355-dep8-catch-up-vllm, request r2-s1; batch_log.py itl-budget --hold-replay's
+#                          /ALPHA[:KEEP] replays it). ALPHA a decimal > 1, KEEP a whole number. Like
+#                          RECIPE_PREFILL_SINGLE_ROUND it needs the gate (RECIPE_PREFILL_ATTEMPT_INTERVAL and
+#                          RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL) and is refused with a --disaggregation-mode other
+#                          than null (the server refuses it in both cases). Named prefill_chunk_balance=VALUE after
+#                          the gate's items
 #   RECIPE_SHORT_PREFILL_FIRST off (default) | on -> --enable-short-prefill-first (store_true,
 #                          default False): new prompts with less uncached work first, with
 #                          oldest-request starvation protection
@@ -1025,6 +1035,17 @@ recipe_apply_scheduler_variant() {
     *) recipe_die "RECIPE_MIXED_BATCH=${mixed}: expected off or on" ;;
   esac
   case "${single}" in off | on) ;; *) recipe_die "RECIPE_PREFILL_SINGLE_ROUND=${single}: expected off or on" ;; esac
+  local balance="${RECIPE_PREFILL_CHUNK_BALANCE:-default}" disagg
+  if [[ "${balance}" != default ]]; then
+    [[ "${balance}" =~ ^([0-9]+(\.[0-9]+)?)(:([0-9]+))?$ ]] &&
+      awk -v a="${BASH_REMATCH[1]}" 'BEGIN { exit !(a + 0 > 1) }' ||
+      recipe_die "RECIPE_PREFILL_CHUNK_BALANCE=${balance}: expected 'default', ALPHA or ALPHA:KEEP (ALPHA a decimal > 1, KEEP a whole number)"
+    [[ "${attempt}" != default ]] ||
+      recipe_die "RECIPE_PREFILL_CHUNK_BALANCE=${balance}: needs the prefill gate, RECIPE_PREFILL_ATTEMPT_INTERVAL and RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL (the server refuses --prefill-chunk-balance without --prefill-attempt-interval)"
+    disagg="$(recipe_get --disaggregation-mode)" || disagg=null
+    [[ "${disagg}" == null ]] ||
+      recipe_die "RECIPE_PREFILL_CHUNK_BALANCE=${balance}: --disaggregation-mode ${disagg}: the server refuses --prefill-chunk-balance with disaggregation (the prefill gate is a fused engine's)"
+  fi
   case "${short}" in off | on) ;; *) recipe_die "RECIPE_SHORT_PREFILL_FIRST=${short}: expected off or on" ;; esac
   if [[ "${min}" != default ]]; then
     flags+=(--prefill-decode-min-interval "${min}")
@@ -1061,6 +1082,10 @@ recipe_apply_scheduler_variant() {
     if [[ "${single}" == on ]]; then
       flags+=(--prefill-single-round)
       RECIPE_VARIANT_SCHED+=("prefill_single_round=on")
+    fi
+    if [[ "${balance}" != default ]]; then
+      flags+=(--prefill-chunk-balance "${balance}")
+      RECIPE_VARIANT_SCHED+=("prefill_chunk_balance=${balance}")
     fi
   fi
   if [[ "${short}" == on ]]; then
