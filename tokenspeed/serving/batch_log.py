@@ -4749,14 +4749,16 @@ def itl_budget_main(argv):
                     help="with --timeline: also the passes as a decoding request carries them (carried_view, "
                          "CARRIED_VIEW_RULE: time-weighted rows, the ranks' balance, the extend passes' prompt tokens "
                          "against their rows and spacing, and the extend passes by token and row bins)")
-    ap.add_argument("--hold-replay", metavar="LABEL=MS[@FLOOR][/ALPHA[:KEEP]]", action="append", default=[],
+    ap.add_argument("--hold-replay", metavar="LABEL=MS[@FLOOR][/ALPHA[:KEEP][<TOKENS]]", action="append", default=[],
                     help="with --carried-view: the Mix intervals replayed under the prefill-delay gate held MS ms "
                          "(--prefill-hold-ms), never before FLOOR rounds (default --hold-floor), against the count "
                          "gate (hold_replay, HOLD_REPLAY_RULE); MS 'match': the hold whose mean interval is the count "
                          "gate's; 'count': the count gate at FLOOR; 'cost': vLLM's cost-based prefill hold "
                          "(--hold-cost-weight, --hold-cost-max-wait, --hold-cost-model); /ALPHA: each rank's prompt "
                          "chunk capped at ALPHA x the round's mean chunk, the rest carried (per-rank queue, "
-                         "QUEUE_REPLAY_RULE), never below what it has carried KEEP extend passes; repeatable. Needs --hold-mix-slope and --acceptance")
+                         "QUEUE_REPLAY_RULE), never below what it has carried KEEP extend passes; <TOKENS: the cap only "
+                         "in a pass whose summed tokens the ranks would run are below TOKENS (a cap in light rounds "
+                         "only); repeatable. Needs --hold-mix-slope and --acceptance")
     ap.add_argument("--hold-max-slope", type=float, default=0.0, metavar="US",
                     help="--hold-replay: the extend pass's us a busiest-rank prompt token (e.g. the by-max Mix fit's "
                          "slope), added to --hold-mix-slope's term (QUEUE_REPLAY_RULE; turns on the per-rank queue); "
@@ -4879,19 +4881,25 @@ def itl_budget_main(argv):
         for item in a.hold_replay:
             lab, sep, val = item.partition("=")
             val, sl, al = val.partition("/")
+            al, lt, lv = al.partition("<")
             ms, at, fl = val.partition("@")
             try:
                 if not sep or not lab:
                     raise ValueError
                 hv = (ms if ms in ("match", "cost") else None if ms == "count" else float(ms))
                 al, kc, kp = al.partition(":")
-                holds.append((lab, hv, int(fl) if at else None, float(al) if sl else None, int(kp) if kc else None))
+                if lt and not sl:
+                    raise ValueError
+                holds.append((lab, hv, int(fl) if at else None, float(al) if sl else None, int(kp) if kc else None,
+                              int(lv) if lt else None))
             except ValueError:
-                ap.error(f"--hold-replay {item!r}: LABEL=MS[@FLOOR][/ALPHA[:KEEP]] (MS a number, match, count or cost)")
+                ap.error(f"--hold-replay {item!r}: LABEL=MS[@FLOOR][/ALPHA[:KEEP][<TOKENS]] (MS a number, match, count "
+                         "or cost)")
             if ((isinstance(holds[-1][1], float) and holds[-1][1] < 0) or (holds[-1][2] is not None and holds[-1][2] < 1)
                     or (holds[-1][3] is not None and holds[-1][3] < 1) or (holds[-1][4] is not None and holds[-1][4] < 1)
-                    or (holds[-1][4] is not None and holds[-1][3] is None)):
-                ap.error(f"--hold-replay {item!r}: MS >= 0, FLOOR >= 1, ALPHA >= 1, KEEP >= 1 (with ALPHA)")
+                    or (holds[-1][4] is not None and holds[-1][3] is None)
+                    or (holds[-1][5] is not None and holds[-1][5] < 1)):
+                ap.error(f"--hold-replay {item!r}: MS >= 0, FLOOR >= 1, ALPHA >= 1, KEEP >= 1 (with ALPHA), TOKENS >= 1")
         try:
             slopes = [float(x) for x in a.hold_mix_slope.split(",")]
         except ValueError:
@@ -5700,7 +5708,7 @@ QUEUE_REPLAY_RULE = (
     "ranks less --verify-rows x its decode rows in that pass, at least its recorded tokens); with ALPHA (S1, a balanced "
     "chunk: no rank's chunk above ALPHA x the round's mean chunk) it runs min(y, ceil(ALPHA x mean over ranks of y)) "
     "and the rest waits for the next extend pass (oldest tokens first; with :KEEP the cap never holds back tokens "
-    "already carried KEEP extend passes, which bounds a token's extra wait to KEEP intervals). The pass lasts its ms + slope x (T' - T) + max slope x (Tmax' - "
+    "already carried KEEP extend passes, which bounds a token's extra wait to KEEP intervals; with <TOKENS the cap acts only in a pass whose summed y is below TOKENS). The pass lasts its ms + slope x (T' - T) + max slope x (Tmax' - "
     "Tmax) (the run's own fits' summed and busiest-rank prompt-token slopes). cost (vLLM's PrefillHoldPolicy, "
     "vllm/v1/core/sched/dp_prefill_hold.py, as the reference serves it): from FLOOR decode-only passes on, at each "
     "gather (read as the time hold reads it) the group releases when held >= --hold-cost-max-wait T (deadline) or "
@@ -5713,7 +5721,7 @@ QUEUE_REPLAY_RULE = (
     "--hold-cost-weight, and (F ms, a, b ms a ktok) --hold-cost-model or the non-negative least-squares fit of the "
     "window's extend passes' ms less its mean decode-only pass on (Tmax, T) in ktok (the window's own, for vLLM's "
     "online fit). Per cadence also: the decode-only passes between at p90, the busiest over mean prompt tokens "
-    "mean(Tmax') / (mean(T') / ranks), the carried tokens a pass, the share of passes that carry, the carry left at "
+    "mean(Tmax') / (mean(T') / ranks), the extend passes' p90 ms (with --band also the ITL p90 with the long gaps x its ratio to the count gate's, the tail rounds the p90 requests see), the carried tokens a pass, the share of passes that carry, the carry left at "
     "the end, the carried tokens' extra wait sum(carry in x S') / sum(arrivals) (token-weighted) and the prompt's whole "
     "wait (the interval's and that), the mean carry in the first and second half of the window (a queue that "
     "does not settle grows between them: open loop, its wait then has no bound), the releases by reason, the mean "
@@ -5783,6 +5791,26 @@ def fit2(x1s, x2s, ys):
             "r2": 1 - sse / sst if sst else None}
 
 
+def fit3(x1s, x2s, x3s, ys):
+    """Least squares y = a + b1 x1 + b2 x2 + b3 x3 (e.g. an extend pass on its summed and its busiest rank's prompt
+    tokens and its summed decode rows): {a, b1, b2, b3, n, rms, r2}, None coefficients when singular."""
+    n = len(ys)
+    none = {"a": None, "b1": None, "b2": None, "b3": None, "n": n, "rms": None, "r2": None}
+    if n < 4:
+        return none
+    cols = [[1.0] * n] + [[float(x) for x in xs] for xs in (x1s, x2s, x3s)]
+    sol = _solve_lin([[sum(u * v for u, v in zip(cols[i], cols[j])) for j in range(4)] for i in range(4)],
+                     [sum(u * y for u, y in zip(cols[i], ys)) for i in range(4)])
+    if sol is None:
+        return none
+    res = [y - sum(sol[j] * cols[j][i] for j in range(4)) for i, y in enumerate(ys)]
+    my = sum(ys) / n
+    sst = sum((y - my) ** 2 for y in ys)
+    sse = sum(r * r for r in res)
+    return {"a": sol[0], "b1": sol[1], "b2": sol[2], "b3": sol[3], "n": n, "rms": math.sqrt(sse / n),
+            "r2": 1 - sse / sst if sst else None}
+
+
 def band_itl_p90(band, n0, n1, d_ratio, m_ratio):
     """CLOSED_LOOP_PREDICT_RULE's band identity: the ITL p90 (ms) when the long-gap share moves as (n0 + 1) / (n1 + 1)
     (decode-only passes between extend passes), the short gaps x d_ratio and the long gaps x m_ratio."""
@@ -5804,6 +5832,12 @@ def hold_replay_band(hr, band):
                          r["decode_only_ms_mean"] / base["decode_only_ms_mean"],
                          r["extend_ms_mean"] / base["extend_ms_mean"])
         r["itl_p90_ms"], r["p90_interactivity"] = p, 1e3 / p
+        if r.get("extend_ms_p90") and base.get("extend_ms_p90"):
+            # the same identity with the long gaps x the extend passes' p90 ratio (the tail rounds the p90 requests see)
+            q = band_itl_p90(band, base["decode_only_between"], r["decode_only_between"],
+                             r["decode_only_ms_mean"] / base["decode_only_ms_mean"],
+                             r["extend_ms_p90"] / base["extend_ms_p90"])
+            r["itl_p90_ms_tail"], r["p90_interactivity_tail"] = q, 1e3 / q
     hr["band_itl_p90_ms"] = band["itl_p90_ms"]
     return hr
 
@@ -5817,7 +5851,7 @@ def hold_replay(passes, holds, floor=14, mix_slope_ms=None, acceptance=None, cap
     (F, a, b) or None for the window's fit}; acceptance: k."""
     if mix_slope_ms is None or not acceptance or (not mix_slope_ms and not max_slope_ms):
         raise ValueError("hold_replay: needs the extend slope (ms a summed prompt token) and the acceptance")
-    holds = [tuple(h) + (None,) * (5 - len(h)) for h in holds]
+    holds = [tuple(h) + (None,) * (6 - len(h)) for h in holds]
     per_rank = bool(max_slope_ms) or any(h[1] == "cost" or h[3] is not None for h in holds)
     seq = sorted(passes, key=lambda p: p["t0"])
     ext = [i for i, p in enumerate(seq) if p["kind"] == "extend"]
@@ -5877,6 +5911,7 @@ def hold_replay(passes, holds, floor=14, mix_slope_ms=None, acceptance=None, cap
                "decode_only_rows_mean": dr / sum(len(x["dec"]) for x in rows) if rows else None,
                "decode_only_rows_row_weighted": (sum(r * r for x in rows for _, r in x["dec"]) / dr) if dr else None,
                "extend_ms_mean": sum(x["ms"] for x in rows) / len(rows) if rows else None,
+               "extend_ms_p90": percentile([float(x["ms"]) for x in rows], .9) if rows else None,
                "prompt_wait_s": sum(v * v for v in S) / (2 * sum(S)) if S else None,
                "ms_per_token": (dms_r + ems_r) / (acceptance * (dr + er)) if dr + er else None}
         if per_rank and rows:
@@ -5930,9 +5965,10 @@ def hold_replay(passes, holds, floor=14, mix_slope_ms=None, acceptance=None, cap
                          "capped": nxt["T"] * s_new / s_rec > cap if s_rec > 0 else False})
         return summ(rows, hold_ms, fl, None)
 
-    def one_rank(hold, fl, alpha, keep=None):
+    def one_rank(hold, fl, alpha, keep=None, light=None):
         """QUEUE_REPLAY_RULE: the intervals in time order with each rank's queue kept across them; keep: the extend
-        passes a token may be carried (None: no bound)."""
+        passes a token may be carried (None: no bound); light: the ALPHA cap only in a pass whose summed tokens the
+        ranks would run are below it (None: every pass)."""
         rows, segs = [], None    # segs: each rank's carried tokens, oldest first, as [age in extend passes, tokens]
         w = cost["weight"] if model else 0.0
         for mix, dec, nxt in intervals:
@@ -5956,7 +5992,7 @@ def hold_replay(passes, holds, floor=14, mix_slope_ms=None, acceptance=None, cap
 
             def would_run(e):
                 y = [min(carry[r] + rate[r] * e, budget[r]) for r in range(nr)]
-                if alpha is not None:   # the cap, never below what a rank carried KEEP passes already
+                if alpha is not None and (light is None or sum(y) < light):   # the cap, never below KEEP's carry
                     c = math.ceil(alpha * sum(y) / nr)
                     y = [min(v, max(c, must[r])) for r, v in enumerate(y)]
                 return y
@@ -6023,10 +6059,11 @@ def hold_replay(passes, holds, floor=14, mix_slope_ms=None, acceptance=None, cap
                          "held": (max(0.0, (held if n > 0 else 0.0) - mix["ms"]) / 1e3) if hold == "cost" else None})
         res = summ(rows, hold, fl, alpha)
         res["keep"] = keep
+        res["light"] = light
         return res
 
-    def run(hold, fl, alpha=None, keep=None):
-        return one_rank(hold, fl, alpha, keep) if per_rank else one(hold, fl)
+    def run(hold, fl, alpha=None, keep=None, light=None):
+        return one_rank(hold, fl, alpha, keep, light) if per_rank else one(hold, fl)
 
     base = run(None, floor)
     # the count gate at longer counts: its ms a token against its mean interval, for a hold's same-interval reference
@@ -6050,20 +6087,20 @@ def hold_replay(passes, holds, floor=14, mix_slope_ms=None, acceptance=None, cap
                 return a["ms_per_token"] + w * (b["ms_per_token"] - a["ms_per_token"])
         return None
     k = acceptance
-    for label, hold_ms, fl, alpha, keep in holds:
+    for label, hold_ms, fl, alpha, keep, light in holds:
         fl = floor if fl is None else fl
         if hold_ms == "match":   # the hold whose mean interval is the count gate's (bisection to 0.01 ms)
             lo, hi = 0.0, 20000.0
             for _ in range(60):
                 mid = (lo + hi) / 2
-                if run(mid, fl, alpha, keep)["seconds_between"]["mean"] < s0:
+                if run(mid, fl, alpha, keep, light)["seconds_between"]["mean"] < s0:
                     lo = mid
                 else:
                     hi = mid
                 if hi - lo < 0.01:
                     break
             hold_ms = hi
-        r = run(hold_ms, fl, alpha, keep)
+        r = run(hold_ms, fl, alpha, keep, light)
         r["label"] = label
         r["d_ms_per_token"] = r["ms_per_token"] - base["ms_per_token"]
         # the change split exactly: P = ((1 - s) LD + s LM) / k, so dP = (ds (LM0 - LD0) + (1 - s1) dLD + s1 dLM) / k
@@ -6083,7 +6120,8 @@ def _hold_label(x):
     h = x["hold_ms"]
     what = ("count" if h is None else "cost" if h == "cost" else f"hold {h:g} ms")
     bal = "" if x.get("alpha") is None else f", chunk cap {x['alpha']:g} x mean" + (
-        "" if x.get("keep") is None else f", carried at most {x['keep']}")
+        "" if x.get("keep") is None else f", carried at most {x['keep']}") + (
+        "" if x.get("light") is None else f", only below {x['light']:,} summed tokens")
     return f"{x['label']} ({what}, floor {x['floor']}{bal})"
 
 
@@ -6125,7 +6163,8 @@ def render_hold_replay(hr, name=""):
         out += ["", "| cadence | decode-only between mean / p90 | extend ms mean | T' mean | Tmax' mean | busiest over "
                 "mean | carried tokens a pass | share carrying | carry at end | carry 1st / 2nd half | carried wait s | "
                 "prompt wait s (all) | releases | held s | queued / stall cost at release | ITL p90 ms | P90 "
-                "interactivity |", "|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---|---:|---|---:|---:|"]
+                "interactivity | extend ms p90 | ITL p90 ms (P90), long gaps at the extend p90 |",
+                "|---|---|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|---|---:|---|---:|---:|---:|---|"]
         for lab, r in rows:
             rel = "-" if not r.get("releases") else ", ".join(f"{k_} {v:,}" for k_, v in sorted(r["releases"].items()))
             out.append(f"| {lab} | {f(r['decode_only_between'], 2)} / {f(r.get('decode_only_between_p90'), 0)} | "
@@ -6137,7 +6176,9 @@ def render_hold_replay(hr, name=""):
                        + f" | {f(r.get('carry_wait_s'), 4)} | "
                        f"{f(r.get('prompt_wait_total_s', r['prompt_wait_s']), 4)} | {rel} | {f(r.get('held_s_mean'), 3)} | "
                        f"{f(r.get('queued_at_release_mean'), 1)} / {f(r.get('stall_cost_at_release_mean'), 2)} | "
-                       f"{f(r.get('itl_p90_ms'), 3)} | {f(r.get('p90_interactivity'), 3)} |")
+                       f"{f(r.get('itl_p90_ms'), 3)} | {f(r.get('p90_interactivity'), 3)} | "
+                       f"{f(r.get('extend_ms_p90'), 1)} | {f(r.get('itl_p90_ms_tail'), 3)} "
+                       f"({f(r.get('p90_interactivity_tail'), 2)}) |")
     return "\n".join(out)
 
 
@@ -6384,6 +6425,11 @@ def pass_timeline(events, start, end, verify_rows=6, acceptance=None, peer_tol_s
     window["extend_fit_sum_and_max"] = fit2([sum(info[i]["toks"].values()) for i in ext_fit],
                                             [max(info[i]["toks"].values()) for i in ext_fit],
                                             [info[i]["ms"] for i in ext_fit])
+    # and with the pass's summed decode rows as a third term (what a capped round carries beside its prompt tokens)
+    window["extend_fit_sum_max_rows"] = fit3([sum(info[i]["toks"].values()) for i in ext_fit],
+                                             [max(info[i]["toks"].values()) for i in ext_fit],
+                                             [sum(info[i]["rows"].values()) for i in ext_fit],
+                                             [info[i]["ms"] for i in ext_fit])
     window["decode_fit_max_ms"] = dfit_max
     if carried:
         window["carried_view"] = carried_view(
@@ -6560,6 +6606,11 @@ def render_pass_timeline(res, name=""):
     if f2 and f2["a"] is not None:
         out += ["", f"extend passes on both prompt-token terms: {f2['a']:.2f} + {f2['b1']:.6f} x summed + "
                 f"{f2['b2']:.6f} x busiest rank's tokens ms (n {f2['n']}, R2 {f(f2['r2'], 3)}, rms {f(f2['rms'], 1)} ms)"]
+    f3 = w.get("extend_fit_sum_max_rows")
+    if f3 and f3["a"] is not None:
+        out += ["", f"extend passes on both prompt-token terms and the decode rows: {f3['a']:.2f} + {f3['b1']:.6f} x "
+                f"summed + {f3['b2']:.6f} x busiest rank's tokens + {f3['b3']:.5f} x decode rows ms (n {f3['n']}, R2 "
+                f"{f(f3['r2'], 3)}, rms {f(f3['rms'], 1)} ms)"]
     out += ["", "| rank | own-extend n / ms mean/p50/p90/p99 / share | peer-held n / mean ms / share | decode-only n / "
             "ms mean/p50/p90/p99 / share | absent n | own prompt tokens mean/p50/p90/p99 | own new-seq mean | own-extend "
             "decode rows mean | decode-only rows mean/p50/p90/p99 | context mean/p50/p90 | acceptance | passes between "
