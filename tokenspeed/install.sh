@@ -44,6 +44,18 @@
 # `python3 -m pip install --dry-run --report report.json -r requirements.txt` there (pip resolves from its index:
 # network), prints each package it would install beside the version installed now, and exits 3 when torch,
 # torchvision or torchaudio would change (0 otherwise; r2c-reinstall resolved this union by hand before installing).
+#
+# Compile only: INSTALL_COMPILE_ONLY=DIR installs and stamps nothing and writes nothing into the interpreter: it compiles the
+# two compiled packages from the checkout as the install does, as wheels into DIR -- tokenspeed-scheduler with
+# `pip wheel --no-deps` (build isolation, as the install's `pip install ./tokenspeed-scheduler`), then tokenspeed-engine
+# with `pip wheel --no-deps --no-build-isolation` (the build test/ci_system/engine_cache.py runs on a wheel-cache miss) --
+# printing "compile PACKAGE: exit N" for each and exiting 1 when one failed. The engine's build requirements and
+# dependencies must be installed already (the install would `pip install` them): it checks them first and exits 4 naming
+# those missing, before compiling anything. Rust as for the install (CARGO_HOME, RUSTUP_HOME, INSTALL_RUST_TOOLCHAIN); with
+# no cargo it exits 1 instead of letting the engine step install rustup under $HOME. Point CARGO_TARGET_DIR and TMPDIR at a
+# write root: the engine's cargo build writes to CARGO_TARGET_DIR (default the checkout's tokenspeed-engine/target) and the
+# scheduler's CMake build to the checkout's tokenspeed-scheduler/build. It lets a worker check that a change to the
+# compiled directories builds before a reinstall, while a measurement holds the installed build (r2-s1).
 
 set -euo pipefail
 
@@ -116,6 +128,58 @@ if changed:
 print("torch, torchvision and torchaudio unchanged")
 GUARD
     exit "$rc"
+fi
+if [ -n "${INSTALL_COMPILE_ONLY:-}" ]; then  # the compile of the header: wheels into DIR, nothing installed, no stamp
+    out=$(mkdir -p "$INSTALL_COMPILE_ONLY" && cd "$INSTALL_COMPILE_ONLY" && pwd)
+    export RUSTUP_TOOLCHAIN="${INSTALL_RUST_TOOLCHAIN:-stable}"
+    engine=0
+    [ -f "$checkout/test/ci_system/install_tokenspeed_engine.sh" ] && [ -d "$checkout/tokenspeed-engine" ] && engine=1
+    if (( engine )); then
+        missing=$("$python" - "$checkout/tokenspeed-engine/pyproject.toml" <<'REQUIRES'
+import importlib.metadata, re, sys, tomllib
+project = tomllib.loads(open(sys.argv[1]).read())
+try:
+    from packaging.requirements import Requirement
+except ImportError:  # names only
+    Requirement = None
+for text in project.get("build-system", {}).get("requires", []) + project.get("project", {}).get("dependencies", []):
+    name = Requirement(text).name if Requirement else re.split(r"[<>=!~\[;\s]", text, maxsplit=1)[0]
+    try:
+        version = importlib.metadata.version(name)
+    except importlib.metadata.PackageNotFoundError:
+        print(text)
+        continue
+    if Requirement and not Requirement(text).specifier.contains(version, prereleases=True):
+        print(f"{text} (installed {version})")
+REQUIRES
+        ) || exit 1
+        if [ -n "$missing" ]; then
+            echo "error: the engine's build requirements are not installed (the install would pip install them):" >&2
+            printf '%s\n' "$missing" | sed 's/^/  /' >&2
+            exit 4
+        fi
+        cargo_home_rust "$checkout" || exit 1
+        if ! command -v cargo > /dev/null || ! cargo --version > /dev/null 2>&1; then
+            echo "error: no working cargo on PATH; set CARGO_HOME and RUSTUP_HOME (rustup installs there)" >&2
+            exit 1
+        fi
+    fi
+    cd "$checkout"
+    status=0
+    if [ -d tokenspeed-scheduler ]; then
+        rc=0
+        "$python" -m pip wheel --no-deps --wheel-dir "$out" ./tokenspeed-scheduler || rc=$?
+        echo "compile tokenspeed-scheduler: exit $rc"
+        (( rc )) && status=1
+    fi
+    if (( engine )); then
+        rc=0
+        "$python" -m pip wheel --no-deps --no-build-isolation --wheel-dir "$out" ./tokenspeed-engine || rc=$?
+        echo "compile tokenspeed-engine: exit $rc"
+        (( rc )) && status=1
+    fi
+    echo "compiled $rev from $checkout into $out: $(cd "$out" && ls -1 ./*.whl 2>/dev/null | wc -l) wheel(s)"
+    exit "$status"
 fi
 if [ "${INSTALL_CHECK_ONLY:-0}" != 1 ]; then  # the install and its stamp (not indented: the original's lines)
 export RUSTUP_TOOLCHAIN="${INSTALL_RUST_TOOLCHAIN:-stable}"
