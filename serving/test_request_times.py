@@ -411,8 +411,6 @@ def test_steer_open_and_closed_loop() -> None:
     c2 = t["ttft_s"] + (t["p_ms"] - 1.0) * t["decode_tokens"] / 1e3 + t["pause_s"]
     assert abs(pr["open_ratio"] - t["cycle_s"] / c2) < 1e-12 and pr["closed_ratio"] > pr["open_ratio"] > 1.0
     fit = request_times.steer_fit([recs[x] for x in ("a", "b", "c", "d")])
-    try:  # a cycle map of slope 1 or more has no fixed point: refused, not a number
-        request_times.steer_predict(18.0, 3.0, fit=fit | {"pause_s": (fit["pause_s"][0], 1.2)})
-        raise AssertionError("a diverging closed loop must be refused")
-    except ValueError as e:
-        assert "no fixed point" in str(e)
+    # a cycle map of slope 1 or more has no fixed point: NaN, not the 200th iterate
+    nofp = request_times.steer_predict(18.0, 3.0, fit=fit | {"pause_s": (fit["pause_s"][0], 1.2)})
+    assert math.isnan(nofp["cycle_s"]) and math.isnan(nofp["total"])

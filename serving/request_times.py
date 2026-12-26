@@ -576,7 +576,7 @@ STEER_RULE = (
     "concurrency: a faster engine moves its sessions further through their trajectories, so the requests in the "
     "window carry more prompt tokens), c solved by fixed point c = t + p N(c) / 1000 + z(c); with three or more fit "
     "runs besides B, also leave-one-out (C fitted without B); a fit whose cycle map has slope p b_N / 1000 + b_z "
-    "of 1 or more has no fixed point and is refused. Error = measured / predicted - 1. --steer-price "
+    "of 1 or more has no fixed point: its cycle and total are NaN, never an unconverged value. Error = measured / predicted - 1. --steer-price "
     "LABEL=NAME:MS,... prices pieces of pooled ms per output token at a run: the total tok/s/GPU ratio if p were lower by "
     "each piece, open loop (that run's w) and closed loop (the fit's w(c)).")
 
@@ -617,10 +617,13 @@ def steer_predict(p_ms, ttft_s, w=None, fit=None, gpus=8):
     else:
         f = lambda k, c: fit[k][0] + fit[k][1] * c  # noqa: E731
         slope = p_ms * fit["decode_tokens"][1] / 1e3 + fit["pause_s"][1]
-        if abs(slope) >= 1:  # STEER_RULE: c = t + p N(c) / 1000 + z(c) has no attracting fixed point
-            raise ValueError(f"STEER_RULE closed loop: cycle map slope {slope:.4f} at p {p_ms:.4f} ms, no fixed point")
         c = 40.0
-        for _ in range(200):
+        if math.isfinite(p_ms) and abs(slope) >= 1:
+            # STEER_RULE: c = t + p N(c) / 1000 + z(c) has no attracting fixed point: the cycle and total are not a
+            # number (as for an infinite p, a prediction whose prompt-carrying round never ends), never an
+            # unconverged value
+            c = float("nan")
+        for _ in range(200 if c == c else 0):
             c2 = ttft_s + p_ms * f("decode_tokens", c) / 1e3 + f("pause_s", c)
             if abs(c2 - c) < 1e-12:
                 break
