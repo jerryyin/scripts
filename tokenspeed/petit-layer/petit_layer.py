@@ -37,7 +37,8 @@ Analysis modes (no GPU):
                  a placement's expected destination-rank balance per layer under TokenSpeed's replica choices
                  (the hashed per-route choice and the static all-to-all map), records read one source rank each;
                  --mix-permuted weighs it on the records mixed with a seeded permutation of themselves (a load
-                 drifted away from the recorded hot experts). --choice hash alone imports no TokenSpeed
+                 drifted away from the recorded hot experts). --choice hash alone imports no TokenSpeed.
+                 A record that counted 0 routes (of --count-kind) is refused, each named (EMPTY_RECORD_RULE)
   petit_layer.py --switch-plan PLAN1 PLAN2 --ranks R [--layers L ...] [--slot-bytes B] [--ts-src TS] [--json-out F]
                  the move between two placements per layer and rank: slots whose expert changes and, with --ts-src,
                  TokenSpeed's plan_slot_moves (loaded by path, no TokenSpeed import) as P2P and local slots and bytes
@@ -1543,6 +1544,13 @@ def mix_permuted(sources, alpha: float, seed: int):
             for c in sources]
 
 
+EMPTY_RECORD_RULE = (
+    "A record that counted no route is a profile that framed nothing (r3-place: a stale aiperf.log made the server "
+    "profile start and stop at once, and every rank wrote 0 routes); weighed as a source rank that sent nothing it "
+    "would lower the mean and every busiest/mean, and with every record empty the mean is 0. Give only records that "
+    "counted routes, one per source rank of one start.")
+
+
 def replica_balance_main(argv) -> int:
     ap = argparse.ArgumentParser(prog="petit_layer.py --replica-balance", description=(
         "Per layer, a placement's expected destination-rank balance (busiest rank / mean rank routes, and the busiest "
@@ -1572,7 +1580,12 @@ def replica_balance_main(argv) -> int:
     a = ap.parse_args(argv)
     import torch
     files = count_files(a.counts)
-    sources = mix_permuted([load_counts([str(f)], a.count_kind) for f in files], a.mix_permuted, a.mix_seed)
+    counted = [load_counts([str(f)], a.count_kind) for f in files]
+    empty = [str(f) for f, c in zip(files, counted) if int(c.sum()) == 0]
+    if empty:  # EMPTY_RECORD_RULE
+        raise SystemExit(f"petit_layer.py --replica-balance: {len(empty)} of {len(files)} records counted 0 routes "
+                         f"(--count-kind {a.count_kind}), refused: {', '.join(empty)}. {EMPTY_RECORD_RULE}")
+    sources = mix_permuted(counted, a.mix_permuted, a.mix_seed)
     ranks = len(sources)
     p2l = torch.load(a.placement, weights_only=True)["physical_to_logical_map"].to(torch.int64)
     if p2l.shape[1] % ranks:

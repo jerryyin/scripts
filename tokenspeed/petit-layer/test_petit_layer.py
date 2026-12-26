@@ -307,6 +307,26 @@ def test_replica_balance_weighs_each_choice_per_source_rank(tmp_path, monkeypatc
     assert "static: mean busiest/mean 1.5970" in capsys.readouterr().out
 
 
+def test_replica_balance_refuses_records_that_counted_no_route(tmp_path) -> None:
+    """A record of 0 routes (a profile that framed nothing, r3-place's drift-o control) is refused, each such record
+    named, whether every record is empty (the busiest/mean divided by a mean of 0: ZeroDivisionError before) or one of
+    them is (it would have been weighed as an idle source rank)."""
+    torch = pytest.importorskip("torch")
+    torch.save({"physical_to_logical_map": torch.tensor([[0, 3, 1, 2]])}, tmp_path / "plan.pt")
+    for name, count in (("zero0", [[0, 0, 0, 0]]), ("zero1", [[0, 0, 0, 0]]), ("load", [[40, 40, 1, 1]])):
+        torch.save({"logical_count": torch.tensor(count), "ep_rank": 0}, tmp_path / f"{name}.expert-load.pt")
+    for given, refused in ((("zero0", "zero1"), ("zero0", "zero1")), (("load", "zero1"), ("zero1",))):
+        with pytest.raises(SystemExit) as err:
+            petit_layer.main(["--replica-balance", "--counts", *(str(tmp_path / f"{g}.expert-load.pt") for g in given),
+                              "--placement", str(tmp_path / "plan.pt"), "--choice", "hash"])
+        message = str(err.value.code)
+        assert f"{len(refused)} of 2 records counted 0 routes (--count-kind all), refused" in message
+        assert all((str(tmp_path / f"{r}.expert-load.pt") in message) == (r in refused) for r in given)
+    assert petit_layer.main(["--replica-balance", "--counts", str(tmp_path / "load.expert-load.pt"),
+                             str(tmp_path / "load.expert-load.pt"), "--placement", str(tmp_path / "plan.pt"),
+                             "--choice", "hash"]) == 0
+
+
 def test_replica_balance_mix_permuted_drifts_the_load_off_the_plan(tmp_path) -> None:
     """--mix-permuted: alpha 0 leaves the counts; alpha 1 is a per-layer permutation shared by every source, so
     the summed load is permuted and its total kept; a plan that balanced the records balances the drifted load
