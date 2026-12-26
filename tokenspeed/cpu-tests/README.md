@@ -203,7 +203,11 @@ CPU stand-ins, and it also prints the config, grid, SGPRs, VGPR/SGPR spills and 
 (`gemm/mxfp8/mm.py`, `gluon_mm_mxfp8_gfx950`) at `--mnk M,N,K` as `launch_gluon_mm_mxfp8_gfx950` launches it (E4M3
 operands, row-major scales, BF16 out: async scale copies wherever K is a multiple of 256), with the tile and split
 `_native_launch_config` picks or `--config BLOCK_M,BLOCK_N,SPLITS` (3 ints, installed for row M only as a one-row
-`_NATIVE_TUNED_CONFIGS` override, as the kernel benchmark's `large_tile_config` does); its JIT launches become
+`_NATIVE_TUNED_CONFIGS` override, as the kernel benchmark's `large_tile_config` does, and read at any row: a tree
+whose `_native_launch_config` reads that table only where `dep8_regions.uses_tables(N, K, M)` holds gets
+`uses_tables` forced for the launch's N, K and M during the call, restored after, the launch options staying the
+row's own; a compile whose `BLOCK_M`, `BLOCK_N` and `SPLITS` still differ from `--config` exits 2 naming both; test
+`test_mxfp8_large_config_is_the_compiled_tile_at_any_row`); its JIT launches become
 `warmup()`, its device check sees CPU tensors as device tensors and its split-K scratch is a CPU stand-in (the
 reduce is compiled, not reported). It prints the config, waves (`WARPS_M x WARPS_N`), scale mode, grid, whether a
 reduce follows, the MFMA instruction and count and the resources `dsv41_selected` prints; a tile the tree cannot
