@@ -142,20 +142,24 @@ class ExporterPassTest(unittest.TestCase):
                 foreign = self.g.window_foreign_pids(self.g.window_verdict(meta, cut))
                 self.assertEqual(foreign, ["2439200"])
 
-    def test_pair_b_gap_voids_its_window_under_either_attribution(self) -> None:
-        # SAMPLER_GAP_RULE condition (3): our own workers' VRAM grew across the 2.078 s gap (GPU 2 +176160768 B,
-        # GPU 3 +163577856 B); the process set did not change and no foreign PID is in any sample
+    def test_pair_b_own_memory_across_its_gap_is_recorded_not_required(self) -> None:
+        # Our own workers' VRAM grew across the 2.078 s gap (GPU 2 +176160768 B, GPU 3 +163577856 B); the process set
+        # did not change and no foreign PID is in any sample. Void under the old condition (3); since the user's
+        # amendment of 2026-12-26 (only other users' processes void a window) the growth is recorded, and the cut
+        # (3.66 s, its gaps 3.16 s of it) fails only the gap limit of 1 % of the window.
         meta, samples = self.g.read_window(PAIR_B_GAP)
         for attribution in ("drm-vram", "placement"):
             with self.subTest(attribution=attribution):
                 verdict = self.g.window_verdict({**meta, "attribution": attribution}, samples)
                 self.assertEqual(self.kinds(verdict), {"sampler-gap"})
                 rule = verdict["gap_rule"]
-                self.assertFalse(rule["tolerated"])
+                self.assertEqual(rule["failed"], ["gap_fraction"])
                 self.assertTrue(rule["conditions"]["no_foreign_at_start"]["ok"])
                 self.assertTrue(rule["conditions"]["no_foreign_in_samples"]["ok"])
-                self.assertTrue(rule["conditions"]["process_set_across_gaps"]["ok"])
-                self.assertFalse(rule["conditions"]["own_memory_across_gaps"]["ok"])
+                self.assertEqual(rule["conditions"]["process_set_across_gaps"]["changed_at"], [])
+                memory = rule["conditions"]["own_memory_across_gaps"]
+                self.assertEqual((memory["ok"], memory["required"]), (True, False))
+                self.assertEqual(memory["changed_at"], ["2026-12-17T05:39:32.205823Z"])
                 first, second = rule["gaps"]
                 self.assertEqual((first["start_utc"], first["gap_s"]), ("2026-12-17T05:39:32.205823Z", 2.078))
                 grew = {gpu: first["after"]["own_vram"][gpu] - first["before"]["own_vram"][gpu]
