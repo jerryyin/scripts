@@ -33,9 +33,11 @@ Run state lives outside the repository in `~/.local/state/host-cleanup/` of the 
 On the MI355 host the invoking user's crontab runs (the host clock is US Central):
 
 ```cron
-17 5 * * *   sudo -n /home/zhuoryin/scripts/board/host-cleanup/home-prune.sh /home/bangtliu >> /home/zhuoryin/.local/state/host-cleanup/home-prune.log 2>&1
+17 5 * * *   sudo -n /home/zhuoryin/scripts/board/host-cleanup/home-prune.sh --no-checkouts /home/bangtliu >> /home/zhuoryin/.local/state/host-cleanup/home-prune.log 2>&1
 43 */6 * * * sudo -n /home/zhuoryin/scripts/board/host-cleanup/shm-prune.sh --hours 6 >> /home/zhuoryin/.local/state/host-cleanup/shm-prune.log 2>&1
 ```
+
+Per-user requests: bangtliu keeps their git checkouts and worktrees (asked 2026-12-26), so every `home-prune.sh` run on `/home/bangtliu`, scheduled or manual, passes `--no-checkouts`, and `idle-tree.py --delete` runs pass `--exclude /home/bangtliu` (it could otherwise remove a clean checkout inside an idle run-output directory); their caches, builds and dumps are still pruned by `home-prune.sh`.
 
 ## Pitfalls these scripts avoid
 

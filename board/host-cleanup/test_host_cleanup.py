@@ -124,6 +124,10 @@ def test_home_prune() -> None:
             index_time = time.time() - 2 * DAY + HOUR
             os.utime(home / name / ".git/index", (index_time, index_time))
 
+        run("home-prune.sh", "--no-checkouts", str(home), state=state)
+        assert (home / "pushed").exists(), "--no-checkouts keeps every checkout"
+        assert not (home / "run1/build").exists(), "--no-checkouts still prunes builds and caches"
+        make_file(home / "run1/build/lib.so", age_seconds=2 * DAY)
         run("home-prune.sh", "--dry-run", str(home), state=state)
         assert (home / "run1/build").exists() and (home / "pushed").exists(), "dry run must not delete"
         run("home-prune.sh", str(home), state=state)
