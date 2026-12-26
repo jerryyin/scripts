@@ -1429,9 +1429,10 @@ class SmallOwnRanksTest(unittest.TestCase):
     @staticmethod
     def without(verdict: dict) -> dict:
         """The verdict as written to verdict.json (JSON keys), without the file, the rule's wording and the
-        load-window fields added after the TP4 window was recorded."""
+        load-window fields added after the TP4 window was recorded (and gap_rule, which a measurement window with a
+        foreign PID's presence carries since NO_COMPUTE_VISITOR_RULE joined SAMPLER_GAP_RULE)."""
         verdict = json.loads(json.dumps(verdict))
-        later = {"samples_file", "rule", "load_window", "tolerated", "attribution"}
+        later = {"samples_file", "rule", "load_window", "tolerated", "attribution", "gap_rule"}
         return {k: v for k, v in verdict.items() if k not in later}
 
     @staticmethod

@@ -46,13 +46,15 @@ table's KV cache GB and the load-time free memory (server_capacity(); exit 4 bel
 judges one server load by LOAD_WINDOW_RULE (point_verdict(); exit 0 the point counts, 3 not): a load
 window whose only violations are sampler gaps, with no foreign process, is tolerable
 (load_window_judgement()), and its point counts when no foreign process appears in the load window or
-any measurement window, the KV pool matches the expected value for the layout, start method and
-TokenSpeed commit (kv_expected(), kv_capacity_check(), KV_CAPACITY_RULE; an entry with served_env also for
-the served environment, KV_SERVED_ENV_RULE; a reference engine's server without an expected pool in the table
-is not-applicable, KV_REFERENCE_RULE: --engine ENGINE) and every measurement window is admissible; the tolerated
-gaps are listed. A measurement window whose only violations are sampler gaps is admissible when they pass
-SAMPLER_GAP_RULE (judge_gaps(), gap_tolerance(), whose conditions the load-window rule reads); its verdict
-lists every gap and each condition's outcome (gap_rule).
+any measurement window and every measurement window is admissible (a load window's gaps alone never void a
+point: the user's amendment of 2026-12-26); the KV pool against the expected value for the layout, start method and
+TokenSpeed commit is recorded beside it (kv_expected(), kv_capacity_check(), KV_CAPACITY_RULE; an entry with
+served_env also for the served environment, KV_SERVED_ENV_RULE; a reference engine's server without an expected pool
+in the table is not-applicable, KV_REFERENCE_RULE: --engine ENGINE); the tolerated gaps are listed. A measurement
+window whose only violations are sampler gaps and the presence of no-compute visitors (NO_COMPUTE_VISITOR_RULE) is
+admissible when it passes SAMPLER_GAP_RULE (judge_gaps(), gap_tolerance(), whose conditions the load-window rule
+reads): only other users' processes void it, the gap limits hold, and our own server's processes and memory across a
+gap are recorded, not required; its verdict lists every gap, visitor and each condition's outcome (gap_rule).
 
   gpu_admission.py rejudge --point DIR [--measure NAME ...] [--attribution drm-vram|placement]
 
@@ -2952,20 +2954,25 @@ NO_COMPUTE_VISITOR_RULE = (
     "violation for it), lasts at most MAX s (bounded above by the sample before its first appearance to the sample "
     "after its last) and leaves our server's memory on that GPU unchanged (the own KFD PIDs' VRAM summed on the GPU, "
     "the sample before its first appearance against the sample after its last): that window is admissible and the "
-    "process is listed with the result. Any other violation (a sampler gap included: the sampler-gap rule admits "
-    "only windows with no other user's process at all) leaves the window to the window verdict and gap rule. Beside "
-    "each process: the GPU's device busy percent in its samples and over the window (the whole GPU's, our server's "
-    "work included: context, not the process's own GPU time).")
+    "process is listed with the result. A measurement window's verdict applies it with SAMPLER_GAP_RULE (judge_gaps, "
+    "gap_tolerance: the user's amendment of 2026-12-26, a window with sampler gaps whose only other user's processes "
+    "are such visitors is admissible when its gaps pass the gap limits); any other violation leaves the window void. "
+    "Beside each process: the GPU's device busy percent in its samples and over the window (the whole GPU's, our "
+    "server's work included: context, not the process's own GPU time).")
+
+VISITOR_PRESENCE_KINDS = frozenset({"foreign-appeared", "foreign-vram"})
+NO_COMPUTE_VISITOR_MAX_S = 30.0
 
 
-def no_compute_visitors(meta: dict, samples: list[dict], max_visit_s: float = 30.0) -> dict:
-    """NO_COMPUTE_VISITOR_RULE over one window: each foreign KFD PID-GPU pair with its samples, presence, bounds,
-    largest cu_occupancy and queues, SDMA change and our server's VRAM on that GPU before and after; the window
-    verdict's violations by kind and pid; and the window's verdict under the rule."""
-    verdict = window_verdict(meta, samples)
+def visitor_checks(verdict: dict, samples: list[dict], max_visit_s: float = NO_COMPUTE_VISITOR_MAX_S) -> dict:
+    """NO_COMPUTE_VISITOR_RULE's checks over one window verdict and its samples: each foreign KFD PID-GPU pair with
+    its samples, presence, bounds, largest cu_occupancy and queues, SDMA change, our server's VRAM on that GPU before
+    and after, its violation kinds and its checks ("passes"); the verdict's violations without a PID by kind
+    ("other", sampler gaps left out: SAMPLER_GAP_RULE judges them) and the sampler-gap count; and "allowed": the
+    PIDs every one of whose pairs passes."""
     samples = [_norm_sample(x) for x in samples]
     own = {int(pid) for pid in verdict.get("own", {}).get("kfd_pids", {})}
-    gpu_ids = [int(g) for g in meta["gpu_ids"]]
+    gpu_ids = [int(g) for g in verdict.get("gpus", [])]
     pairs: dict[tuple[int, int], dict] = {}
     for i, sample in enumerate(samples):
         for pid, row in sample["kfd"].items():
@@ -2995,8 +3002,12 @@ def no_compute_visitors(meta: dict, samples: list[dict], max_visit_s: float = 30
 
     kinds_by_pid: dict[str, dict[str, int]] = {}
     other: dict[str, int] = {}
+    gaps = 0
     for viol in verdict.get("violations", []):
-        if viol.get("pid") is None or viol.get("kind") == "sampler-gap":
+        if viol.get("kind") == "sampler-gap":
+            gaps += 1
+            continue
+        if viol.get("pid") is None:
             other[str(viol.get("kind"))] = other.get(str(viol.get("kind")), 0) + 1
             continue
         k = kinds_by_pid.setdefault(str(viol["pid"]), {})
@@ -3017,7 +3028,7 @@ def no_compute_visitors(meta: dict, samples: list[dict], max_visit_s: float = 30
             and not any(k.startswith("foreign-activity") for k in kinds),
             "within_max_s": bound_s <= max_visit_s and before >= 0 and after < len(samples),
             "server_memory_unchanged": sv_before is not None and sv_after is not None and sv_before == sv_after,
-            "only_presence_violations": set(kinds) <= {"foreign-appeared", "foreign-vram"},
+            "only_presence_violations": set(kinds) <= VISITOR_PRESENCE_KINDS,
         }
         visitors.append({
             "gpu": gpu, "pid": pid, "samples": v["samples"],
@@ -3030,12 +3041,27 @@ def no_compute_visitors(meta: dict, samples: list[dict], max_visit_s: float = 30
             "gpu_busy_window_mean": sum(busy_all) / len(busy_all) if busy_all else None,
             "violation_kinds": kinds, "checks": checks, "passes": all(checks.values()),
         })
-    admissible = bool(verdict.get("admissible")) or (
-        bool(visitors) and all(x["passes"] for x in visitors) and not other
-        and set(kinds_by_pid) <= {str(x["pid"]) for x in visitors})
+    failing = {str(x["pid"]) for x in visitors if not x["passes"]}
+    allowed = sorted({str(x["pid"]) for x in visitors} - failing, key=lambda pid: (len(pid), pid))
+    return {"max_visit_s": max_visit_s, "visitors": visitors, "other_violations": other, "sampler_gaps": gaps,
+            "violation_pids": sorted(kinds_by_pid, key=lambda pid: (len(pid), pid)), "allowed": allowed}
+
+
+def no_compute_visitors(meta: dict, samples: list[dict], max_visit_s: float = NO_COMPUTE_VISITOR_MAX_S) -> dict:
+    """NO_COMPUTE_VISITOR_RULE over one window: each foreign KFD PID-GPU pair (visitor_checks), the window verdict's
+    violations by kind and pid, whether ADMISSIBILITY_RULE alone admits it (window_verdict_admissible: no violation
+    at all) and the window's verdict under the rule with SAMPLER_GAP_RULE (``max_visit_s`` the longest visit)."""
+    verdict = window_verdict(meta, samples)
+    res = visitor_checks(verdict, samples, max_visit_s)
+    judged = judge_gaps(dict(verdict), samples, max_visit_s=max_visit_s)
+    samples = [_norm_sample(x) for x in samples]
+    other = dict(res["other_violations"])
+    if res["sampler_gaps"]:
+        other["sampler-gap"] = res["sampler_gaps"]
     return {"rule": NO_COMPUTE_VISITOR_RULE.replace("MAX s", f"{max_visit_s:g} s"), "max_visit_s": max_visit_s,
-            "window_verdict_admissible": bool(verdict.get("admissible")), "other_violations": other,
-            "visitors": visitors, "admissible": admissible,
+            "window_verdict_admissible": not verdict.get("violations"), "other_violations": other,
+            "visitors": res["visitors"], "admissible": bool(judged.get("admissible")),
+            "gap_rule_failed": (judged.get("gap_rule") or {}).get("failed"),
             "start_utc": samples[0].get("utc") if samples else None,
             "end_utc": samples[-1].get("utc") if samples else None, "samples": len(samples)}
 
@@ -3068,12 +3094,15 @@ LOAD_WINDOW_RULE = (
     "only violations are sampler-gap and no other user's process appears in it (no foreign KFD PID in any sample: "
     "none at the start, none appeared, none tolerated as small and brief); not admissible otherwise. A point "
     "(the measurements of one server load) counts when its load window is admissible and every measurement window "
-    "is admissible, or when its load window is tolerable and (1) no other user's process appears in that load "
-    "window or any of its measurement windows, (2) the server's KV pool matches the value expected for its layout, "
-    "TokenSpeed commit and start method (kv_capacity_check: match), and (3) every measurement window is "
-    "admissible; each tolerated gap is listed with the point. Measurement windows are judged by "
-    "ADMISSIBILITY_RULE and SAMPLER_GAP_RULE (window_verdict, gap_tolerance): a measurement window whose only "
-    "violations are sampler gaps is admissible when its gaps pass that rule, and its gaps are listed with the point."
+    "is admissible, or when its load window is tolerable, (1) no other user's process appears in that load "
+    "window or any of its measurement windows (a no-compute visitor a measurement window's verdict allows by "
+    "NO_COMPUTE_VISITOR_RULE excepted, and listed) and (2) every measurement window is admissible: a load window's "
+    "sampler gaps alone never void a point (the user's amendment of 2026-12-26, campaign dsv41-mi355-dep8-catch-up-"
+    "vllm). The server's KV pool against the value expected for its layout, TokenSpeed commit and start method "
+    "(kv_capacity_check) is recorded beside it (required false). Each tolerated gap is listed with the point. "
+    "Measurement windows are judged by ADMISSIBILITY_RULE and SAMPLER_GAP_RULE (window_verdict, gap_tolerance): a "
+    "measurement window whose only violations are sampler gaps and allowed visitors is admissible when it passes "
+    "that rule, and its gaps and visitors are listed with the point."
 )
 
 
@@ -3097,31 +3126,35 @@ def _violation_kinds(verdict: dict) -> dict[str, int]:
 SAMPLER_GAP_MAX_S = 30.0
 SAMPLER_GAP_MAX_FRACTION = 0.01
 SAMPLER_GAP_RULE = (
-    "sampler-gap rule: a host stall does not void a window by itself. A measurement "
-    "window whose only violations are sampler gaps (gaps between consecutive samples over max_gap_s) is admissible "
-    "when (1) no other user's process appears in it at all: none at its start (no foreign or resident KFD PID in "
-    "the pre-window sample) and none in any sample (no KFD PID on a measured GPU that the verdict does not "
-    "attribute to the own process groups); (2) the GPUs' process set (KFD PIDs per measured GPU) and (3) our "
-    "server's memory on each measured GPU (VRAM of the own KFD PIDs, summed per GPU) are the same in the samples "
-    "on both sides of every gap; (4) no single gap exceeds "
-    f"{SAMPLER_GAP_MAX_S:g} s; and (5) all gaps together are under {SAMPLER_GAP_MAX_FRACTION * 100:g} % of the "
-    "window (first to last sample). Each gap is listed with its start, end, length and both sides' process set "
-    "and own memory per GPU. A condition that cannot be checked (2 and 3 need the window's samples) fails. A "
-    "window failing any condition is void."
+    "sampler-gap rule, as the user amended the void rule on 2026-12-26 (campaign dsv41-mi355-dep8-catch-up-vllm: "
+    "only other users' processes void a window): a host stall does not void a window by itself. A measurement "
+    "window whose only violations are sampler gaps (gaps between consecutive samples over max_gap_s) and the "
+    "presence of no-compute visitors (NO_COMPUTE_VISITOR_RULE: another user's process that holds GPU memory, does no "
+    "compute, lasts at most 30 s and leaves our server's memory on its GPU unchanged; listed) is admissible "
+    "when (1) no other user's process appears in it but such visitors: none at its start (no foreign or resident "
+    "KFD PID in the pre-window sample) and none in any sample (no KFD PID on a measured GPU that the verdict does "
+    "not attribute to the own process groups, a visitor passing NO_COMPUTE_VISITOR_RULE excepted); (2) no single gap "
+    f"exceeds {SAMPLER_GAP_MAX_S:g} s; and (3) all gaps together are under {SAMPLER_GAP_MAX_FRACTION * 100:g} % of the "
+    "window (first to last sample), whatever our own server's processes or memory did across a gap: the GPUs' "
+    "process set (KFD PIDs per measured GPU) and our server's memory on each measured GPU (VRAM of the own KFD PIDs, "
+    "summed per GPU) on both sides of every gap are recorded (process_set_across_gaps, own_memory_across_gaps), not "
+    "required (a foreign PID on either side of a gap is in a sample, so condition 1 judges it). Each gap is listed "
+    "with its start, end, length and both sides' process set and own memory per GPU, each visitor with its checks. "
+    "A visitor cannot be checked without the window's samples (no visitor is allowed then). A window failing any "
+    "condition is void. A load window's sampler gaps never void a point (LOAD_WINDOW_RULE)."
 )
 
 
 def sampler_gap_rule(own_vram_growth_mib: float = 0.0) -> str:
     """SAMPLER_GAP_RULE as applied: unchanged at the default; with ``own_vram_growth_mib`` above 0 (rejudge
-    --own-vram-growth-mib, an explicit option) condition (3)'s tolerance is stated after it."""
+    --own-vram-growth-mib, an explicit option kept for the records that used it) the growth it names is listed;
+    since the amendment of 2026-12-26 it no longer decides anything (our server's memory across a gap is recorded,
+    not required)."""
     if not own_vram_growth_mib:
         return SAMPLER_GAP_RULE
     return (
-        SAMPLER_GAP_RULE + f" Option own_vram_growth_mib={own_vram_growth_mib:g}: condition (3) also holds across a gap "
-        "where, on every measured GPU, our server's VRAM after it is at least the VRAM before it and at most "
-        f"{own_vram_growth_mib:g} MiB more (our own allocator growing; another process cannot add to our VRAM, and "
-        "its memory pressure can only evict ours, a decrease, which still fails); the process-set and foreign-PID "
-        "conditions are unchanged."
+        SAMPLER_GAP_RULE + f" Option own_vram_growth_mib={own_vram_growth_mib:g}: our server's VRAM growth of at most "
+        f"{own_vram_growth_mib:g} MiB per measured GPU across a gap is listed as tolerated_growth (recorded only)."
     )
 
 
@@ -3129,17 +3162,29 @@ def _gap_violations(verdict: dict) -> list[dict]:
     return [v for v in verdict.get("violations", []) if v.get("kind") == "sampler-gap"]
 
 
-def judge_gaps(verdict: dict, samples: list[dict] | None, own_vram_growth_mib: float = 0.0) -> dict:
+def judge_gaps(verdict: dict, samples: list[dict] | None, own_vram_growth_mib: float = 0.0,
+               max_visit_s: float = NO_COMPUTE_VISITOR_MAX_S) -> dict:
     """A window verdict's admissibility from its violations, in place: admissible when it has none, or, in a
-    measurement window with sampler gaps, when SAMPLER_GAP_RULE tolerates them (gap_tolerance, recorded as
-    gap_rule; ``own_vram_growth_mib``: sampler_gap_rule's option, default 0, none). The one place the rule decides
-    a window: window_verdict, span_verdict and rejudge_window."""
+    measurement window with sampler gaps or another user's process in it, when SAMPLER_GAP_RULE tolerates them
+    (gap_tolerance with NO_COMPUTE_VISITOR_RULE, ``max_visit_s`` the longest visit; recorded as gap_rule;
+    ``own_vram_growth_mib``: sampler_gap_rule's option, recorded only). The one place the rule decides a window:
+    window_verdict, span_verdict and rejudge_window. A load window keeps LOAD_WINDOW_RULE (load_window_judgement)."""
     verdict.pop("gap_rule", None)
     verdict["admissible"] = not verdict.get("violations")
-    if not verdict.get("load_window") and _gap_violations(verdict):
-        verdict["gap_rule"] = gap_tolerance(verdict, samples, own_vram_growth_mib)
+    if not verdict.get("load_window") and verdict.get("violations") and (
+            _gap_violations(verdict) or _visitor_candidate(verdict)):
+        verdict["gap_rule"] = gap_tolerance(verdict, samples, own_vram_growth_mib, max_visit_s)
         verdict["admissible"] = verdict["gap_rule"]["tolerated"]
     return verdict
+
+
+def _visitor_candidate(verdict: dict) -> bool:
+    """Every violation of the verdict is a sampler gap or a PID's presence (VISITOR_PRESENCE_KINDS): only then can
+    NO_COMPUTE_VISITOR_RULE admit a window without gaps, so only then is it computed."""
+    violations = verdict.get("violations") or []
+    return bool(violations) and all(
+        v.get("kind") == "sampler-gap" or (v.get("pid") is not None and v.get("kind") in VISITOR_PRESENCE_KINDS)
+        for v in violations)
 
 
 def _gap_side(sample: dict, own: set[int], gpu_ids: list[int]) -> dict:
@@ -3208,17 +3253,20 @@ def _samples_foreign_pids(verdict: dict, samples: list[dict]) -> list[str]:
     )
 
 
-def gap_tolerance(verdict: dict | None, samples: list[dict] | None = None, own_vram_growth_mib: float = 0.0) -> dict:
-    """SAMPLER_GAP_RULE on one window verdict (and its samples, which conditions 2 and 3 need): each condition's
-    outcome (ok true/false; false with "unchecked" when the samples are not given), the gaps (tolerated_gaps)
-    and ``tolerated``: the verdict has sampler gaps, they are its only violations and every condition holds.
-    The load-window rule (load_window_judgement) reads the same conditions. ``own_vram_growth_mib`` above 0
-    (sampler_gap_rule's option; default 0: equal VRAM required) lets condition 3 hold where our server's VRAM
-    grew by at most that many MiB on each measured GPU across a gap and fell on none; the rule text, the limit and
-    each tolerated growth (bytes per GPU) are recorded."""
+def gap_tolerance(verdict: dict | None, samples: list[dict] | None = None, own_vram_growth_mib: float = 0.0,
+                  max_visit_s: float = NO_COMPUTE_VISITOR_MAX_S, visitors: bool | None = None) -> dict:
+    """SAMPLER_GAP_RULE on one window verdict (and its samples, which the visitor checks and the across-gap records
+    need): each condition's outcome (ok true/false), the gaps (tolerated_gaps), the visitors (visitor_checks; only
+    with samples, in a measurement window: ``visitors`` None) and ``tolerated``: every violation is a sampler gap or
+    an allowed visitor's presence and every condition holds. process_set_across_gaps and own_memory_across_gaps are
+    recorded (required false, ok true; "unchecked" without samples): the user's amendment of 2026-12-26 admits a
+    window whatever our own server did across a gap. The load-window rule (load_window_judgement) reads the same
+    conditions without visitors. ``own_vram_growth_mib`` above 0 lists each growth up to that many MiB (recorded)."""
     if verdict is None:
         return {"rule": SAMPLER_GAP_RULE, "tolerated": False, "gaps": [], "conditions": {},
                 "failed": ["no-verdict"]}
+    if visitors is None:
+        visitors = not verdict.get("load_window")
     kinds = _violation_kinds(verdict)
     gaps = tolerated_gaps(verdict, samples)
     start = [str(pid) for pid in verdict.get("foreign_at_start", [])]
@@ -3227,6 +3275,9 @@ def gap_tolerance(verdict: dict | None, samples: list[dict] | None = None, own_v
     if samples:
         foreign = sorted(set(foreign) | set(_samples_foreign_pids(verdict, samples)),
                          key=lambda pid: (len(pid), pid))
+    checked = visitor_checks(verdict, samples, max_visit_s) if visitors and samples else None
+    allowed = set(checked["allowed"]) if checked else set()
+    not_allowed = [pid for pid in foreign if pid not in allowed]
     sided = [g for g in gaps if "before" in g]
     unchecked = len(sided) < len(gaps)
     changed_set = [g["start_utc"] for g in sided if g["before"]["processes"] != g["after"]["processes"]]
@@ -3241,7 +3292,7 @@ def gap_tolerance(verdict: dict | None, samples: list[dict] | None = None, own_v
             0 <= delta <= growth_limit for delta in own_growth(gap).values())
 
     vram_moved = [g for g in sided if g["before"]["own_vram"] != g["after"]["own_vram"]]
-    changed_vram = [g["start_utc"] for g in vram_moved if not growth_ok(g)]
+    changed_vram = [g["start_utc"] for g in vram_moved]
     grown = [{"start_utc": g["start_utc"], "growth_bytes": own_growth(g)} for g in vram_moved if growth_ok(g)]
     lengths = [g["gap_s"] for g in gaps]
     window = verdict.get("window") or {}
@@ -3257,19 +3308,27 @@ def gap_tolerance(verdict: dict | None, samples: list[dict] | None = None, own_v
 
     def across(changed: list, what: str) -> dict:
         if unchecked:
-            return {"ok": False, "unchecked": True,
-                    "reason": f"{what} across a gap cannot be checked: the window's samples are not given"}
-        return {"ok": not changed, "unchecked": False, "changed_at": changed,
-                "reason": f"{what} the same on both sides of every gap" if not changed
-                else f"{what} changed across the gap(s) starting " + ", ".join(changed)}
+            return {"ok": True, "required": False, "unchecked": True,
+                    "reason": f"{what} across a gap not recorded: the window's samples are not given (recorded "
+                    "only, not required)"}
+        return {"ok": True, "required": False, "unchecked": False, "changed_at": changed,
+                "reason": (f"{what} the same on both sides of every gap" if not changed
+                           else f"{what} changed across the gap(s) starting " + ", ".join(changed))
+                + " (recorded only, not required: only other users' processes void a window)"}
 
+    others = sorted(set(kinds) - {"sampler-gap"})
+    stray = [v for v in verdict.get("violations", []) if v.get("kind") != "sampler-gap"
+             and not (v.get("pid") is not None and str(v["pid"]) in allowed and v.get("kind") in VISITOR_PRESENCE_KINDS)]
+    stray_kinds = sorted({str(v.get("kind")) for v in stray})
     conditions = {
         "only_sampler_gaps": {
-            "ok": bool(gaps) and set(kinds) == {"sampler-gap"},
+            "ok": bool(gaps or allowed) and not stray,
             "kinds": kinds,
-            "reason": "the only violations are sampler gaps" if gaps and set(kinds) == {"sampler-gap"}
-            else ("no sampler gap" if not gaps else "violations other than sampler-gap: "
-                  + ", ".join(sorted(set(kinds) - {"sampler-gap"}))),
+            "reason": ("the only violations are sampler gaps" if not others
+                       else "the only violations are " + ("sampler gaps and " if gaps else "")
+                       + "allowed no-compute visitors' presence") if (gaps or allowed) and not stray
+            else ("violations other than sampler-gap" + (" and allowed visitors' presence" if allowed else "")
+                  + ": " + ", ".join(stray_kinds) if stray else "no sampler gap"),
         },
         "no_foreign_at_start": {
             "ok": not start, "pids": start,
@@ -3277,9 +3336,12 @@ def gap_tolerance(verdict: dict | None, samples: list[dict] | None = None, own_v
             else "foreign at start: " + ", ".join(start),
         },
         "no_foreign_in_samples": {
-            "ok": not foreign, "pids": foreign,
-            "reason": "no foreign KFD PID in any sample" if not foreign
-            else "foreign KFD PIDs " + ", ".join(foreign),
+            "ok": not not_allowed, "pids": not_allowed, "allowed_visitors": sorted(allowed, key=lambda p: (len(p), p)),
+            "reason": ("no foreign KFD PID in any sample" if not foreign
+                       else "foreign KFD PIDs only no-compute visitors (NO_COMPUTE_VISITOR_RULE): " + ", ".join(foreign)
+                       if not not_allowed
+                       else "foreign KFD PIDs " + ", ".join(not_allowed)
+                       + (f" (allowed visitors: {', '.join(sorted(allowed))})" if allowed else "")),
         },
         "process_set_across_gaps": across(changed_set, "the KFD process set per measured GPU"),
         "own_memory_across_gaps": across(changed_vram, "our server's VRAM per measured GPU"),
@@ -3289,13 +3351,13 @@ def gap_tolerance(verdict: dict | None, samples: list[dict] | None = None, own_v
             else f"gap(s) over {SAMPLER_GAP_MAX_S:g} s: " + ", ".join(map(str, long_gaps)),
         },
         "gap_fraction": {
-            "ok": fraction is not None and fraction < SAMPLER_GAP_MAX_FRACTION,
+            "ok": not gaps or (fraction is not None and fraction < SAMPLER_GAP_MAX_FRACTION),
             "limit": SAMPLER_GAP_MAX_FRACTION, "gaps_total_s": total,
             "window_s": round(span, 3) if span is not None else None,
             "fraction": round(fraction, 6) if fraction is not None else None,
             "reason": f"gaps total {total} s of a {span:.3f} s window "
             f"({'<' if fraction < SAMPLER_GAP_MAX_FRACTION else '>='} {SAMPLER_GAP_MAX_FRACTION:.0%})"
-            if fraction is not None else "window length unknown",
+            if fraction is not None else ("no sampler gap" if not gaps else "window length unknown"),
         },
     }
     if own_vram_growth_mib:
@@ -3303,13 +3365,13 @@ def gap_tolerance(verdict: dict | None, samples: list[dict] | None = None, own_v
         memory["growth_limit_mib"] = own_vram_growth_mib
         if not memory["unchecked"]:
             memory["tolerated_growth"] = grown
-            if memory["ok"] and grown:
-                memory["reason"] = (f"our server's VRAM per measured GPU the same on both sides of every gap or grown "
-                                    f"by at most {own_vram_growth_mib:g} MiB (own_vram_growth_mib) across the gap(s) "
-                                    "starting " + ", ".join(g["start_utc"] for g in grown))
     failed = [name for name, c in conditions.items() if not c["ok"]]
     out = {"rule": sampler_gap_rule(own_vram_growth_mib), "tolerated": not failed, "gaps": gaps,
            "conditions": conditions, "failed": failed}
+    if checked is not None:
+        out["visitor_rule"] = NO_COMPUTE_VISITOR_RULE.replace("MAX s", f"{max_visit_s:g} s")
+        out["visitors"] = checked["visitors"]
+        out["allowed_visitors"] = checked["allowed"]
     if own_vram_growth_mib:
         out["own_vram_growth_mib"] = own_vram_growth_mib
     return out
@@ -3555,10 +3617,15 @@ def point_verdict(
     load = load_window_judgement(load_verdict, load_samples)
     measured = {}
     for name, verdict in measurement_verdicts.items():
+        # NO_COMPUTE_VISITOR_RULE: visitors an admissible measurement window's verdict allows are not foreign here
+        allowed = set((verdict or {}).get("gap_rule", {}).get("allowed_visitors", [])) if (
+            verdict and verdict.get("admissible")) else set()
         measured[name] = {
             "admissible": bool(verdict and verdict.get("admissible")),
             "kinds": _violation_kinds(verdict) if verdict else {"missing-verdict": 1},
-            "foreign_pids": window_foreign_pids(verdict) if verdict else [],
+            "foreign_pids": [pid for pid in window_foreign_pids(verdict) if pid not in allowed]
+            if verdict else [],
+            "allowed_visitors": sorted(allowed, key=lambda pid: (len(pid), pid)),
             "window": (verdict or {}).get("window"),
             "tolerated_gaps": (verdict or {}).get("gap_rule", {}).get("gaps", [])
             if verdict and verdict.get("admissible")
@@ -3573,13 +3640,17 @@ def point_verdict(
         "no_foreign_process": {
             "ok": no_foreign,
             "foreign_pids": foreign,
-            "reason": "no foreign PID in the load window or any measurement window"
+            "allowed_visitors": {name: m["allowed_visitors"] for name, m in measured.items() if m["allowed_visitors"]},
+            "reason": ("no foreign PID in the load window or any measurement window"
+                       + "".join(f"; {name}: no-compute visitors {', '.join(m['allowed_visitors'])} allowed "
+                                 "(NO_COMPUTE_VISITOR_RULE)" for name, m in measured.items() if m["allowed_visitors"]))
             if no_foreign
             else "foreign PIDs in " + ", ".join(k for k, v in foreign.items() if v),
         },
         "kv_capacity": {
             # KV_REFERENCE_RULE: a reference engine's server without an expected pool is not-applicable, which holds
             "ok": kv.get("status") in ("match", "not-applicable"),
+            "required": False,  # recorded beside the verdict: a load window's gaps alone never void a point
             "status": kv.get("status"),
             "reason": kv.get("reason")
             or f"{kv.get('kv_pool_gib_min_rank')} GiB vs expected {kv.get('expected_gib')} "
@@ -3601,11 +3672,12 @@ def point_verdict(
     if load["status"] == "admissible":
         admissible, basis = windows_ok, "load window admissible"
     elif load["status"] == "tolerable":
-        admissible = all(c["ok"] for c in conditions.values())
+        required = [k for k, c in conditions.items() if c.get("required", True)]
+        admissible = all(conditions[k]["ok"] for k in required)
         basis = "load window tolerable (sampler gaps only): conditions " + (
             "hold"
             if admissible
-            else "fail: " + ", ".join(k for k, c in conditions.items() if not c["ok"])
+            else "fail: " + ", ".join(k for k in required if not conditions[k]["ok"])
         )
     else:
         admissible, basis = False, f"load window not admissible ({load['reason']})"
@@ -4226,10 +4298,9 @@ def _rejudge_main(argv: list[str]) -> int:
                         "(e.g. placement for a point recorded with drm-vram whose own workers DRM VRAM cannot "
                         "match); recorded as rejudged.attribution and the result's attribution and load_window")
     parser.add_argument("--own-vram-growth-mib", type=float, default=0.0, metavar="MIB",
-                        help="judge the measurement windows' sampler gaps with the rule's explicit option "
-                        "(sampler_gap_rule): condition (3) also holds where our server's VRAM grew by at most MIB "
-                        "on each measured GPU across a gap and fell on none (default 0: the same VRAM on both "
-                        "sides, the rule as recorded); recorded in each window's gap_rule and rejudged")
+                        help="list our server's VRAM growth of at most MIB per measured GPU across each gap "
+                        "(sampler_gap_rule's option, recorded in each window's gap_rule and rejudged; since the "
+                        "amendment of 2026-12-26 our own memory across a gap decides nothing; default 0)")
     args = parser.parse_args(argv)
     if args.own_vram_growth_mib < 0:
         parser.error("--own-vram-growth-mib must be 0 or more")
