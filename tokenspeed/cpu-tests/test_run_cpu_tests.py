@@ -426,6 +426,22 @@ def test_log_dir_keeps_each_pytests_whole_output(tmp_path):
     assert "AssertionError" in kernel.read_text() and "1 failed" in kernel.read_text()
 
 
+def test_log_dir_keeps_one_log_per_file_under_a_long_switch_set(tmp_path):
+    """r2c-woa-fix: with CPU_TESTS_PER_FILE=1 under a four-switch set, the log names were cut at 200 characters
+    before the part naming the file, and each file's log overwrote the one before."""
+    tree = fake_tree(tmp_path / "tree", packages=True)
+    long_set = " ".join(f"TOKENSPEED_DSV41_A_LONG_SWITCH_NAME_{i}=1" for i in range(6))
+    assert len(long_set) > 200
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_LOG=str(tmp_path / "logs"),
+               CPU_TESTS_PER_FILE="1",
+               CPU_TESTS_ONLY="test/runtime/test_gluon_petit_backend.py test/runtime/test_deepseek_v4_config.py")
+    r = subprocess.run([str(RUN), str(tree), long_set], capture_output=True, text=True, env=env, cwd=tree)
+    assert r.returncode == 0, r.stdout + r.stderr
+    logs = sorted((tmp_path / "logs").iterdir())
+    assert len(logs) == 2, logs
+    assert all(len(p.name) <= 200 + len(".log") for p in logs)
+
+
 # TokenSpeed's ServerArgs memory query (python/tokenspeed/runtime/utils/common.py) and its from-import, and a test
 # that, like test_deepseek_v4_config.py's ServerArgs cases and test_cuda_stream.py's staged-branch cases, asks the
 # device for its memory and whether a graph capture is underway
