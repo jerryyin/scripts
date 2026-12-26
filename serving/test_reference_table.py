@@ -663,6 +663,28 @@ class KeepPointEmitRecord(unittest.TestCase):
                 self.assertEqual((root / "traced" / file).read_text(), text)
                 self.assertIn(f"./{file}", sums)
 
+    def test_the_gateway_snapshots_are_kept_when_the_run_has_them(self):
+        """server-job.sh's gateway /metrics snapshots (RUN/gateway/metrics-<UTC>.txt) are kept as DEST/gateway/ and
+        summed, other files there left out; a run without them keeps what it kept before."""
+        with scratch() as root:
+            run, rec = self.complete_run(root)
+            plain = self.keep(str(run), str(rec), "agentic-c64", str(root / "plain"))
+            self.assertNotIn("gateway", plain.stderr)
+            self.assertFalse((root / "plain" / "gateway").exists())
+            (run / "gateway").mkdir()
+            files = {f"metrics-20261226T0{m}0000Z.txt": f'smg_worker_requests_total{{worker="grpc://h:1@0"}} {m}\n'
+                     for m in (7, 8)}
+            for file, text in files.items():
+                (run / "gateway" / file).write_text(text)
+            (run / "gateway" / ".metrics-20261226T090000Z.part").write_text("partial\n")
+            self.keep(str(run), str(rec), "agentic-c64", str(root / "gw"))
+            sums = (root / "gw" / "SHA256SUMS").read_text()
+            self.assertEqual(sorted(p.name for p in (root / "gw" / "gateway").iterdir()), sorted(files))
+            self.assertEqual(len(sums.splitlines()), len((root / "plain" / "SHA256SUMS").read_text().splitlines()) + 2)
+            for file, text in files.items():
+                self.assertEqual((root / "gw" / "gateway" / file).read_text(), text)
+                self.assertIn(f"./gateway/{file}", sums)
+
     def test_the_smoke_completion_and_routing_counters_are_kept_when_the_run_has_them(self):
         """smoke/smoke.json (the smoke client's completion) and routing.txt (a routing probe client step) are kept
         under the same names and summed, so a start check can re-judge the kept point; a run without them keeps

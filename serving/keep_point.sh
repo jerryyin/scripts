@@ -36,6 +36,9 @@
 #                                                    the gateway's routing counters (a routing_probe.sh client
 #                                                    step), when the run has them: a start check re-judges the
 #                                                    kept point from them (check_start.py reads both)
+#   DEST/gateway/metrics-<UTC>.txt                   the gateway's /metrics snapshots (serving/server-job.sh
+#                                                    SERVER_JOB_GATEWAY_METRICS_EVERY), when the run has them:
+#                                                    tokenspeed/serving/batch_log.py gateway-workers DEST/gateway
 #   DEST/load-window/{verdict,window}.json           load-window admission verdict, and its samples
 #                                                    as samples.jsonl.gz (gzip -n)
 #   DEST/snapshot-<name>/{verdict,window}.json       each snapshot client's gpu_admission.py window (an hour's
@@ -238,6 +241,9 @@ done
 # the start's smoke completion and routing counters, which a start check reads: only a run with those clients has them
 [ ! -f "$run/smoke/smoke.json" ] || { mkdir -p "$dest/smoke" && cp -p "$run/smoke/smoke.json" "$dest/smoke/"; }
 [ ! -f "$run/routing.txt" ] || cp -p "$run/routing.txt" "$dest/"
+# the gateway's /metrics snapshots (server-job.sh SERVER_JOB_GATEWAY_METRICS_EVERY; batch_log.py gateway-workers reads
+# DEST/gateway): only a TokenSpeed job's run has them
+if compgen -G "$run/gateway/metrics-*.txt" > /dev/null; then mkdir -p "$dest/gateway" && cp -p "$run"/gateway/metrics-*.txt "$dest/gateway/"; fi
 for f in verdict.json window.json; do copy "$run/load-window/$f" "$dest/load-window"; done
 keep_samples() {  # keep_samples SRC_DIR DEST_DIR: the window's samples.jsonl gzipped, when present
   if [ -f "$1/samples.jsonl" ]; then
