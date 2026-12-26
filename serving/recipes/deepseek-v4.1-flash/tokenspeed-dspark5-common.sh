@@ -188,12 +188,14 @@
 #                          when at least FLOOR rounds and MS of the DP group's time have passed since the last prefill
 #                          round, so the windows come at an even spacing instead of a spread one (candidate S5 of
 #                          dsv41-mi355-dep8-catch-up-vllm, request r2-s5; batch_log.py itl-budget --hold-replay
-#                          LABEL=MS@FLOOR replays it). MS a decimal > 0, FLOOR a whole number > 0. Refused without
-#                          attention DP (--data-parallel-size > 1) and with a --disaggregation-mode other than null
-#                          (the server refuses it in both cases); it neither needs nor excludes the count gate
-#                          (RECIPE_PREFILL_ATTEMPT_INTERVAL) or RECIPE_PREFILL_CHUNK_BALANCE. Its flag follows the
-#                          gate's flags and --prefill-chunk-balance; named prefill_hold_ms=VALUE after the gate's items
-#                          and prefill_chunk_balance
+#                          LABEL=MS@FLOOR replays it). MS a decimal >= 0, FLOOR a whole number > 0 (the server's
+#                          default 1). Like RECIPE_PREFILL_CHUNK_BALANCE it needs the gate (RECIPE_PREFILL_ATTEMPT_INTERVAL
+#                          and RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL turn it on; with the hold their values no longer time a
+#                          window) and is refused without attention DP (--data-parallel-size > 1) and with a
+#                          --disaggregation-mode other than null, as the server refuses it (TokenSpeed 6806fcab,
+#                          ServerArgs.prefill_hold_setting). Its flag follows the gate's flags and
+#                          --prefill-chunk-balance; named prefill_hold_ms=VALUE after the gate's items and
+#                          prefill_chunk_balance
 #   RECIPE_SHORT_PREFILL_FIRST off (default) | on -> --enable-short-prefill-first (store_true,
 #                          default False): new prompts with less uncached work first, with
 #                          oldest-request starvation protection
@@ -1060,10 +1062,12 @@ recipe_apply_scheduler_variant() {
   local hold="${RECIPE_PREFILL_HOLD_MS:-default}"
   if [[ "${hold}" != default ]]; then
     [[ "${hold}" =~ ^([0-9]+(\.[0-9]+)?)(@([0-9]+))?$ ]] &&
-      awk -v ms="${BASH_REMATCH[1]}" -v floor="${BASH_REMATCH[4]:-1}" 'BEGIN { exit !(ms + 0 > 0 && floor + 0 >= 1) }' ||
-      recipe_die "RECIPE_PREFILL_HOLD_MS=${hold}: expected 'default', MS or MS@FLOOR (MS a decimal > 0, FLOOR a whole number > 0)"
+      awk -v floor="${BASH_REMATCH[4]:-1}" 'BEGIN { exit !(floor + 0 >= 1) }' ||
+      recipe_die "RECIPE_PREFILL_HOLD_MS=${hold}: expected 'default', MS or MS@FLOOR (MS a decimal >= 0, FLOOR a whole number > 0)"
     (($(recipe_dp_size) > 1)) ||
       recipe_die "RECIPE_PREFILL_HOLD_MS=${hold}: the prefill hold is the attention-DP prefill gate's; this layout has no --data-parallel-size > 1 (the server refuses --prefill-hold-ms without attention DP)"
+    [[ "${attempt}" != default ]] ||
+      recipe_die "RECIPE_PREFILL_HOLD_MS=${hold}: needs the prefill gate, RECIPE_PREFILL_ATTEMPT_INTERVAL and RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL (the server refuses --prefill-hold-ms without --prefill-attempt-interval)"
     disagg="$(recipe_get --disaggregation-mode)" || disagg=null
     [[ "${disagg}" == null ]] ||
       recipe_die "RECIPE_PREFILL_HOLD_MS=${hold}: --disaggregation-mode ${disagg}: the server refuses --prefill-hold-ms with disaggregation (the prefill gate is a fused engine's)"
@@ -1109,10 +1113,10 @@ recipe_apply_scheduler_variant() {
       flags+=(--prefill-chunk-balance "${balance}")
       RECIPE_VARIANT_SCHED+=("prefill_chunk_balance=${balance}")
     fi
-  fi
-  if [[ "${hold}" != default ]]; then
-    flags+=(--prefill-hold-ms "${hold}")
-    RECIPE_VARIANT_SCHED+=("prefill_hold_ms=${hold}")
+    if [[ "${hold}" != default ]]; then
+      flags+=(--prefill-hold-ms "${hold}")
+      RECIPE_VARIANT_SCHED+=("prefill_hold_ms=${hold}")
+    fi
   fi
   if [[ "${short}" == on ]]; then
     flags+=(--enable-short-prefill-first)
