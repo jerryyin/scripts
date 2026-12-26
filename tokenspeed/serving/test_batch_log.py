@@ -378,6 +378,24 @@ def test_interval_fit_recovers_round_costs_from_counted_decode_lines() -> None:
     assert f["r2"] > 0.99
 
 
+def test_round_pairing_keeps_the_ranks_in_phase_after_a_lone_line() -> None:
+    """r3-tk-flaky: rank 1 writes a lone line, then both ranks write each round with one timestamp, 4-12 ms apart (the
+    step proxy's fake), under the 20 ms tolerance. The greedy pairing put rank 1's lone line with rank 0's first round
+    and every later round's rank 1 with the next round's rank 0, out of phase to the end; PAIRING_RULE keeps
+    the lone line alone and every round whole. Ranks dispatching a round within a millisecond, rounds longer than the
+    tolerance (TokenSpeed's), pair as before."""
+    line = lambda t, r, kind="Decode", n=0: {"ts": t, "dp_rank": r, "kind": kind, "new_token": n}  # noqa: E731
+    starts = [0.012 + 0.008 * k for k in range(20)]
+    lines = [line(0.0, 1, "Prefill", 44)] + [line(t, r) for t in starts for r in (0, 1)]
+    rounds = batch_log.prefill_round_clusters(lines, 0.02)
+    assert [(ts, sorted(by)) for ts, by, _ in rounds] == [(0.0, [1])] + [(t, [0, 1]) for t in starts]
+    assert all(len({e["ts"] for e in by.values()}) == 1 for _, by, _ in rounds)
+    timed = batch_log.dp_rounds(lines, 0.02, lag=0)
+    assert [round(r["ms"], 6) for r in timed[1:-1]] == [8.0] * 19
+    served = [line(0.05 * k + 0.0004 * r, r, "Mix" if k % 3 else "Decode", 100 * r) for k in range(10) for r in range(4)]
+    assert [sorted(by) for _, by, _ in batch_log.prefill_round_clusters(served, 0.02)] == [[0, 1, 2, 3]] * 10
+
+
 def test_round_sizes_and_gap_envelope() -> None:
     events = batch_log.parse_lines(engine_log(rounds=2000))
     rounds = batch_log.prefill_rounds(events, T - 1, T + 1e6)
