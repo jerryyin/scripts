@@ -450,6 +450,34 @@ class ManageServerPortTest(unittest.TestCase):
             job = (tmp / "job.sh").read_text()
             self.assertIn(f"--kv-table {HERE / 'config/kv-capacity/deepseek-v4.1-flash.json'}", job)
             self.assertIn("--kv-layout agentic-vllm-dep8-c1024", job)
+            self.assertIn(" --kv-engine vllm ", job)  # KV_REFERENCE_RULE: the recipe record's engine
+
+    def test_a_reference_engines_kv_check_without_an_expected_pool_is_not_applicable(self) -> None:
+        """KV_REFERENCE_RULE (dsv41-mi355-dep8-catch-up-vllm r2-tk-fix): run --kv-engine vllm (an emitted reference
+        job's, above) writes a check with no layout as not-applicable (r2-trace's traced vLLM start read
+        no-expected-value, 'layout None not in the kv-capacity table'); without it, or for tokenspeed, as before."""
+        import argparse
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("manage_server_kv_engine", PORT)
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        table = HERE / "config/kv-capacity/deepseek-v4.1-flash.json"
+        with tempfile.TemporaryDirectory() as name:
+            for engine, layout, status in ((None, None, "no-expected-value"), ("tokenspeed", None, "no-expected-value"),
+                                           ("vllm", None, "not-applicable"),
+                                           ("vllm", "agentic-vllm-dep8-ee51a202-c1024", "match")):
+                with self.subTest(engine=engine, layout=layout):
+                    args = argparse.Namespace(command="run", run_dir=Path(name), kv_table=table, kv_layout=layout,
+                                              kv_engine=engine, start_method="unguarded", tokenspeed_source=None,
+                                              tokenspeed_commit="a" * 40, server_env=[])
+                    summary: dict = {}
+                    check = m._kv_capacity(args, summary, {"vllm_extended_kv": [{"gib": 92.8}]})
+                    self.assertEqual(check["status"], status)
+                    stored = json.loads((Path(name) / "kv-capacity-check.json").read_text())
+                    self.assertEqual((stored["status"], summary["kv_capacity"]["status"]), (status, status))
+                    if status == "not-applicable":
+                        self.assertEqual(stored["engine"], "vllm")
+                        self.assertIn("layout None not in the kv-capacity table", stored["reason"])
 
     def test_a_dp8_job_with_pool_neutral_overrides_checks_its_kv_pool_against_the_toolkits_layout(self) -> None:
         """A DP8 chunk-2560 Gluon Petit configuration (its recipe and recipe_env as the toolkit's kv-capacity layout
@@ -481,6 +509,7 @@ class ManageServerPortTest(unittest.TestCase):
             job = (tmp / "job.sh").read_text()
             self.assertIn(f"--kv-table {table_path}", job)
             self.assertIn(f"--kv-layout {layout}", job)
+            self.assertNotIn("--kv-engine", job)  # a TokenSpeed job's KV check is as before (KV_REFERENCE_RULE)
             self.assertIn("--server-env RECIPE_OTLP_TRACES_ENDPOINT=http://127.0.0.1:32604/v1/traces", job)
             # the job's own rendezvous in its port block replaces the derived server port - 90
             done = subprocess.run(base + ["--recipe-env", "RECIPE_DIST_INIT_ADDR=127.0.0.1:32610"], env=env, text=True,
