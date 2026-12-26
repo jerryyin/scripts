@@ -383,5 +383,58 @@ class RustToolchainTest(unittest.TestCase):
             self.assertEqual(fn.calls(root)[-1], "rustup-init -y --profile minimal --default-toolchain 1.101.0 --no-modify-path")
 
 
+class CompileOnlyTest(unittest.TestCase):
+    """INSTALL_COMPILE_ONLY=DIR (r2-s1 checked a scheduler and engine change this way while an hour measured): the two
+    compiled packages built as wheels into DIR -- the scheduler with build isolation, the engine without, as
+    engine_cache.py builds it -- after the engine's build requirements are found installed; nothing installed, no
+    stamp, no rustup under $HOME. pip and cargo are stand-ins."""
+
+    def compile(self, root: Path, engine_requires: str, pip_ok: bool = True) -> subprocess.CompletedProcess:
+        checkout = fake_checkout(root)
+        (checkout / "tokenspeed-engine" / "pyproject.toml").write_text(
+            f'[build-system]\nrequires = [{engine_requires}]\n[project]\nname = "e"\ndependencies = []\n')
+        env = {**stub_environment(root, checkout), "INSTALL_COMPILE_ONLY": str(root / "wheels"),
+               "INSTALL_RUST_TOOLCHAIN": "1.101.0"}
+        if pip_ok:
+            env["PIP_INSTALLS_OK"] = "1"
+        (root / "stub-bin" / "cargo").write_text('#!/bin/bash\necho "cargo $* RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-}" >> "$CALLS"\n')
+        return subprocess.run(["bash", str(HERE / "install.sh"), str(checkout)], env=env, text=True,
+                              capture_output=True)
+
+    def calls(self, root: Path) -> list:
+        return (root / "calls").read_text().splitlines() if (root / "calls").exists() else []
+
+    def test_both_packages_compile_into_the_directory_and_nothing_is_installed(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            done = self.compile(root, '"pip"')  # installed wherever this test runs
+            self.assertEqual(done.returncode, 0, done.stderr)
+            wheels = root / "wheels"
+            pip = [c for c in self.calls(root) if c.startswith("python3 -m pip")]
+            self.assertEqual(pip, [f"python3 -m pip wheel --no-deps --wheel-dir {wheels} ./tokenspeed-scheduler",
+                                   f"python3 -m pip wheel --no-deps --no-build-isolation --wheel-dir {wheels} "
+                                   "./tokenspeed-engine"])
+            self.assertIn("cargo --version RUSTUP_TOOLCHAIN=1.101.0", self.calls(root))
+            self.assertIn("compile tokenspeed-scheduler: exit 0\ncompile tokenspeed-engine: exit 0\n", done.stdout)
+            self.assertFalse((root / "purelib" / "tokenspeed-build.json").exists())
+            self.assertFalse([c for c in self.calls(root) if c.startswith(("curl", "rustup"))])
+
+    def test_a_missing_build_requirement_stops_before_any_compile(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            done = self.compile(root, '"pip", "no-such-package-r2-s1>=1"')
+            self.assertEqual(done.returncode, 4, done.stderr)
+            self.assertIn("  no-such-package-r2-s1>=1", done.stderr)
+            self.assertFalse([c for c in self.calls(root) if c.startswith(("python3 -m pip", "cargo"))])
+
+    def test_a_failed_compile_exits_1_after_both_steps(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            done = self.compile(root, '"pip"', pip_ok=False)
+            self.assertEqual(done.returncode, 1, done.stderr)
+            self.assertIn("compile tokenspeed-scheduler: exit 9\ncompile tokenspeed-engine: exit 9\n", done.stdout)
+            self.assertFalse((root / "purelib" / "tokenspeed-build.json").exists())
+
+
 if __name__ == "__main__":
     unittest.main()
