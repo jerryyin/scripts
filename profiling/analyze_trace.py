@@ -35,6 +35,11 @@ grid (an attention launched one workgroup a query row: its time against the rows
 --window START:END keeps only kernels starting START..END s after the rank's
 first kernel; --segment K [--segment-gap S] keeps the K-th stretch of GPU activity separated by
 idle > S s (one client phase of a trace of a whole server run, e.g. -1 for the last request).
+--launch-runs SYMBOL_REGEX=JOIN_REGEX writes launch_runs.csv: per analysed step (--launch-runs-mark REGEX: only steps
+holding a kernel matching it), the runs of launches of one symbol matching SYMBOL_REGEX with the same Y and Z workgroups
+and only kernels matching JOIN_REGEX between them, pooled by symbol, Y, Z and the run's summed X workgroups: one call
+that tiles its rows over several launches (the gfx950 indexer's qtile scorer: X = a tile's rows / 4, Y = its keys / 256,
+a top-k select after each tile) read back as the call's shape.
 --kernel-stats writes kernel_stats.csv: per kernel symbol over the analysed steps of every rank, the ranks, dispatches,
 dispatches per rank-step, total us, the duration distribution per dispatch (mean, p10, p50, p90, max us) and the launch
 geometry (workgroups min/median/max, workgroup size, VGPRs, LDS bytes of its most frequent shape; grid_wg_total the
@@ -186,6 +191,58 @@ def rocprof_geometry(row):
             _int(row, "Scratch_Size", "Private_Segment_Size"))
 
 
+def rocprof_axes(row):
+    """(workgroups in X, Y, Z) of a rocprofv3 kernel-trace row (ceil(grid / workgroup size) per dimension; their
+    product is rocprof_geometry's grid_wg), or () when the row has no geometry."""
+    wg = [_int(row, f"Workgroup_Size_{d}") for d in "XYZ"]
+    gr = [_int(row, f"Grid_Size_{d}") for d in "XYZ"]
+    if None in wg or None in gr:
+        return ()
+    return tuple(-(-g // max(1, w)) for g, w in zip(gr, wg))
+
+
+def axes(k):
+    """A kernel tuple's workgroups per dimension (rocprof_axes), or () for a Chrome trace or a row without them."""
+    return k[6] if len(k) > 6 and k[6] else ()
+
+
+def launch_runs(ks, sym_rx, join_rx):
+    """--launch-runs: the runs of one step's kernels (GPU start order): launches of symbols matching sym_rx with the
+    same symbol and the same Y and Z workgroups, where every kernel between two of them matches join_rx (a call that
+    tiles its rows over several launches, e.g. the gfx950 indexer's qtile scorer with a top-k select after each tile).
+    Returns [(symbol, wg_y, wg_z, x workgroups summed over the run, launches, us)]."""
+    runs, cur = [], None
+    for k in ks:
+        a = axes(k)
+        if sym_rx.search(k[2]) and a:
+            if cur is not None and cur[0] == k[2] and (cur[1], cur[2]) == (a[1], a[2]):
+                cur[3] += a[0]
+                cur[4] += 1
+                cur[5] += k[1]
+            else:
+                if cur is not None:
+                    runs.append(tuple(cur))
+                cur = [k[2], a[1], a[2], a[0], 1, k[1]]
+        elif cur is not None and not (join_rx and join_rx.search(k[2])):
+            runs.append(tuple(cur))
+            cur = None
+    if cur is not None:
+        runs.append(tuple(cur))
+    return runs
+
+
+def write_launch_runs(path, lruns, n_steps):
+    """--launch-runs: launch_runs.csv, one row per (symbol, Y and Z workgroups, X workgroups summed over a run) pooled
+    over every rank's analysed (with --launch-runs-mark: marked) steps: the runs, their launches and time (total us,
+    us a run) and runs a step (n_steps: the steps the runs were taken from), rows by symbol, Y, then X."""
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["kernel", "wg_y", "wg_z", "run_wg_x", "runs", "launches", "us_total", "us_per_run",
+                    "runs_per_step"])
+        for (name, wy, wz, wx), (n, nl, us) in sorted(lruns.items()):
+            w.writerow([name, wy, wz, wx, n, nl, f"{us:.1f}", f"{us / n:.2f}", f"{n / max(1, n_steps):.4f}"])
+
+
 def geom(k):
     """A kernel tuple's launch geometry (rocprof_geometry), or () for a Chrome trace or a row without it."""
     return k[4] if len(k) > 4 and k[4] else ()
@@ -220,7 +277,7 @@ def load_rocprof_csv(path):
             key = "agent" + (row.get("Agent_Id") or row.get("gpu-id") or row.get("Process_Id") or "0")
             s, t = int(s) / 1000.0, int(t) / 1000.0
             ranks[key].append((s, t - s, name, row.get("Queue_Id", 0), rocprof_geometry(row),
-                               _int(row, "Correlation_Id")))
+                               _int(row, "Correlation_Id"), rocprof_axes(row)))
     return {k: (v, []) for k, v in ranks.items()}
 
 
@@ -403,6 +460,14 @@ def main():
                          "of workgroup counts [LO, HI] (inclusive), the launches of every rank pooled, their "
                          "workgroups mean and their duration (mean, p10, p50, p90 us), e.g. a one-workgroup-a-row "
                          "kernel's launches near a row count")
+    ap.add_argument("--launch-runs", metavar="SYMBOL_REGEX=JOIN_REGEX",
+                    help="write launch_runs.csv: per step, the runs of launches of a symbol matching SYMBOL_REGEX with "
+                         "the same Y and Z workgroups and only kernels matching JOIN_REGEX between them (one call "
+                         "tiled over several launches: X workgroups summed over the run), pooled over every rank's "
+                         "analysed steps by symbol, Y, Z and summed X (launch_runs); JOIN_REGEX may be empty")
+    ap.add_argument("--launch-runs-mark", metavar="REGEX",
+                    help="with --launch-runs: take runs only from steps holding a kernel matching REGEX (e.g. "
+                         "prefill-carrying steps)")
     ap.add_argument("--kernel-stats", action="store_true",
                     help="write kernel_stats.csv: per kernel symbol over every rank's analysed steps, dispatches, total, "
                          "duration distribution (mean/p10/p50/p90/max us) and launch geometry")
@@ -465,6 +530,17 @@ def main():
         ap.error("--pass-kind-joint-us needs --pass-kind")
     if (a.stats_context or a.stats_step_mark) and not a.kernel_stats:
         ap.error("--stats-context and --stats-step-mark split --kernel-stats rows: give --kernel-stats too")
+    if a.launch_runs_mark and not a.launch_runs:
+        ap.error("--launch-runs-mark selects --launch-runs steps: give --launch-runs too")
+    lr_rx = lr_join = None
+    if a.launch_runs:
+        sym, sep, join = a.launch_runs.partition("=")
+        if not sep or not sym:
+            ap.error("--launch-runs takes SYMBOL_REGEX=JOIN_REGEX")
+        lr_rx, lr_join = re.compile(sym), (re.compile(join) if join else None)
+    lr_mark = re.compile(a.launch_runs_mark) if a.launch_runs_mark else None
+    lruns = defaultdict(lambda: [0, 0, 0.0])  # --launch-runs: (symbol, wg_y, wg_z, run wg_x) -> runs, launches, us
+    lr_steps = 0
     anchor_rx = re.compile(a.anchor) if a.anchor else None
     layer_rx = re.compile(a.layer_anchor) if a.layer_anchor else None
     context_rx = re.compile(a.stats_context) if a.stats_context else None
@@ -522,6 +598,13 @@ def main():
                 steps = steps[a.skip_steps:-a.skip_steps]
             out = []
             for idx, (t0, ks) in enumerate(steps):
+                if lr_rx and (lr_mark is None or any(lr_mark.search(k[2]) for k in ks)):
+                    lr_steps += 1
+                    for name, wy, wz, wx, nl, us in launch_runs(sorted(ks, key=lambda k: k[0]), lr_rx, lr_join):
+                        e = lruns[(name, wy, wz, wx)]
+                        e[0] += 1
+                        e[1] += nl
+                        e[2] += us
                 keys = stats_keys(ks, context_rx, mark_rx) if a.kernel_stats else None
                 if a.kernel_stats and mark_rx:
                     mark_steps["marked" if any(mark_rx.search(k[2]) for k in ks) else "unmarked"] += 1
@@ -645,6 +728,8 @@ def main():
         if a.geometry_bins:
             write_geometry_bins(os.path.join(a.out, "geometry_bins.csv"), gdur, ranks,
                                 parse_geometry_bins(a.geometry_bins))
+    if lr_rx:
+        write_launch_runs(os.path.join(a.out, "launch_runs.csv"), lruns, lr_steps)
     if a.kernel_stats:
         write_kernel_stats(os.path.join(a.out, "kernel_stats.csv"), kstats, sum(len(per_rank[rk]) for rk in ranks),
                            a.lds, mark_steps if mark_rx else None, suffixed=bool(context_rx or mark_rx))

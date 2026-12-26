@@ -71,7 +71,13 @@ profiling/
   (mean, p10, p50, p90 us), to see how a kernel's time follows its grid (an attention launched one workgroup a
   query row against its rows); with `--geometry-bins NAME=LO-HI,...` also `geometry_bins.csv`: per symbol and
   named bin of workgroup counts (inclusive), every rank's launches pooled (launches, workgroups mean, duration
-  mean, p10, p50, p90), e.g. a one-workgroup-a-row top-k's in-pass time near a bench's row count. `--kernel-stats` writes `kernel_stats.csv`: per kernel symbol over
+  mean, p10, p50, p90), e.g. a one-workgroup-a-row top-k's in-pass time near a bench's row count.
+  `--launch-runs SYMBOL_REGEX=JOIN_REGEX [--launch-runs-mark REGEX]` writes `launch_runs.csv`: per step (only steps
+  holding a `--launch-runs-mark` kernel, e.g. prefill-carrying ones), the runs of launches of one symbol with the same
+  Y and Z workgroups and only `JOIN_REGEX` kernels between them, pooled by symbol, Y, Z and the run's summed X
+  workgroups (runs, launches, total and per-run us, runs a step): one call that tiles its rows over launches read back
+  as the call's shape (the gfx950 DeepSeek V4.1 indexer's qtile scorer: X a tile's rows / 4, Y its keys / 256).
+  `--kernel-stats` writes `kernel_stats.csv`: per kernel symbol over
   every rank's analysed steps, its dispatches (and per rank-step), total time, per-dispatch duration
   distribution (mean, p10, p50, p90, max) and launch geometry (workgroups min/median/max, workgroup size,
   VGPRs, LDS; `grid_wg_total` the workgroups of every dispatch with a geometry and `ns_per_wg` their time per
