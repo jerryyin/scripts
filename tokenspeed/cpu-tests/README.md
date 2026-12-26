@@ -259,9 +259,12 @@ in place whatever `--waves` and `--fp8` say, a tree without it says so and exits
 whose launcher takes no `waves` keyword (the reworked FP8 attention, where the E4M3 rows alone choose the eight-wave
 kernel) `--waves` passes nothing with `--kv-e4m3`, so `--kv-e4m3 --waves --query-rope` compiles the served decode
 there, and `--waves` without `--kv-e4m3` is refused (test `test_dsv41_selected_waves_on_a_tree_that_chooses_by_the_rows`).
-`--out-group32` (with `--waves --fp8` here, or `dsv41_dense_prefill --kv-fp8`) launches with `out_group32`, the
-FP8 wo_a's group-32 E4M3 codes and UE8M0 bytes written in the attention's epilogue (`TOKENSPEED_DSV41_WO_A_FP8`);
-a tree whose launcher lacks it says so and exits; the line adds `out_group32=True` (test `test_dsv41_out_group32_option`).
+`--out-group32` (with `--waves` and `--fp8`, or `--waves --kv-e4m3` on a tree whose E4M3 rows choose the eight-wave
+kernel; or `dsv41_dense_prefill --kv-fp8`) launches with `out_group32`, the FP8 wo_a's group-32 E4M3 codes and UE8M0
+bytes written in the attention's epilogue (`TOKENSPEED_DSV41_WO_A_FP8`); on a launcher that takes main's
+`out_scales` instead, `out` is the E4M3 codes in q's shape [rows, heads, 512] and `out_scales` the uint8 bytes
+[rows, heads x 16]; a tree whose launcher takes neither says so and exits; the line adds `out_group32=True` (tests
+`test_dsv41_out_group32_option`, `test_dsv41_selected_waves_on_a_tree_that_chooses_by_the_rows`).
 `dsv41_dense_prefill` is the gfx950 DeepSeek V4.1 dense-workspace prefill attention
 (`attention/dsv41/dense_prefill.py`; in a tree before upstream #4211, 072033cca, such as the campaign branches, the
 same kernels under the legacy `attention/dsv4/prefill.py` and `sparse_prefill.py` names, `gluon_dsv4_prefill_*`) as
