@@ -189,6 +189,57 @@ def test_idle_tree() -> None:
         assert reported == {str(root / "old"), str(root / "mixed/stale")}, reported
 
 
+def test_idle_tree_delete() -> None:
+    with tempfile.TemporaryDirectory() as tmp:
+        root, state = Path(tmp, "r"), Path(tmp, "state")
+        user = root / "u"
+        make_file(user / "proj/runs/r1/out.json", MB, age_seconds=10 * DAY)
+        make_file(user / "proj/runs/live/out.json", MB, age_seconds=1 * DAY)
+        held = make_file(user / "proj/runs/r2/server.log", MB, age_seconds=10 * DAY)
+        make_file(user / "proj/.cache/blob", MB, age_seconds=10 * DAY)
+        make_file(user / "proj/notes/plan.md", MB, age_seconds=10 * DAY)
+        make_file(root / "idle-user/report.txt", MB, age_seconds=10 * DAY)
+
+        remote = Path(tmp, "remote.git")
+        git("init", "--bare", "-q", str(remote), cwd=Path(tmp))
+        repo = user / "repo"
+        repo.mkdir(parents=True)
+        git("init", "-q", cwd=repo)
+        make_file(repo / "src/kernel.py", MB, content=os.urandom(MB))
+        make_file(repo / ".gitignore", content=b"build/\n")
+        git("add", ".", cwd=repo)
+        git("commit", "-qm", "a", cwd=repo)
+        git("remote", "add", "origin", str(remote), cwd=repo)
+        git("push", "-q", "origin", "HEAD:refs/heads/main", cwd=repo)
+        git("fetch", "-q", "origin", cwd=repo)
+        make_file(repo / "build/lib.so", MB)
+        wt = user / "scratch-a/wt"
+        wt.mkdir(parents=True)
+        git("init", "-q", cwd=wt)
+        make_file(wt / "local.py", MB, content=os.urandom(MB))
+        git("add", ".", cwd=wt)
+        git("commit", "-qm", "local only", cwd=wt)
+        for checkout in (repo, wt):
+            age_tree(checkout, 10 * DAY)
+            git("update-index", "-q", "--refresh", cwd=checkout)
+            age_tree(checkout, 10 * DAY)
+
+        env = dict(os.environ, HOST_CLEANUP_STATE=str(state))
+        command = [str(HERE / "idle-tree.py"), "--days", "7", "--min-gb", "0", "--delete", str(root)]
+        with open(held, "rb"):
+            subprocess.run([*command, "--dry-run"], env=env, capture_output=True, text=True, check=True)
+            assert (user / "proj/runs/r1").exists(), "dry run must not delete"
+            subprocess.run(command, env=env, capture_output=True, text=True, check=True)
+        assert not (user / "proj/runs/r1").exists()
+        assert (user / "proj/runs/live").exists() and (user / "proj/runs/r2").exists()
+        assert not (user / "proj/.cache").exists()
+        assert (user / "proj/notes").exists()
+        assert (root / "idle-user").exists(), "a root's direct children (homes) are never deleted"
+        assert not (repo / "build").exists() and (repo / "src/kernel.py").exists()
+        assert (repo / ".git/logs").exists(), "nothing inside a .git directory is deleted"
+        assert (wt / "local.py").exists(), "a checkout with local-only commits is kept"
+
+
 if __name__ == "__main__":
     for name, test in list(globals().items()):
         if name.startswith("test_") and callable(test):

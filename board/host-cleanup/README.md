@@ -8,12 +8,13 @@ Every tool takes `--dry-run`, which writes the list without deleting. Run them a
 | --- | --- | --- |
 | [home-prune.sh](home-prune.sh) `HOME_DIR` | Reproducible items in one home: Triton kernel-cache entries and comgr files, Triton IR dumps outside caches, build directories, `~/.cache` pip/uv/cargo-target caches, exported image tars (`sgl-<hex>.tar`) and packed environments (`venv-*.tar.zst`), per-run Python installs (`site-*`, `venv*`), and clean, fully pushed git checkouts | 24 h; installs 48 h |
 | [shm-prune.sh](shm-prune.sh) | Top-level `/dev/shm` entries (staged models, shared-memory spill) of at least 1 MB | 6 h |
-| [tmp-prune.sh](tmp-prune.sh) | Top-level `/tmp` entries, except tmux, ssh, systemd and similar session entries | 24 h |
+| [tmp-prune.sh](tmp-prune.sh) | Top-level `/tmp` entries, except tmux, ssh, systemd and similar session entries; with `--root /var/lib/apport/coredump`, old crash dumps | 24 h |
 | [kernel-cache-evict.sh](kernel-cache-evict.sh) `ROOT...` | Single Triton kernel-cache entries and comgr cache files anywhere under the roots | 3 days |
 | [stale-scan.sh](stale-scan.sh) `[ROOT...]` | Reports cache, build, environment and temp directories by idle time; with `--delete` removes those past their category's limit | 3 d kernel caches and temp, 7 d builds and caches, 14 d environments |
 | [vscode-prune.sh](vscode-prune.sh) `[HOME...]` | VS Code and Cursor remote-server versions except the newest and running ones | — |
 | [dedup.sh](dedup.sh) `ROOT...` | Nothing: hard-links byte-identical write-once files of one owner (weights, archives, libraries, code objects, cache entries) to one copy; sparse placeholders are skipped | unchanged for 24 h |
-| [idle-tree.py](idle-tree.py) `ROOT...` | Nothing: reports the topmost directories in which no file was read or written for `--days` (default 30) | — |
+| [idle-tree.py](idle-tree.py) `ROOT...` | Reports the topmost directories in which no file was read or written for `--days` (default 30); with `--delete`, removes those that are reproducible (caches, builds, environments, downloads) or one-off run output (runs, sweeps, jobs, scratch, tmp, outputs, traces, profiles, logs, dry and mock runs, staging), and lists every other idle directory it keeps | given by `--days`; 7 for one-off agent output |
+| [docker-image-prune.sh](docker-image-prune.sh) | Images no container uses that are re-pullable (they carry a registry digest) or dangling (no tag left), and build cache; tagged local builds are kept | stored 7 days ago |
 
 [git-checkout-state.sh](git-checkout-state.sh) decides whether a checkout is reproducible (no uncommitted or untracked changes, HEAD on a remote branch, no stash in a main repository, ignored files only build or cache output). [lib.sh](lib.sh) holds the shared helpers: the idle-time measure, the open-file filter, state directories, locks and deletion.
 
@@ -43,6 +44,7 @@ On the MI355 host the invoking user's crontab runs (the host clock is US Central
 - **Listed size is not disk size.** Test fixtures and placeholders are often sparse (hundreds of GB listed, nothing allocated), and hard-linked copies share one allocation; `du` and `find %b` count blocks, `ls` and `find %s` do not. Linking identical sparse placeholders frees nothing and ties together files a test may fill in place, so `dedup.sh` skips them and reports disk blocks.
 - **`xargs du -sc | tail -1` undercounts**: `xargs` splits long lists across several `du` runs and `tail` keeps only the last subtotal. Sum every line instead.
 - **`xargs` without `-r` runs its command once on empty input**: `du` then measures the current directory. Every delete uses `xargs -r`.
+- **A repository's own metadata looks like run output**: `.git/logs` matches a `logs` pattern and git does not track it. Nothing inside a `.git` directory is deleted or searched.
 - **The `awk 'NR==FNR'` two-file idiom breaks when the first file is empty**: every line of the second file is then read as part of the first. The open-file filter reads its list with `getline` instead.
 - **`fs.protected_regular` blocks root from opening a user's file in `/tmp`** (and the reverse needs write access), which made a root run skip on a user-created lock; locks live in the state directory and are opened read-only.
 
