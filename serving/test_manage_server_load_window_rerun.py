@@ -93,6 +93,27 @@ class LoadWindowRerunTest(unittest.TestCase):
         self.assertEqual(len(runs), 3, runs)
         self.assertEqual(len({re.sub(r"\.attempt-1$", "", name) for name in runs}), 2, runs)
 
+    def test_an_earlier_runs_server_logs_and_their_attempts_are_set_aside(self) -> None:
+        """r3-place's drift-l: a resumed start appended to the earlier start's server.stderr.log, and check_start.py
+        read both starts' KV pools from it."""
+        self.args.stdout_log = self.run_dir / "server.stdout.log"
+        self.args.stderr_log = self.run_dir / "server.stderr.log"
+        self.args.stderr_log.write_text("Cache profile: parents=38334\n")
+        (self.run_dir / "server.stderr.log.attempt-1").write_text("an earlier run's first attempt\n")
+        summary = self.start()
+        self.assertFalse(self.args.stderr_log.exists())
+        moved = summary["server_logs_earlier_run"]["moved"]
+        self.assertEqual(summary["server_logs_earlier_run"]["rule"], self.m.SERVER_LOGS_EARLIER_RUN_RULE)
+        kept = Path(moved[str(self.args.stderr_log)])
+        self.assertRegex(kept.name, r"^server\.stderr\.log\.run-\d{8}T\d{6}Z$")
+        self.assertEqual(kept.read_text(), "Cache profile: parents=38334\n")
+        self.assertEqual(Path(moved[str(self.run_dir / "server.stderr.log.attempt-1")]).name, kept.name + ".attempt-1")
+        self.assertNotIn(str(self.args.stdout_log), moved)  # absent, so nothing to move
+        # the new run's own attempt then sets aside without meeting the earlier run's names
+        self.args.stderr_log.write_text("the new run's first attempt\n")
+        self.assertEqual(self.m._set_aside_attempt(self.args, 1)[str(self.args.stderr_log)],
+                         str(self.run_dir / "server.stderr.log.attempt-1"))
+
     def test_a_first_run_records_nothing(self) -> None:
         summary = self.start()
         self.assertNotIn("load_window_earlier_run", summary)

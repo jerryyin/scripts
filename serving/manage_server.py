@@ -2886,9 +2886,44 @@ def _set_aside_earlier_run(args: argparse.Namespace) -> dict[str, str]:
     return moved
 
 
+SERVER_LOGS_EARLIER_RUN_RULE = (
+    "a run whose server logs (--stdout-log, --stderr-log) already exist, a job run again into the same directory, "
+    "first renames them and their set-aside attempts (<log>.attempt-N) to <log>.run-<UTC>[-N] and "
+    "<log>.run-<UTC>[-N].attempt-N, so the new run's logs hold only its own start: the server appends to its log, and "
+    "a resumed start's check_start.py read both starts' KV pools from one appended server.stderr.log "
+    "(dsv41-mi355-dep8-rebuild-on-main r3-place's drift-l: 38,334 and 38,500 parents); the renames are recorded in "
+    "run.json server_logs_earlier_run"
+)
+
+
+def _set_aside_earlier_logs(args: argparse.Namespace) -> dict[str, str]:
+    """SERVER_LOGS_EARLIER_RUN_RULE: rename an earlier run's server logs and their attempts aside before this run's
+    first start; {old path: new path} (empty when there is none)."""
+    logs = [Path(log) for log in (args.stdout_log, args.stderr_log) if log is not None]
+    found = [(log, path) for log in logs
+             for path in [log, *sorted(log.parent.glob(log.name + ".attempt-*"))] if path.exists()]
+    if not found:
+        return {}
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    suffix, count = f".run-{stamp}", 1
+    while any(other.name.startswith(log.name + suffix) for log in logs for other in log.parent.iterdir()):
+        count += 1
+        suffix = f".run-{stamp}-{count}"
+    moved = {}
+    for log, path in found:
+        target = path.with_name(log.name + suffix + path.name.removeprefix(log.name))
+        path.rename(target)
+        moved[str(path)] = str(target)
+    return moved
+
+
 def _start_with_retries(args: argparse.Namespace, summary: dict, load_window: dict) -> dict:
-    """Start the server up to START_ATTEMPTS times; returns the KV capacity of the kept start. With --load-window,
-    an earlier run's load windows in the run directory are first set aside (LOAD_WINDOW_EARLIER_RUN_RULE)."""
+    """Start the server up to START_ATTEMPTS times; returns the KV capacity of the kept start. An earlier run's server
+    logs are first set aside (SERVER_LOGS_EARLIER_RUN_RULE), and with --load-window its load windows in the run
+    directory (LOAD_WINDOW_EARLIER_RUN_RULE)."""
+    logs = _set_aside_earlier_logs(args)
+    if logs:
+        summary["server_logs_earlier_run"] = {"moved": logs, "rule": SERVER_LOGS_EARLIER_RUN_RULE}
     if args.load_window:
         earlier = _set_aside_earlier_run(args)
         if earlier:
