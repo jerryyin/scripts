@@ -32,6 +32,9 @@ no server, no TokenSpeed import.
 - RECIPE_PREFILL_CHUNK_BALANCE=ALPHA[:KEEP] (with the prefill gate) adds --prefill-chunk-balance VALUE right after the
   gate's flags and prefill_chunk_balance=VALUE right after the gate's items; unset or default, every layout's record
   is byte for byte the same; without the gate, with disaggregation and a bad value are refused.
+- RECIPE_PREFILL_HOLD_MS=MS[@FLOOR] (attention DP) adds --prefill-hold-ms VALUE right after the gate's flags and
+  --prefill-chunk-balance and prefill_hold_ms=VALUE right after their items; unset or default, every layout's record is
+  byte for byte the same; without attention DP, with disaggregation and a bad value are refused.
 - RECIPE_SHORT_PREFILL_AGING (with RECIPE_SHORT_PREFILL_FIRST=on) and RECIPE_PREFILL_INTERVAL_MIN_DECODING (with
   RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS) add their flag and item right after their prerequisite's; unset or default,
   every layout's record is byte for byte the same; without the prerequisite, bypass and a bad value are refused.
@@ -1573,6 +1576,96 @@ class PrefillChunkBalanceVariantTest(unittest.TestCase):
                 else:
                     got = record(print_argv(recipe, env))
                     self.assertIn("--prefill-chunk-balance", got["argv"])
+                    self.assertEqual(got["argv"][got["argv"].index("--disaggregation-mode") + 1], "null")
+
+
+class PrefillHoldVariantTest(unittest.TestCase):
+    """RECIPE_PREFILL_HOLD_MS (the port's own scheduler variant, candidate S5's switch; no amd-tracking needed): unset or
+    default changes no byte of any layout's record; MS or MS@FLOOR on an attention-DP layout adds exactly
+    --prefill-hold-ms VALUE right after the gate's flags and --prefill-chunk-balance (where the gate's flags would be
+    without the gate) and prefill_hold_ms=VALUE right after the gate's and the balance's items, nothing else; without
+    attention DP, with a --disaggregation-mode other than null, and a bad value are refused."""
+
+    GATE = {"RECIPE_PREFILL_ATTEMPT_INTERVAL": "16", "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "16"}
+    DP = ("dp2tp2", "dp4ep4-petit", "dp8ep8-petit")
+
+    def test_unset_or_default_changes_no_byte(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            envs = [{}, {"RECIPE_MIXED_BATCH": "on"}]
+            if layout in self.DP:
+                envs += [self.GATE, {**self.GATE, "RECIPE_PREFILL_CHUNK_BALANCE": "1.3"}]
+            for env in envs:
+                with self.subTest(layout=layout, env=env):
+                    base = print_argv(recipe, env)
+                    got = print_argv(recipe, {**env, "RECIPE_PREFILL_HOLD_MS": "default"})
+                    self.assertEqual((got.returncode, got.stdout, got.stderr),
+                                     (base.returncode, base.stdout, base.stderr))
+
+    def test_a_value_adds_its_flag_and_item_after_the_gate(self) -> None:
+        tail = {"RECIPE_MIXED_BATCH": "on", "RECIPE_SHORT_PREFILL_FIRST": "on", "RECIPE_DECODE_LOG_INTERVAL": "1"}
+        for layout in self.DP:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            for gate in ("none", "gate", "balance"):
+                env = {**tail, **({} if gate == "none" else self.GATE),
+                       **({"RECIPE_PREFILL_CHUNK_BALANCE": "1.3"} if gate == "balance" else {})}
+                base = record(print_argv(recipe, env))
+                if gate == "none":
+                    at = base["argv"].index("--enable-short-prefill-first")
+                    item_after, item = "mixed_batch=on", None
+                else:
+                    after = (["--prefill-chunk-balance", "1.3"] if gate == "balance"
+                             else ["--prefill-any-attempt-interval", "16"])
+                    at = next(i for i in range(len(base["argv"]))
+                              if base["argv"][i:i + len(after)] == after) + len(after)
+                    item_after = "prefill_chunk_balance=1.3" if gate == "balance" else "prefill_any_attempt_interval=16"
+                for value in ("1013.93", "1000@1", "1200@8", "0.5@2"):
+                    with self.subTest(layout=layout, gate=gate, value=value):
+                        got = record(print_argv(recipe, {**env, "RECIPE_PREFILL_HOLD_MS": value}))
+                        self.assertEqual(got["argv"], base["argv"][:at] + ["--prefill-hold-ms", value]
+                                         + base["argv"][at:])
+                        self.assertEqual(got["argv"][at + 2], "--enable-short-prefill-first")
+                        self.assertEqual(got["env"], base["env"])
+                        self.assertEqual(got["variant"], {**base["variant"], "prefill_hold_ms": value})
+                        self.assertEqual(got["variant_id"], base["variant_id"].replace(
+                            item_after, f"{item_after},prefill_hold_ms={value}"))
+                        self.assertEqual({k for k in set(got) | set(base) if got.get(k) != base.get(k)},
+                                         {"argv", "variant", "variant_id"})
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        petit = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        cases = []
+        for value in ("0", "0.0", "0@1", "1000@0", ".5", "1000.", "@1", "1000@", "1000@1.5", "1000@-1", "-5",
+                      "1000@1@2", "1e3", "on", "match"):
+            cases.append(({**self.GATE, "RECIPE_PREFILL_HOLD_MS": value},
+                          f"RECIPE_PREFILL_HOLD_MS={value}: expected 'default', MS or MS@FLOOR"))
+        for env, says in cases:
+            assert_refused(self, petit, env, says)
+        for env in ({}, self.GATE):
+            # no attention DP: refused with the gate's variables set (before the gate's own refusal) and without them
+            assert_refused(self, PORT / "tokenspeed-dspark5-tp2ep1.sh", {**env, "RECIPE_PREFILL_HOLD_MS": "1000"},
+                           "RECIPE_PREFILL_HOLD_MS=1000: the prefill hold is the attention-DP prefill gate's")
+
+    def test_disaggregation_is_refused(self) -> None:
+        """No layout here sets --disaggregation-mode: a layout recipe of this test's own (dp8ep8-petit's with the mode
+        set) shows the refusal, and that null passes."""
+        layout = (PORT / "tokenspeed-dspark5-dp8ep8-petit.sh").read_text()
+        source = 'source "$(dirname "${BASH_SOURCE[0]}")/tokenspeed-dspark5-common.sh"'
+        self.assertIn(source, layout)
+        with tempfile.TemporaryDirectory() as tmp:
+            for mode, says in (("decode", "--disaggregation-mode decode: the server refuses --prefill-hold-ms "
+                                "with disaggregation"), ("null", None)):
+                recipe = Path(tmp) / f"tokenspeed-dspark5-disagg-{mode}.sh"
+                recipe.write_text(layout.replace(source, f'source "{PORT}/tokenspeed-dspark5-common.sh"').replace(
+                    "RECIPE_LAYOUT_PREFILL_CHUNK=1024",
+                    f"recipe_insert_after --ep-size --disaggregation-mode {mode}\nRECIPE_LAYOUT_PREFILL_CHUNK=1024"))
+                env = {"RECIPE_PREFILL_HOLD_MS": "1000@1"}
+                if says:
+                    assert_refused(self, recipe, env, says)
+                    self.assertEqual(print_argv(recipe, {}).returncode, 0)
+                else:
+                    got = record(print_argv(recipe, env))
+                    self.assertIn("--prefill-hold-ms", got["argv"])
                     self.assertEqual(got["argv"][got["argv"].index("--disaggregation-mode") + 1], "null")
 
 
