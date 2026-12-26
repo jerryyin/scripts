@@ -474,7 +474,12 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   frees (Ar, Bcr), in pooled ms, P90 interactivity and total tok/s/GPU (`STEER_RULE` closed loop over the books'
   `--steer-fit`), discounted by the served-to-benchmark range, ranks the candidates by gain on the lower score ratio
   per cost, and judges each `--sum` against even (the reference less twice the larger spread) with its shortfall and
-  the extra decode-only or prompt-carrying ms a round that would close it; tests in `test_batch_log.py`. With `--carried-view`,
+  the extra decode-only or prompt-carrying ms a round that would close it; tests in `test_batch_log.py`. A cadence
+  candidate's `spacing` (`RANK_SPACING_RULE`; `--spacing ID=REPLAY_JSON:LABEL:NODE_H:ENG_D` builds it from an
+  `itl-budget --hold-replay` result's cadence against its count row, with `interval_s` and `ttft_s`) prices a change of
+  the spacing's spread at a mean interval: every prediction's pooled ms x the replay's ms a token ratio, its ITL p90 by
+  the tail band (long gaps x the extend passes' p90 ratio) with the mean band beside it; ranked on Bcr; tests
+  `test_rank_spacing_reproduces_the_replay_and_adds_the_closed_loop`, `test_rank_main_spacing_from_a_replay`. With `--carried-view`,
   `--hold-replay LABEL=MS[@FLOOR]` (repeatable; `--hold-mix-slope US[,US...] --acceptance K [--hold-floor 14] [--hold-cap
   262144]`) replays the recorded Mix intervals under TokenSpeed's prefill-delay gate held in time
   (`--prefill-hold-ms`) against the count gate (`hold_replay`, `HOLD_REPLAY_RULE`, first order: each interval's

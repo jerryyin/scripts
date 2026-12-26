@@ -412,12 +412,15 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            tok/s/GPU (request_times.py STEER_RULE) and P90 interactivity, the reference's model from its rounds, the
            P90 model, the spreads and the gap in each score against the rungs.
        batch_log.py rank --itl ITL_JSON --books BOOKS_JSON --candidates JSON [--served LO,HI] [--sum LABEL=ID,...]...
-                    [--budget 32768] [--hour] [--no-solve] [--out-json PATH]
+                    [--spacing ID=REPLAY_JSON:LABEL:NODE_H:ENG_D]... [--budget 32768] [--hour] [--no-solve]
+                    [--out-json PATH]
            candidate changes as closed-loop predictions (RANK_RULE): each predicted with the prompt-carrying round
            held fixed (A), following its load (B) and following the closed loop's prompt arrival (Bc), in pooled ms,
            P90 interactivity and total tok/s/GPU (STEER_RULE closed loop), discounted by the served-to-benchmark range,
            ranked by gain on the lower score ratio per cost; sums judged against even with the shortfall per score and
-           the extra decode-only or prompt-carrying ms a round that would close it.
+           the extra decode-only or prompt-carrying ms a round that would close it. A cadence candidate's spacing
+           (RANK_SPACING_RULE; --spacing builds it from an itl-budget --hold-replay result) prices a time hold's
+           change of spacing spread at a mean interval from the replay's ms a token and tail-band ITL p90.
        batch_log.py startup LOG [--engine tokenspeed|vllm] [--json]
            what a server's startup log says shapes a step, one row per finding with the log line it came from
            (STARTUP_RULES, STARTUP_RULE): TokenSpeed (read up to its first batch line): the decode-graph batch
@@ -10987,7 +10990,8 @@ RANK_RULE = (
     "candidate marked discount scales its change by each --served ratio (served gain over the single-GPU or step "
     "prediction: d, a x r; b, phi, n_between, interval_s moved r of the way from the run's value). Gain = the lower of "
     "the two score ratios (TokenSpeed over the reference) after less before, at the middle --served ratio, on (Ar), or "
-    "on (Bcr) for a candidate that sets n_between or interval_s (a cadence change cannot hold its prompt tokens); "
+    "on (Bcr) for a candidate that sets n_between, interval_s or spacing (a cadence change cannot hold its prompt "
+    "tokens); "
     "ranked by gain / (node_h + eng_d), each cost as the candidate file gives it (a candidate marked reference is "
     "predicted, not ranked). A --sum combines its candidates' "
     "specs (d, a, ttft_s add; rho_x multiplies; any other key set by one candidate only) and is judged against even: "
@@ -10995,9 +10999,88 @@ RANK_RULE = (
     "least the reference's less twice the larger of the two engines' spreads (the books' spread_by_engine); its "
     "shortfall per score and the extra d (decode-only ms a round) or a (prompt-carrying ms a round) beyond the sum "
     "that would reach even in each score, by bisection on the same model (Ar and Bcr; None when no value in range "
-    "reaches it).")
+    "reaches it). " + "A cadence candidate may carry spacing (RANK_SPACING_RULE): a hold_replay's hold row against its "
+    "count row, the change of the extend passes' spacing at a mean interval the cycle I = N d + M cannot see.")
+
+RANK_SPACING_RULE = (
+    "rank's spacing (a spec key; rank --spacing builds it from an itl-budget --hold-replay result): {count, hold}, "
+    "two cadence rows of one hold_replay (HOLD_REPLAY_RULE: the count gate's and a hold's, each decode_only_between "
+    "N, decode_only_ms_mean, extend_ms_mean, extend_ms_p90, ms_per_token; r, default 1, moves every factor r of the "
+    "way, as a discount does). It carries the replay's first-order change of a spacing spread (a time hold at a "
+    "mean interval the cycle model already has), the balance included, so its candidate sets no phi or n_between: "
+    "every closed_loop_predict prediction's pooled ms (and ITL ratio) x hold / count ms_per_token, and its ITL p90 "
+    "by the band identity with the long-gap share x (N + 1) / (N' + 1) x (count N + 1) / (hold N + 1), the short gaps "
+    "x d' / d x hold / count decode_only_ms_mean, and the long gaps x M' / M x hold / count extend_ms_p90 (the tail "
+    "band: the rounds the p90 requests see, hold_replay_band's itl_p90_ms_tail); P90 interactivity is the tail band's, "
+    "the mean band's (long gaps x M' / M x hold / count extend_ms_mean) is reported beside it. With nothing else in "
+    "the spec, (A) is the replay's own pooled ms and tail-band ITL p90 on this run's band; (B), (Bc), (Ar) and (Bcr) "
+    "add the load, the closed loop's arrivals and its decode rows on top. rank --spacing ID=REPLAY_JSON:LABEL:NODE_H:"
+    "ENG_D adds the candidate {interval_s: this run's extend spacing x hold / count seconds_between mean (the hold "
+    "sets the interval, so B follows the load at it), ttft_s: hold - count prompt_wait_total_s (prompt_wait_s "
+    "without the per-rank queue) + (hold - count extend_ms_mean) / 1000, spacing}.")
 
 RANK_ADDITIVE = ("d", "a", "ttft_s")
+RANK_SPACING_KEYS = ("decode_only_between", "decode_only_ms_mean", "extend_ms_mean", "extend_ms_p90", "ms_per_token")
+
+
+def _spacing_factors(sp):
+    """RANK_SPACING_RULE: a spacing's hold row over its count row, each factor moved r of the way."""
+    c, h, r = sp["count"], sp["hold"], sp.get("r", 1.0)
+    for row, name in ((c, "count"), (h, "hold")):
+        miss = [k for k in RANK_SPACING_KEYS if not row.get(k)]
+        if miss:
+            raise ValueError(f"spacing {name}: missing or zero {', '.join(miss)} (RANK_SPACING_RULE)")
+    mv = lambda x: 1.0 + r * (x - 1.0)  # noqa: E731
+    return {"pooled_x": mv(h["ms_per_token"] / c["ms_per_token"]),
+            "share_x": mv((c["decode_only_between"] + 1) / (h["decode_only_between"] + 1)),
+            "d_x": mv(h["decode_only_ms_mean"] / c["decode_only_ms_mean"]),
+            "tail_x": mv(h["extend_ms_p90"] / c["extend_ms_p90"]),
+            "mean_x": mv(h["extend_ms_mean"] / c["extend_ms_mean"]), "r": r}
+
+
+def _apply_spacing(cp, fx, band):
+    """RANK_SPACING_RULE over one closed_loop_predict result (in place): pooled ms x pooled_x, the band's ITL p90 by
+    the tail band (and the mean band beside it)."""
+    nb, d = cp["baseline"]["N"], cp["baseline"]["d_ms"]
+    for x in cp["predictions"].values():
+        x["itl_ratio"] *= fx["pooled_x"]
+        if x.get("pooled_itl_ms") is not None:
+            x["pooled_itl_ms"] *= fx["pooled_x"]
+        x["spacing"] = fx
+        if band:
+            n1 = (x["N"] + 1) / fx["share_x"] - 1
+            dr, mr = x["d_ms"] / d * fx["d_x"], x["M_ms"] / x["M_base_ms"]
+            x["itl_p90_ms_mean_band"] = band_itl_p90(band, nb, n1, dr, mr * fx["mean_x"])
+            x["p90_interactivity_mean_band"] = 1e3 / x["itl_p90_ms_mean_band"]
+            x["itl_p90_ms"] = band_itl_p90(band, nb, n1, dr, mr * fx["tail_x"])
+            x["p90_interactivity"] = 1e3 / x["itl_p90_ms"]
+            x["p90_interactivity_ratio"] = band["itl_p90_ms"] / x["itl_p90_ms"]
+    return cp
+
+
+def spacing_candidate(itl, replay, label, cid, node_h, eng_d, source=""):
+    """RANK_SPACING_RULE: the candidate rank --spacing adds, from an itl-budget --hold-replay result's cadence LABEL
+    against its count row, over the run itl (its extend spacing)."""
+    hrs = ((replay.get("timeline") or {}).get("summary") or {}).get("carried_view", {}).get("hold_replay") or []
+    found = [(hr["count"], h) for hr in hrs for h in hr.get("holds", []) if h.get("label") == label]
+    if len(found) != 1:
+        raise ValueError(f"--spacing {cid}: {len(found)} hold_replay cadences labelled {label!r} in {source or 'the replay'}")
+    c, h = found[0]
+    wait = "prompt_wait_total_s" if "prompt_wait_total_s" in c and "prompt_wait_total_s" in h else "prompt_wait_s"
+    base = _rank_base(itl["timeline"])
+    spec = {"interval_s": base["interval_s"] * h["seconds_between"]["mean"] / c["seconds_between"]["mean"],
+            "ttft_s": h[wait] - c[wait] + (h["extend_ms_mean"] - c["extend_ms_mean"]) / 1e3,
+            "spacing": {"count": {k: c[k] for k in RANK_SPACING_KEYS}, "hold": {k: h[k] for k in RANK_SPACING_KEYS}}}
+    hold = h.get("hold_ms")
+    return {"id": cid, "name": f"time hold {label} ({'count' if hold is None else f'{hold:.2f} ms'} @ {h.get('floor')})"
+            " replayed (spacing)", "layer": "scheduler", "round_kind": "prompt-carrying cadence", "spec": spec,
+            "discount": False, "node_h": node_h, "eng_d": eng_d,
+            "basis": f"hold_replay {label} of {source}: cadence {h['decode_only_between']:.2f} against "
+                     f"{c['decode_only_between']:.2f}, S' {h['seconds_between']['mean']:.4f} against "
+                     f"{c['seconds_between']['mean']:.4f} s, extend ms mean / p90 {h['extend_ms_mean']:.1f} / "
+                     f"{h['extend_ms_p90']:.1f} against {c['extend_ms_mean']:.1f} / {c['extend_ms_p90']:.1f}, "
+                     f"ms a token {h['ms_per_token']:.4f} against {c['ms_per_token']:.4f}, {wait} {h[wait]:.3f} "
+                     f"against {c[wait]:.3f}"}
 
 
 def _rank_scale(spec, base, r):
@@ -11008,6 +11091,8 @@ def _rank_scale(spec, base, r):
             out[k] = v * r
         elif k == "rho_x":
             out[k] = 1.0 + r * (v - 1.0)
+        elif k == "spacing":
+            out[k] = dict(v, r=r * v.get("r", 1.0))
         elif k in base and base[k] is not None:
             out[k] = base[k] + r * (v - base[k])
         else:
@@ -11036,11 +11121,17 @@ def rank_predict(itl, books, spec, rtm=None, budget=32768, hour=False):
     c0 = rtm.steer_predict(p0, ttft0, fit=fit)
     spec = dict(spec)
     ttft = ttft0 + spec.pop("ttft_s", 0.0)
+    spacing = spec.pop("spacing", None)
+    fx = _spacing_factors(spacing) if spacing else None
+
+    def clp(s):  # closed_loop_predict, with the spacing's factors (RANK_SPACING_RULE) when the spec carries one
+        res = closed_loop_predict(tl, dict(s), band, None, budget, "rank")
+        return _apply_spacing(res, fx, band) if fx else res
     pt0 = c0["requests_per_s"] * c0["terms"]["prompt_tokens"]
     tot_this = books["scores"]["total"][0]["this_total"] if not hour else sb["measured_total"]
     ref_total, ref_p90 = books["scores"]["ref_total"], books["scores"]["p90"]["ref"]
     out = {}
-    cp = closed_loop_predict(tl, dict(spec), band, None, budget, "rank")
+    cp = clp(spec)
     preds = {"A": cp["predictions"]["A"], "B": cp["predictions"]["B"]}
     rx = spec.get("rho_x", 1.0)
     bc = cp["predictions"]["B"]
@@ -11050,7 +11141,7 @@ def rank_predict(itl, books, spec, rtm=None, budget=32768, hour=False):
         if abs(rx2 - rx) < 1e-9:
             break
         rx = rx2
-        bc = closed_loop_predict(tl, dict(spec) | {"rho_x": rx}, band, None, budget, "rank")["predictions"]["B"]
+        bc = clp(dict(spec) | {"rho_x": rx})["predictions"]["B"]
     preds["Bc"] = dict(bc) | {"rho_x": rx}
     # rows feedback (RANK_RULE): decode rows in flight follow the closed loop (Little's law), the decode-only round
     # follows them by the run's decode_by_sum_rows slope
@@ -11070,7 +11161,7 @@ def rank_predict(itl, books, spec, rtm=None, budget=32768, hour=False):
                 break
             dr = dr2
             s2 = dict(spec) | {"d": spec.get("d", 0.0) + dr} | ({"rho_x": rxx} if which == "Bc" else {})
-            x = closed_loop_predict(tl, s2, band, None, budget, "rank")["predictions"]["A" if which == "A" else "B"]
+            x = clp(s2)["predictions"]["A" if which == "A" else "B"]
         return dict(x) | {"rows_d_ms": dr, "rho_x": rxx}
     preds["Ar"] = rows_fb("A")
     preds["Bcr"] = rows_fb("Bc")
@@ -11086,6 +11177,9 @@ def rank_predict(itl, books, spec, rtm=None, budget=32768, hour=False):
                     "total_ratio": tot_this * tr / ref_total, "over_budget": x["over_budget"], "N": x["N"],
                     "M_ms": x["M_ms"], "d_ms": x["d_ms"], "rho_x": x.get("rho_x", 1.0),
                     "rows_d_ms": x.get("rows_d_ms", 0.0)}
+        if fx:
+            out[key].update(spacing=fx, itl_p90_ms_mean_band=x.get("itl_p90_ms_mean_band"),
+                            p90_interactivity_mean_band=x.get("p90_interactivity_mean_band"))
         out[key]["lower_ratio"] = min(out[key]["p90_ratio"], out[key]["total_ratio"])
     out["A"]["bound_change_ms"] = out["A"]["pooled_change_ms"] / (1 - share)
     out["A"]["prompt_share"] = share
@@ -11146,7 +11240,7 @@ def rank(itl, books, cands, served=(0.42, 0.78), sums=(), budget=32768, hour=Fal
         rs = {"mid": mid_r, "lo": lo_r, "hi": hi_r} if c.get("discount") else {"full": 1.0}
         pr = {lab: rank_predict(itl, books, _rank_scale(c["spec"], base, r), rtm, budget, hour) for lab, r in rs.items()}
         key = "mid" if "mid" in pr else "full"
-        on = "Bcr" if set(c["spec"]) & {"n_between", "interval_s"} else "Ar"
+        on = "Bcr" if set(c["spec"]) & {"n_between", "interval_s", "spacing"} else "Ar"
         gain = pr[key][on]["lower_ratio"] - now_lower
         cost = (c.get("node_h") or 0.0) + (c.get("eng_d") or 0.0)
         allp = [x[k] for x in pr.values() for k in ("A", "Ar", "B", "Bc", "Bcr")]
@@ -11229,6 +11323,20 @@ def render_rank(res):
                     if lab in ("mid", "full") else " | | | |")
             cells.insert(1, f"{pr['A']['bound_change_ms']:.3f}")
             out.append(head + f"{lab} {r['served_ratios'][lab]:g} | " + " | ".join(cells) + tail)
+    sp = [r for r in res["rows"] if "spacing" in r["candidate"]["spec"]]
+    if sp:
+        out += ["", "spacing candidates (RANK_SPACING_RULE): P90 by the tail band (above) and by the mean band; the "
+                "replay's factors", "",
+                "| id | served r | P90 tail / mean band: A | Ar | B | Bcr | pooled x | share x | d x | extend p90 x | "
+                "extend mean x |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+        for r in sp:
+            for lab, pr in r["predictions"].items():
+                fx = pr["A"]["spacing"]
+                out.append(f"| {r['candidate']['id']} | {lab} {r['served_ratios'][lab]:g} | "
+                           + " | ".join(f"{f(pr[k]['p90_interactivity'], 2)} / {f(pr[k]['p90_interactivity_mean_band'], 2)}"
+                                        for k in ("A", "Ar", "B", "Bcr"))
+                           + f" | {fx['pooled_x']:.5f} | {fx['share_x']:.5f} | {fx['d_x']:.5f} | {fx['tail_x']:.5f} | "
+                           f"{fx['mean_x']:.5f} |")
     for s in res["sums"]:
         out += ["", f"sum {s['label']} ({', '.join(s['ids'])}):", "",
                 "| served | pred | pooled ms | P90 | total | P90 ratio | total ratio | even P90 / total | shortfall P90 / "
@@ -11253,7 +11361,11 @@ def rank_main(argv):
     ap.add_argument("--books", required=True, help="batch_log.py books --out-json of that run against the reference "
                     "(with --steer-fit)")
     ap.add_argument("--candidates", required=True, help="JSON list of {id, name, spec {d,a,b,phi,n_between,interval_s,"
-                    "rho_x,ttft_s}, discount (bool), node_h, eng_d, and any descriptive keys (layer, round_kind, ...)}")
+                    "rho_x,ttft_s,spacing}, discount (bool), node_h, eng_d, and any descriptive keys (layer, round_kind, "
+                    "...)}")
+    ap.add_argument("--spacing", action="append", default=[], metavar="ID=REPLAY_JSON:LABEL:NODE_H:ENG_D",
+                    help="add a candidate ID priced from an itl-budget --hold-replay --out-json's cadence LABEL against "
+                    "its count row (RANK_SPACING_RULE), at cost NODE_H + ENG_D; repeatable")
     ap.add_argument("--served", default="0.42,0.78", help="served-to-benchmark ratio range LO,HI for discounted "
                     "candidates (default 0.42,0.78)")
     ap.add_argument("--sum", action="append", default=[], metavar="LABEL=ID,ID,...")
@@ -11278,12 +11390,36 @@ def rank_main(argv):
         ap.error(f"--books: no --spread for {', '.join(missing)} (RANK_RULE's even bar needs both engines' spreads)")
     with open(a.candidates) as fh:
         cands = json.load(fh)
+    with open(a.itl) as fh:
+        itl_in = json.load(fh)
+    for x in a.spacing:
+        cid, sep, rest = x.partition("=")
+        parts = rest.rsplit(":", 3)
+        if not sep or not cid or len(parts) != 4 or not all(parts):
+            ap.error(f"--spacing {x!r}: ID=REPLAY_JSON:LABEL:NODE_H:ENG_D")
+        path, label, nh, ed = parts
+        try:
+            nh, ed = float(nh), float(ed)
+        except ValueError:
+            ap.error(f"--spacing {x!r}: NODE_H and ENG_D are numbers")
+        if cid in {c["id"] for c in cands}:
+            ap.error(f"--spacing {x!r}: candidate id {cid} already in --candidates")
+        with open(path) as fh:
+            replay = json.load(fh)
+        try:
+            cands.append(spacing_candidate(itl_in, replay, label, cid, nh, ed, os.path.basename(path)))
+        except ValueError as e:
+            ap.error(str(e))
+    for c in cands:
+        if "spacing" in c["spec"]:
+            try:
+                _spacing_factors(c["spec"]["spacing"])
+            except (ValueError, KeyError, TypeError) as e:
+                ap.error(f"candidate {c['id']}: spacing needs count and hold rows with {', '.join(RANK_SPACING_KEYS)} ({e})")
     known = {c["id"] for c in cands}
     for lab, ids in sums:
         if set(ids) - known:
             ap.error(f"--sum {lab}: unknown ids {sorted(set(ids) - known)}")
-    with open(a.itl) as fh:
-        itl_in = json.load(fh)
     res = rank(itl_in, books_in, cands,
                tuple(float(x) for x in a.served.split(",")), sums, a.budget, a.hour, not a.no_solve)
     print(render_rank(res))
