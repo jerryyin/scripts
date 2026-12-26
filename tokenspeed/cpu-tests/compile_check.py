@@ -284,6 +284,10 @@ With --configs each run also carries its config where the default prints '-': a 
 splits=<SPLIT_K>, and a large-tile row of a tree without _native_launch_config (before TokenSpeed aa21aedf) its
 MXFP8_BLOCK_M x MXFP8_BLOCK_N tile with _mxfp8_num_splits' splits, so two trees' whole selections compare line for
 line. Without --configs the output is unchanged.
+Each run also ends in the MXFP8 launch flags its rows launch with beside main's (LAUNCH_FLAGS_RULE): ' lds-scales'
+and ' scale-chunk=C' on the decode kernel (T1c, T5a), ' desc-walk' and ' quadrant-store' on the 256x256 tile (T5b),
+each only where on (--json: "launch_flags", only when not empty), so rows a region leaves to main print main's line
+and a tree without them prints what it did before; rows with other flags are another run.
 With --outside MODULE:TABLE (OUTSIDE_RULE) each --shape routes only the rows of --rows that TREE's region table
 TABLE (a tokenspeed_kernel.regions RegionTable, imported from MODULE of TREE) leaves to main: its outside_spans
 for the key (the stand-in platform's tag, any model and layout, the shape (N, K)), each span routed on its own,
@@ -597,6 +601,46 @@ def region_outside_spans(ts_src: Path, ref: str, shapes: list[tuple[str, int, in
     return outside_spans(regions, table, shapes, lo, hi, regions.platform_tag())
 
 
+LAUNCH_FLAGS_RULE = (
+    "route's launch flags: the MXFP8 launch options a tree has beside main's and its launcher turns on at a row, each "
+    "printed only where it is on, so a row that launches as main does prints main's line. On the decode kernel "
+    "(gluon_mm_mxfp8_decode_gfx950) lds-scales, the UE8M0 scales staged through LDS (LDS_SCALES, T1c: the launcher's "
+    "B not preshuffled, no SwiGLU, dep8_regions.uses_launch_options(N, K, M) where its decode.py imports dep8_regions, "
+    "and decode._lds_scales for the row's config), and scale-chunk=C, C K tiles of scales a copy (SCALE_CHUNK, T5a: "
+    "decode._scale_chunk, 1 at a _PER_STAGE_SCALE_CONFIGS launch), printed when C > 1. On the 256x256 large tile "
+    "(gluon_mm_mxfp8_gfx950) desc-walk and quadrant-store (T5b: DESC_WALK_ALLOWED and QUADRANT_STORE_ALLOWED as "
+    "mm._large_tile_launch_options(M, N, K) gives them, or as the switches mm.MXFP8_DESC_WALK and "
+    "mm.MXFP8_QUADRANT_STORE set them in a tree without it; DESC_WALK also needs an even K walk, K % MXFP8_K_UNROLL "
+    "== 0). A tree with none of these (main) prints none; the switches are read once, from route's environment")
+
+
+def launch_flags(mm, mm_decode, kernel: str, m: int, n: int, k: int, decode_cfg=None, block=None,
+                 marked: bool = False, a_scales=None, b_scales=None) -> list[str]:
+    """LAUNCH_FLAGS_RULE's flags of one row: mm and mm_decode are the tree's gfx950 mxfp8 mm and decode modules,
+    decode_cfg the decode config of a decode-kernel row, block (BLOCK_M, BLOCK_N) the large tile's."""
+    flags = []
+    if kernel == "gluon_mm_mxfp8_decode_gfx950" and hasattr(mm_decode, "_lds_scales") and decode_cfg is not None:
+        regions = getattr(mm_decode, "dep8_regions", None)
+        gate = regions.uses_launch_options(n, k, m) if hasattr(regions, "uses_launch_options") else True
+        lds = bool(not marked and gate and mm_decode._lds_scales(decode_cfg, k, a_scales, b_scales, 0))
+        chunk = 1
+        if hasattr(mm_decode, "_scale_chunk") and (n, k, tuple(decode_cfg)) not in getattr(
+                mm_decode, "_PER_STAGE_SCALE_CONFIGS", ()):
+            chunk = mm_decode._scale_chunk(decode_cfg, k, lds)
+        flags += ["lds-scales"] if lds else []
+        flags += [f"scale-chunk={chunk}"] if chunk > 1 else []
+    elif kernel == "gluon_mm_mxfp8_gfx950" and block == (256, 256):
+        if hasattr(mm, "_large_tile_launch_options"):
+            options = mm._large_tile_launch_options(m, n, k)
+            walk = options.get("DESC_WALK_ALLOWED", True)
+            quadrant = options.get("QUADRANT_STORE_ALLOWED", True)
+        else:
+            walk, quadrant = getattr(mm, "MXFP8_DESC_WALK", False), getattr(mm, "MXFP8_QUADRANT_STORE", False)
+        flags += ["desc-walk"] if walk and k % getattr(mm, "MXFP8_K_UNROLL", 1) == 0 else []
+        flags += ["quadrant-store"] if quadrant else []
+    return flags
+
+
 def mm_route(ts_src: Path, shapes: list[tuple[str, int, int]], rows: range, b_preshuffled: bool = False,
              configs: bool = False) -> list[dict]:
     """ROUTE_RULE's runs for each (name, N, K) of shapes over rows; b_preshuffled: each weight the tree's load would
@@ -651,6 +695,12 @@ def mm_route(ts_src: Path, shapes: list[tuple[str, int, int]], rows: range, b_pr
             return tuple(choose(m, n, k, False, b_preshuffled=True))
         return tuple(choose(m, n, k, False))
 
+    try:
+        from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode as mm_decode
+    except ImportError:  # a tree without the decode kernel has none of its flags
+        mm_decode = None
+    flagged = hasattr(mm_decode, "_lds_scales") or hasattr(mm, "_large_tile_launch_options") or hasattr(
+        mm, "MXFP8_DESC_WALK")  # LAUNCH_FLAGS_RULE: a tree without them (main) takes none of their calls
     runs = []
     for name, n, k in shapes:
         b, b_s = cpu((n, k), torch.float8_e4m3fn), cpu((n, k // 32), torch.uint8)
@@ -660,28 +710,34 @@ def mm_route(ts_src: Path, shapes: list[tuple[str, int, int]], rows: range, b_pr
         for m in rows:
             a, a_s = cpu((m, k), torch.float8_e4m3fn), cpu((m, k // 32), torch.uint8)
             kernel = selected(a, b, a_s, b_s, m, n, k)
-            tile, splits = "-", None
+            tile, splits, block, dec = "-", None, None, None
             psh = mm.psh_tile_config(m, n, k) if marked and hasattr(mm, "psh_tile_config") else None
             if kernel == "gluon_mm_mxfp8_gfx950" and psh is not None:
                 tile, splits = f"128x256psh-g{psh.group_size_m}-b{psh.num_buffers}", 1
             elif kernel == "gluon_mm_mxfp8_gfx950" and hasattr(mm, "_native_launch_config"):
                 c = mm._native_launch_config(m, n, k)
-                tile, splits = f"{c.block_m}x{c.block_n}", c.splits
-            elif configs and kernel == "gluon_mm_mxfp8_gfx950":
-                tile, splits = f"{mm.MXFP8_BLOCK_M}x{mm.MXFP8_BLOCK_N}", mm._mxfp8_num_splits(m, n, k)
-            elif configs and kernel == "gluon_mm_mxfp8_decode_gfx950":
-                c = decode_config(m, n, k, marked)
-                tile, splits = "dec" + ",".join(map(str, c)), c[6]
+                tile, splits, block = f"{c.block_m}x{c.block_n}", c.splits, (c.block_m, c.block_n)
+            elif kernel == "gluon_mm_mxfp8_gfx950":
+                block = (mm.MXFP8_BLOCK_M, mm.MXFP8_BLOCK_N)
+                if configs:
+                    tile, splits = f"{mm.MXFP8_BLOCK_M}x{mm.MXFP8_BLOCK_N}", mm._mxfp8_num_splits(m, n, k)
+            elif kernel == "gluon_mm_mxfp8_decode_gfx950" and (configs or flagged):
+                dec = decode_config(m, n, k, marked)
+                if configs:
+                    tile, splits = "dec" + ",".join(map(str, dec)), dec[6]
+            flags = (launch_flags(mm, mm_decode, kernel, m, n, k, dec, block, marked, a_s, b_s) if flagged
+                     else [])
             last = runs[-1] if runs else None
             if (last and last["name"] == name and last["last"] == m - 1 and last["kernel"] == kernel
-                    and last["tile"] == tile):
+                    and last["tile"] == tile and last.get("launch_flags", []) == flags):
                 last["last"] = m
                 if splits is not None:
                     last["splits"] = [min(last["splits"][0], splits), max(last["splits"][1], splits)]
             else:
                 runs.append({"name": name, "n": n, "k": k, "first": m, "last": m, "kernel": kernel, "tile": tile,
                              "splits": None if splits is None else [splits, splits],
-                             **({"b_preshuffled": marked} if b_preshuffled else {})})
+                             **({"b_preshuffled": marked} if b_preshuffled else {}),
+                             **({"launch_flags": flags} if flags else {})})
     return runs
 
 
@@ -2343,7 +2399,8 @@ def main(argv=None) -> int:
             for r_ in runs:
                 sp = "-" if r_["splits"] is None else "-".join(map(str, sorted(set(r_["splits"]))))
                 print(f"{r_['name']} {r_['n']},{r_['k']} rows {r_['first']}-{r_['last']} kernel={r_['kernel']} "
-                      f"tile={r_['tile']} splits={sp}" + (" preshuffled" if r_.get("b_preshuffled") else ""))
+                      f"tile={r_['tile']} splits={sp}" + (" preshuffled" if r_.get("b_preshuffled") else "")
+                      + "".join(f" {f}" for f in r_.get("launch_flags", ())))
         return 0
     if a.cmd == "compare-dirs":
         for root in (a.old, a.new):

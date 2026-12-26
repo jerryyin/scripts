@@ -1329,6 +1329,67 @@ def test_route_outside_spans_follow_the_table():
     assert {(axis, within) for _, axis, within in table.keys} == {("rows", (1, 1000))}
 
 
+def _fake_route_tree(tmp_path, monkeypatch, flags):
+    """A TokenSpeed stand-in for route (no TokenSpeed import): the decode kernel up to 256 rows (config
+    128,64,128,2,2,4,1,8), the 256x256 tile above; flags "main" (no launch flag), "regions" (50361f2e's: the DEP8
+    launch options from 200 rows through dep8_regions and _large_tile_launch_options) or "switches" (a937d3a1's:
+    LDS scales on every row, MXFP8_DESC_WALK on, MXFP8_QUADRANT_STORE off)."""
+    import types
+    (tmp_path / pcc.TREE_FILES["mxfp8_large"][0]).parent.mkdir(parents=True)
+    (tmp_path / pcc.TREE_FILES["mxfp8_large"][0]).write_text("")
+    gemm = types.SimpleNamespace(_mm_traits=lambda *a, M, N, K, **kw: {"M": M},
+                                 _gemm_format_signature=lambda *a: "mxfp8")
+    def select_kernel(*args, traits):
+        return types.SimpleNamespace(name="gluon_mm_mxfp8_decode_gfx950" if traits["M"] <= 256 else
+                                     "gluon_mm_mxfp8_gfx950")
+
+    selection = types.SimpleNamespace(NoKernelFoundError=LookupError, select_kernel=select_kernel)
+    mm = types.SimpleNamespace(_native_launch_config=lambda m, n, k: types.SimpleNamespace(block_m=256, block_n=256,
+                                                                                         splits=1),
+                               MXFP8_K_UNROLL=256)
+    decode = types.SimpleNamespace(_choose_config=lambda m, n, k, fp32: (128, 64, 128, 2, 2, 4, 1, 8))
+    if flags != "main":
+        decode._lds_scales = lambda config, k, a_s, b_s, stride: a_s.dtype.itemsize == 1 and k % config[2] == 0
+        decode._scale_chunk = lambda config, k, lds: 8 if lds else 1
+        decode._PER_STAGE_SCALE_CONFIGS = frozenset()
+    if flags == "regions":
+        decode.dep8_regions = types.SimpleNamespace(uses_launch_options=lambda n, k, m: m >= 200)
+        mm._large_tile_launch_options = lambda m, n, k: {} if m >= 200 else {"DESC_WALK_ALLOWED": False,
+                                                                              "QUADRANT_STORE_ALLOWED": False}
+    elif flags == "switches":
+        mm.MXFP8_DESC_WALK, mm.MXFP8_QUADRANT_STORE = True, False
+    package = types.SimpleNamespace(gemm=gemm, mm=mm, decode=decode)
+    for name in ("tokenspeed_kernel", "tokenspeed_kernel.ops", "tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8"):
+        monkeypatch.setitem(sys.modules, name, package)
+    monkeypatch.setitem(sys.modules, "tokenspeed_kernel.selection", selection)
+    monkeypatch.setattr(pcc, "_load_tree", lambda ts_src: None)
+
+
+@pytest.mark.parametrize("flags", ["main", "regions", "switches"])
+def test_route_prints_the_mxfp8_launch_flags_where_they_are_on(tmp_path, monkeypatch, capsys, flags):
+    """route ends each run in the launch flags its rows take beside main's (LAUNCH_FLAGS_RULE: T1c lds-scales and T5a
+    scale-chunk=C on the decode kernel, T5b desc-walk and quadrant-store on the 256x256 tile), only where they are on:
+    a tree without them prints what it did before (r3-region-ext: route showed none, so no row could be checked
+    equal to main outside a region)."""
+    pytest.importorskip("torch")
+    _fake_route_tree(tmp_path, monkeypatch, flags)
+    assert pcc.main(["route", "--ts-src", str(tmp_path), "--shape", "x=4096,1280", "--rows", "190-260"]) == 0
+    head = "x 4096,1280 rows "
+    want = {"main": [head + "190-256 kernel=gluon_mm_mxfp8_decode_gfx950 tile=- splits=-",
+                     head + "257-260 kernel=gluon_mm_mxfp8_gfx950 tile=256x256 splits=1"],
+            "regions": [head + "190-199 kernel=gluon_mm_mxfp8_decode_gfx950 tile=- splits=-",
+                        head + "200-256 kernel=gluon_mm_mxfp8_decode_gfx950 tile=- splits=- lds-scales scale-chunk=8",
+                        head + "257-260 kernel=gluon_mm_mxfp8_gfx950 tile=256x256 splits=1 desc-walk quadrant-store"],
+            "switches": [head + "190-256 kernel=gluon_mm_mxfp8_decode_gfx950 tile=- splits=- lds-scales scale-chunk=8",
+                         head + "257-260 kernel=gluon_mm_mxfp8_gfx950 tile=256x256 splits=1 desc-walk"]}[flags]
+    assert capsys.readouterr().out.splitlines() == want
+    assert pcc.main(["route", "--ts-src", str(tmp_path), "--shape", "x=4096,1280", "--rows", "199-200", "--json"]) == 0
+    import json
+    got = [r.get("launch_flags") for r in json.loads(capsys.readouterr().out)]
+    assert got == {"main": [None], "regions": [None, ["lds-scales", "scale-chunk=8"]],
+                   "switches": [["lds-scales", "scale-chunk=8"]]}[flags]
+
+
 @pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to list its MXFP8 "
                     "routing")
 def test_route_lists_the_trees_selection(tmp_path):
@@ -1357,8 +1418,8 @@ def test_route_lists_the_trees_selection(tmp_path):
                           capture_output=True, text=True)
     assert done.returncode == 0, done.stderr[-2000:]
     line, = done.stdout.splitlines()
-    assert re.fullmatch(r"wq_b 32768,1280 rows 1024-1024 kernel=gluon_mm_mxfp8_gfx950 tile=\d+x\d+ splits=\d+",
-                        line), line
+    assert re.fullmatch(r"wq_b 32768,1280 rows 1024-1024 kernel=gluon_mm_mxfp8_gfx950 tile=\d+x\d+ splits=\d+"
+                        r"( desc-walk)?( quadrant-store)?", line), line  # LAUNCH_FLAGS_RULE's T5b flags
 
 
 @pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to list its MXFP8 "
