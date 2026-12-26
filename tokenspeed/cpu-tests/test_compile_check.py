@@ -944,7 +944,8 @@ def test_lists_ahead_applies_to_pipelined_stage1_kernels_only(tmp_path, capsys):
 def test_lists_ahead_compiles_on_the_tree_given(tmp_path):
     """--pipelined-dispatch --lists-ahead on stage1, at --ep 8 on the tree COMPILE_CHECK_TS_SRC names, under
     board/no-gpu/no-gpu-run: a tree whose Kernels takes lists_ahead compiles it (the info line says so); a tree
-    without it is refused with the reason, and the test then skips."""
+    without it, or without the pipelined dispatch it rides on (TokenSpeed main 2e9b2d76, refused for that first), is
+    refused with the reason, and the test then skips."""
     tree = Path(SELECTED_TREE).resolve()
     no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
     done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
@@ -952,8 +953,9 @@ def test_lists_ahead_compiles_on_the_tree_given(tmp_path):
                            "--asm-out", str(tmp_path / "la.s")],
                           env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
                           capture_output=True, text=True)
-    if "has no TOKENSPEED_PETIT_PUSH_LISTS_AHEAD" in done.stderr:
-        pytest.skip(f"{tree} has no TOKENSPEED_PETIT_PUSH_LISTS_AHEAD")
+    for switch in ("TOKENSPEED_PETIT_PUSH_LISTS_AHEAD", "TOKENSPEED_PETIT_PIPELINED_DISPATCH"):
+        if f"has no {switch}" in done.stderr:
+            pytest.skip(f"{tree} has no {switch}")
     assert done.returncode == 0, done.stderr[-2000:]
     assert " lists_ahead=True " in done.stdout
     assert "MegaMoEStage1" in (tmp_path / "la.s").read_text()
@@ -1137,15 +1139,16 @@ def test_weight_policy_and_stage2_quad_compile_on_the_tree_given(tmp_path):
     """--weight-policy, --share-w2 --stage2-quad and --share-w13, each on stage1_fused at --stage1-tile m64w8, at --ep 8 on the tree
     COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: a tree whose Kernels takes the keyword compiles it (the
     info line says so); a tree without it is refused with the reason (the TokenSpeed campaign branch carries
-    TOKENSPEED_PETIT_WEIGHT_POLICY only, so there the other two are refused and the first compiles), and the test
-    skips when the tree has none of the three."""
+    TOKENSPEED_PETIT_WEIGHT_POLICY only, so there the other two are refused and the first compiles; --stage2-quad
+    rides on --share-w2, which TokenSpeed main 2e9b2d76 refuses first), and the test skips when the tree has none of
+    the three."""
     tree = Path(SELECTED_TREE).resolve()
     no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
     missing = []
     for name, args, info, switch in (
             ("wp", ["--weight-policy"], " weight_policy=True ", "TOKENSPEED_PETIT_WEIGHT_POLICY"),
             ("q4", ["--share-w2", "--stage2-quad"], " share_w2=True share_w2_quad=True ",
-             "TOKENSPEED_PETIT_STAGE2_QUAD"),
+             ("TOKENSPEED_PETIT_STAGE2_QUAD", "TOKENSPEED_PETIT_STAGE2_SHARE_W2")),
             ("w13", ["--share-w13"], " share_w13=True ", "TOKENSPEED_PETIT_STAGE1_SHARE_W13")):
         done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile",
                                "--ts-src", str(tree), "--kernel", "stage1_fused", "--ep", "8", "--stage1-tile",
@@ -1153,9 +1156,10 @@ def test_weight_policy_and_stage2_quad_compile_on_the_tree_given(tmp_path):
                               env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1",
                                    "TRITON_CACHE_DIR": str(tmp_path / f"tc-{name}")},
                               capture_output=True, text=True)
-        if f"has no {switch}" in done.stderr:
+        refused = [x for x in ((switch,) if isinstance(switch, str) else switch) if f"has no {x}" in done.stderr]
+        if refused:
             assert done.returncode != 0
-            missing.append(switch)
+            missing.append(refused[0])
             continue
         assert done.returncode == 0, done.stderr[-2000:]
         assert info in done.stdout
@@ -1245,7 +1249,9 @@ def test_mxfp8_large_compiles_on_the_tree_given(tmp_path):
     """--kernel mxfp8_large on the tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: the 256x256 tile
     (async scales, the 32x32x64 scaled MFMA, a reduce for its 4 splits); then a 128x128 tile, which a tree before
     the 128-column UE8M0 tiles refuses with the compiler's message (exit 1, the split's "2 elements per thread")
-    and a later tree compiles on the 16x16x128 MFMA without a reduce."""
+    and a later tree compiles on the 16x16x128 MFMA without a reduce. A tree whose mm.py has no
+    _native_launch_config (TokenSpeed main 2e9b2d76) takes no --config and is refused with the reason: the test then
+    skips."""
     tree = Path(SELECTED_TREE).resolve()
     no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
 
@@ -1257,6 +1263,8 @@ def test_mxfp8_large_compiles_on_the_tree_given(tmp_path):
                                    "TRITON_CACHE_DIR": str(tmp_path / "tc")},
                               capture_output=True, text=True)
     done = run("--config", "256,256,4")
+    if "needs a TokenSpeed whose mm.py has _native_launch_config" in done.stderr:
+        pytest.skip(f"{tree}'s mm.py has no _native_launch_config: --kernel mxfp8_large takes no --config there")
     assert done.returncode == 0, done.stderr[-2000:]
     assert " config=256,256,4 waves=2x4 scale_mode=async grid=240 reduce=True " in done.stdout
     assert "mfma_op=v_mfma_scale_f32_32x32x64_f8f6f4" in done.stdout
@@ -1395,7 +1403,9 @@ def test_route_prints_the_mxfp8_launch_flags_where_they_are_on(tmp_path, monkeyp
 def test_route_lists_the_trees_selection(tmp_path):
     """route on the tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: runs of consecutive rows cover
     --rows exactly, one kernel and tile each; DeepSeek V4.1's wq_b (32768 x 1280) takes the decode kernel at 64 rows
-    and the large-tile kernel at 1,024 rows, the latter with a tile and its splits."""
+    and the large-tile kernel at 1,024 rows, the latter with a tile and its splits; a tree whose mm.py has no
+    _native_launch_config (TokenSpeed main 2e9b2d76) names that tile with --configs only (tile=- splits=- without),
+    and the test then skips after checking so."""
     tree = Path(SELECTED_TREE).resolve()
     no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
     done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "route",
@@ -1418,6 +1428,9 @@ def test_route_lists_the_trees_selection(tmp_path):
                           capture_output=True, text=True)
     assert done.returncode == 0, done.stderr[-2000:]
     line, = done.stdout.splitlines()
+    if "def _native_launch_config" not in (tree / pcc.TREE_FILES["mxfp8_large"][0]).read_text():
+        assert line == "wq_b 32768,1280 rows 1024-1024 kernel=gluon_mm_mxfp8_gfx950 tile=- splits=-", line
+        pytest.skip(f"{tree}'s mm.py has no _native_launch_config: route names the large tile with --configs only")
     assert re.fullmatch(r"wq_b 32768,1280 rows 1024-1024 kernel=gluon_mm_mxfp8_gfx950 tile=\d+x\d+ splits=\d+"
                         r"( desc-walk)?( quadrant-store)?", line), line  # LAUNCH_FLAGS_RULE's T5b flags
 
