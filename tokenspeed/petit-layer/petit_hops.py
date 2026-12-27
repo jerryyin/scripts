@@ -54,6 +54,7 @@ CHAIN = {
     "epilogue": "site 11 - site 10 (requantize, L2 publish)",
     "s1_to_s2": "stage 2 first entry - stage 1 last exit, per rank (node gap)",
     "w2_tile": "stage 2 site 3 - site 2",
+    "w2_writeback": "stage 2 site 4 - site 3 (a ticket's epilogue: route weights, LDS staging, the route returns' metadata waits and stores issued; their completion shows in the next ticket's w2_tile)",
     "combine_barrier": "combine site 2 - site 1 (grid barrier; 0 with TOKENSPEED_PETIT_COMBINE_NOBARRIER=1)",
     "hop5_epoch": "combine site 4 - site 2 (peers' epochs: X + stage-2 skew)",
     "reduce": "combine site 5 - site 4",
@@ -175,6 +176,8 @@ def call_chain(aligned: list[np.ndarray], slot: int, producers: list[int], us_pe
         per["s1_to_s2"][r] = us(_first(s2[r][:, 0]) - _last(s1[r][:, 12]))
         w2 = np.isfinite(s2[r][:, 3])
         per["w2_tile"][r] = us(_med(s2[r][w2, 3] - s2[r][w2, 2])) if w2.any() else None
+        wb = np.isfinite(s2[r][:, 3]) & np.isfinite(s2[r][:, 4])
+        per["w2_writeback"][r] = us(_med(s2[r][wb, 4] - s2[r][wb, 3])) if wb.any() else None
         per["combine_barrier"][r] = us(_med(cb[r][:, 2] - cb[r][:, 1]))
         per["hop5_epoch"][r] = us(_med(cb[r][:, 4] - cb[r][:, 2]))
         per["reduce"][r] = us(_med(cb[r][:, 5] - cb[r][:, 4]))
@@ -316,7 +319,8 @@ def _site_gap_of(hops: dict, name: str) -> list:
 
 
 def hop_table(hops: dict) -> str:
-    """Markdown: each chain interval per rank and max over ranks, median [min, max] over calls (us)."""
+    """Markdown: each chain interval per rank and max over ranks, median [min, max] over calls (us). An interval
+    the record's chain_us lacks (a record decoded before CHAIN gained it) gets no row."""
     ws = hops["ranks"]
 
     def cell(a):
@@ -325,6 +329,8 @@ def hop_table(hops: dict) -> str:
     head = ["interval"] + [f"rank {r}" for r in range(ws)] + ["max over ranks", "what"]
     rows = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for k, doc in CHAIN.items():
+        if k not in hops["chain_us"]:
+            continue
         rows.append("| " + " | ".join([k] + [cell(a) for a in hops["chain_us"][k]] + [doc]) + " |")
     for name, spec in SITE_GAPS.items():
         doc = spec[3]
@@ -341,7 +347,8 @@ def hop_table(hops: dict) -> str:
 
 def hop_summary(columns: list) -> str:
     """Markdown, one column per (label, hops): every chain interval's and SITE_GAPS' max over ranks (median over
-    calls, us) and X; the side-by-side view of --hop-table across runs and token counts."""
+    calls, us) and X; the side-by-side view of --hop-table across runs and token counts. A chain interval no column's
+    record holds (all decoded before CHAIN gained it) gets no row; one only some hold is empty in the others."""
     def top(hops, k):
         if k in SITE_GAPS:
             gaps = [g for g in _site_gap_of(hops, k) if g is not None]
@@ -349,9 +356,9 @@ def hop_summary(columns: list) -> str:
         if k == "X":
             x = hops.get("x_us")
             return "" if x is None else f"{x['median']:.2f}"
-        a = hops["chain_us"][k][-1]
+        a = hops["chain_us"][k][-1] if k in hops["chain_us"] else None
         return "" if a is None else f"{a['median']:.2f}"
-    keys = list(CHAIN) + list(SITE_GAPS) + ["X"]
+    keys = [k for k in CHAIN if any(k in h["chain_us"] for _, h in columns)] + list(SITE_GAPS) + ["X"]
     rows = ["| interval | " + " | ".join(lab for lab, _ in columns) + " |", "|---|" + "---|" * len(columns)]
     for k in keys:
         rows.append(f"| {k} | " + " | ".join(top(h, k) for _, h in columns) + " |")
