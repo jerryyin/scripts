@@ -385,7 +385,10 @@ Tests: `test_petit_matrix_compiles_each_side_once_a_case_and_compares_the_pairs`
 `test_petit_matrix_failures_and_usage`, on stand-in trees (no TokenSpeed import).
 `compile_check.py compare A.s B.s` is generic: it compares the
 instruction lines of any two AMDGCN listings (no directives, labels, comments or debug lines), e.g.
-to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ. Listings that differ
+to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ; `--diff` also prints the
+differing instruction lines after the verdict line, `-` the first listing's and `+` the second's, in stream order (a
+unified diff of the two instruction streams without context: `diff_lines`; test
+`test_cli_compare_diff_prints_the_differing_instruction_lines`). Listings that differ
 only in the immediates a `tl.device_assert` message's source path and line put into code (inside
 `__triton_assert_fail`, as message bytes, or in the block that calls it, as its length; `ASSERT_SITE_RULE`) get
 their own verdict, `same-but-assert-site`: `compare` prints `verdict=same-but-assert-site`, `compare-dirs` lists
