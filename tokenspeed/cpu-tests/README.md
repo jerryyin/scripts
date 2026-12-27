@@ -123,7 +123,12 @@ argument naming an existing path is made absolute first. E.g. a region table's b
 test `test_module_runs_python_m_per_set_from_the_tree`).
 
 `CPU_TESTS_ASM_DIR=DIR` (with any run) makes the platform plugin also write the AMDGCN of every
-`tokenspeed_triton.compile` call a test makes (a compile test's own builds, Triton cache hits included) to
+`tokenspeed_triton.compile` call a test makes (a compile test's own builds, Triton cache hits included), and of
+every compile a JITFunction makes when launched or warmed up (`JITFunction.warmup`, as the Gluon compile tests
+build: the plugin wraps `tokenspeed_triton.compiler.compile`, the name `jit.py` binds to each JITFunction, before
+the first test, and the `compile` attribute of every JITFunction bound before it; a kernel already in a
+JITFunction's in-memory cache is not built again and writes none; test
+`test_asm_dir_writes_the_listing_of_a_gluon_warmup_compile`), to
 `DIR/<node id>.<n>.<kernel>.s` (the node id with every character outside `[A-Za-z0-9_.=-]` replaced by `_`,
 `n` the build's index within the test from 0), so a consolidation can show that every compile case of
 TokenSpeed's `_compile` test files builds the same instructions on two trees: run the same files on both
