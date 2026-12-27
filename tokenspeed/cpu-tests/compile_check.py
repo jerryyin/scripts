@@ -404,9 +404,11 @@ TOPK_KERNELS = ("sqrt_softplus_topk", "gluon_sqrt_softplus_topk")
 PROFILES = {"dsv41_flash": "_DSV41_FLASH_PROFILE", "dsv41_flash_dspark": "_DSV41_FLASH_DSPARK_PROFILE",
             "dsv41_flash_r32": "_DSV41_FLASH_R32_PROFILE"}
 PETIT_KERNELS = KERNELS[:11]  # Gluon Petit's: built by MegaMoESolutionAdapter.Kernels for _megamoe_config's workspace
-# Gluon Petit's launches as Invoke makes them (compile_kernel's petit_launch keywords: rows, input_bf16)
-PETIT_LAUNCH_STAGES = ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage12Combine", "MegaMoEStage2",
-                       "MegaMoECombine")
+# Gluon Petit's launches as Invoke makes them (compile_kernel's petit_launch keywords: rows, input_bf16);
+# MegaMoEStage1Early is the stage-1 launch with the prompt rows' early stage two (TOKENSPEED_PETIT_PROMPT_EARLY_STAGE2,
+# r3-p6f4), where the tree has it
+PETIT_LAUNCH_STAGES = ("MegaMoEStage1", "MegaMoEStage1Early", "MegaMoEStage12", "MegaMoEStage12Combine",
+                       "MegaMoEStage2", "MegaMoECombine")
 # A Petit variant's keyword to MegaMoESolutionAdapter.Kernels (each is TokenSpeed's switch of that kernel: the
 # header's KERNEL list); the plain stage1, stage2 and combine take none
 PETIT_VARIANTS = {"stage1_n128": {"n128": True}, "stage1_bf16": {"input_bf16": True},

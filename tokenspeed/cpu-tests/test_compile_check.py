@@ -187,6 +187,9 @@ def test_petit_launch_needs_rows_and_takes_input_bf16_alone(tmp_path):
             pcc.main(base + argv)
     assert "petit_launch" in pcc.KERNELS and "petit_launch" not in pcc.PETIT_KERNELS
     assert pcc.PETIT_LAUNCH_STAGES[-1] == "MegaMoECombine"
+    # every stage-1 launch (the early stage two's among them) is recorded before stage two
+    stages = pcc.PETIT_LAUNCH_STAGES
+    assert stages.index("MegaMoEStage1Early") < stages.index("MegaMoEStage2")
 
 
 def test_asm_field_reads_amdhsa_metadata():
