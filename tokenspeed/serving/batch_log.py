@@ -4177,8 +4177,15 @@ CLOSED_LOOP_PREDICT_RULE = (
     "(B) the extend pass following its load (prompt tokens arrive at the measured rate rho, T = rho x I, so I = (N d + "
     "a) / (1 - beta rho) and M = a + beta rho I; with interval_s, I is set and N = (I - M) / d). Each is applied as a "
     "ratio to its own baseline (A: the measured I; B: the model's I at the measured inputs) on the measured pooled ITL; "
-    "the ITL p90 moves by the --band's gap identity with the band's short gaps x d'/d, long gaps x M'/M and long-gap "
-    "share x (N + 1)/(N' + 1); with --predict-cycle TTFT,DECODE,PAUSE (seconds a request, request_times.py's cycle) "
+    "the ITL p90 moves by the --band's gap identity with the band's short gaps x d'/d and long-gap share x (N + 1)/(N' "
+    "+ 1), twice: the tail band (itl_p90_ms, P90 interactivity) with the long gaps x M90'/M90, the extend pass p90 "
+    "under the spec, and the mean band (itl_p90_ms_mean_band) with the long gaps x M'/M (the p90 requests' long gaps "
+    "are the tail rounds, which a balance change may leave where they are: r2-s2r, S1 1.3 on H2 moved the mean round "
+    "0.919x and the p90 round 0.998x). M90 is the timeline's extend (mix) pass p90 at the summed prompt tokens T90 the "
+    "extend_by_sum_tokens fit gives it, its busiest rank at min(budget, phi T90 / n); under the spec M90' = M90 + (a' "
+    "- a) + b' min(budget, phi' T90 L / n) - b min(budget, phi T90 / n), L = T'/T of the prediction (1 in A, the "
+    "load in B), so a balance change moves the tail only where its busiest rank is under the budget (a timeline without "
+    "the mix p90 or the summed fit: tail = mean band, tail_basis 'mean'); with --predict-cycle TTFT,DECODE,PAUSE (seconds a request, request_times.py's cycle) "
     "requests per second and so total tok/s/GPU move by cycle / (TTFT + DECODE x ITL'/ITL + PAUSE), TTFT, the pause, "
     "busy sessions, rho and the decode rows held (what the closed loop takes back is not in it). Tmax' over --predict-"
     "budget (a rank's prompt-token budget) is flagged: such a pass cannot carry its tokens. A spec's rho_x (rank's "
@@ -4229,12 +4236,29 @@ def closed_loop_predict(tl, spec, band=None, cycle=None, budget=32768, label="wh
         mb = a2 + beta2 * rho_b * ib
     pred["B"] = {"I_ms": ib, "M_ms": mb, "N": n2b, "d_ms": d2, "T": rho_b * ib, "Tmax": rho_b * ib * phi2 / nr,
                  "itl_ratio": (ib / (n2b + 1)) / (ib0 / (nb + 1)), "M_base_ms": mb0, "I_base_ms": ib0}
+    # the tail: the extend pass p90 under the spec (CLOSED_LOOP_PREDICT_RULE)
+    m90, sfit = km.get("p90"), summ["fits"].get("extend_by_sum_tokens") or {}
+    tail = None
+    if m90 and sfit.get("b") and sfit.get("a") is not None and (m90 - sfit["a"]) / sfit["b"] > 0:
+        t90 = (m90 - sfit["a"]) / sfit["b"]
+        tail = {"M90_ms": m90, "T90": t90, "Tmax90": min(budget, phi * t90 / nr)}
+        base["tail"] = tail
+    for key, x in pred.items():
+        if tail:
+            load = x["T"] / (t if key == "A" else rho * ib0)
+            tm = min(budget, phi2 * tail["T90"] * load / nr)
+            x["M90_ms"] = m90 + (a2 - a) + b2 * tm - b * tail["Tmax90"]
+            x["Tmax90"], x["tail_ratio"], x["tail_basis"] = tm, x["M90_ms"] / m90, "p90"
+        else:
+            x["tail_ratio"], x["tail_basis"] = x["M_ms"] / x["M_base_ms"], "mean"
     meas = rec.get("measured_pooled_ms_per_token")
     for x in pred.values():
         x["over_budget"] = x["Tmax"] > budget
         x["pooled_itl_ms"] = meas * x["itl_ratio"] if meas is not None else None
         if band:
-            x["itl_p90_ms"] = band_itl_p90(band, nb, x["N"], x["d_ms"] / d, x["M_ms"] / x["M_base_ms"])
+            x["itl_p90_ms_mean_band"] = band_itl_p90(band, nb, x["N"], x["d_ms"] / d, x["M_ms"] / x["M_base_ms"])
+            x["p90_interactivity_mean_band"] = 1e3 / x["itl_p90_ms_mean_band"]
+            x["itl_p90_ms"] = band_itl_p90(band, nb, x["N"], x["d_ms"] / d, x["tail_ratio"])
             x["p90_interactivity"] = 1e3 / x["itl_p90_ms"]
             x["p90_interactivity_ratio"] = band["itl_p90_ms"] / x["itl_p90_ms"]
         if cycle:
@@ -4284,14 +4308,20 @@ def render_closed_loop_predict(cp, name=""):
            f"{b['M_ms']:.2f} ms, N {b['N']:.2f}, k {b['k']:.4f}, extend fit {b['a_ms']:.2f} + {b['b_ms_per_token']:.6f} x "
            f"Tmax, T {b['T']:,.0f}, Tmax {b['Tmax']:,.0f}, phi {b['phi']:.4f}, rho {b['rho_tokens_per_ms']:.3f} tokens/ms, "
            f"beta x rho {b['beta_rho']:.4f}; measured pooled ITL {f(cp['measured_pooled_ms'])} ms, ITL p90 "
-           f"{f(cp['measured_itl_p90_ms'])} ms", "",
-           "| prediction | I ms | M ms | N | d ms | T | Tmax | over budget | ITL ratio | pooled ITL ms | ITL p90 ms | P90 "
-           "interactivity (ratio) | total tok/s/GPU ratio |", "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
+           f"{f(cp['measured_itl_p90_ms'])} ms" + (
+               f"; tail: extend p90 {b['tail']['M90_ms']:.1f} ms at T90 {b['tail']['T90']:,.0f}, Tmax90 "
+               f"{b['tail']['Tmax90']:,.0f}" if b.get("tail") else "; tail: no mix p90 or summed fit (tail = mean band)"),
+           "",
+           "| prediction | I ms | M ms | N | d ms | T | Tmax | over budget | ITL ratio | pooled ITL ms | M90 ms (tail ratio) "
+           "| ITL p90 ms tail / mean band | P90 interactivity tail (ratio) / mean band | total tok/s/GPU ratio |",
+           "|---|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
     for key, x in cp["predictions"].items():
         out.append(f"| {key} | {x['I_ms']:.1f} | {x['M_ms']:.1f} | {x['N']:.2f} | {x['d_ms']:.3f} | {x['T']:,.0f} | "
                    f"{x['Tmax']:,.0f} | {x['over_budget']} | {x['itl_ratio']:.4f} | {f(x['pooled_itl_ms'])} | "
-                   f"{f(x.get('itl_p90_ms'))} | {f(x.get('p90_interactivity'), 2)} ({f(x.get('p90_interactivity_ratio'), 4)}) | "
-                   f"{f(x.get('throughput_ratio'), 4)} |")
+                   f"{f(x.get('M90_ms'), 1)} ({x['tail_ratio']:.4f}, {x['tail_basis']}) | "
+                   f"{f(x.get('itl_p90_ms'))} / {f(x.get('itl_p90_ms_mean_band'))} | "
+                   f"{f(x.get('p90_interactivity'), 2)} ({f(x.get('p90_interactivity_ratio'), 4)}) / "
+                   f"{f(x.get('p90_interactivity_mean_band'), 2)} | {f(x.get('throughput_ratio'), 4)} |")
     return "\n".join(out)
 
 
@@ -10986,7 +11016,8 @@ RANK_RULE = (
     "prompt-carrying rounds) for a decode-only change. Total "
     "tok/s/GPU = the run's hour estimate (the books' first side-to-hour basis, or the run itself with --hour) x the "
     "STEER_RULE closed-loop ratio at the predicted pooled ms (TTFT held, or moved by a spec's ttft_s seconds); P90 "
-    "interactivity from the band identity. A "
+    "interactivity from the band identity's tail band (CLOSED_LOOP_PREDICT_RULE: the long gaps x the extend pass p90's "
+    "ratio under the spec), the mean band's (long gaps x the mean extend pass's ratio) reported beside it. A "
     "candidate marked discount scales its change by each --served ratio (served gain over the single-GPU or step "
     "prediction: d, a x r; b, phi, n_between, interval_s moved r of the way from the run's value). Gain = the lower of "
     "the two score ratios (TokenSpeed over the reference) after less before, at the middle --served ratio, on (Ar), or "
@@ -11010,9 +11041,10 @@ RANK_SPACING_RULE = (
     "mean interval the cycle model already has), the balance included, so its candidate sets no phi or n_between: "
     "every closed_loop_predict prediction's pooled ms (and ITL ratio) x hold / count ms_per_token, and its ITL p90 "
     "by the band identity with the long-gap share x (N + 1) / (N' + 1) x (count N + 1) / (hold N + 1), the short gaps "
-    "x d' / d x hold / count decode_only_ms_mean, and the long gaps x M' / M x hold / count extend_ms_p90 (the tail "
-    "band: the rounds the p90 requests see, hold_replay_band's itl_p90_ms_tail); P90 interactivity is the tail band's, "
-    "the mean band's (long gaps x M' / M x hold / count extend_ms_mean) is reported beside it. With nothing else in "
+    "x d' / d x hold / count decode_only_ms_mean, and the long gaps x M90' / M90 (CLOSED_LOOP_PREDICT_RULE's tail "
+    "ratio) x hold / count extend_ms_p90 (the tail band: the rounds the p90 requests see, hold_replay_band's "
+    "itl_p90_ms_tail); P90 interactivity is the tail band's, the mean band's (long gaps x M' / M x hold / count "
+    "extend_ms_mean) is reported beside it. With nothing else in "
     "the spec, (A) is the replay's own pooled ms and tail-band ITL p90 on this run's band; (B), (Bc), (Ar) and (Bcr) "
     "add the load, the closed loop's arrivals and its decode rows on top. rank --spacing ID=REPLAY_JSON:LABEL:NODE_H:"
     "ENG_D adds the candidate {interval_s: this run's extend spacing x hold / count seconds_between mean (the hold "
@@ -11052,7 +11084,7 @@ def _apply_spacing(cp, fx, band):
             dr, mr = x["d_ms"] / d * fx["d_x"], x["M_ms"] / x["M_base_ms"]
             x["itl_p90_ms_mean_band"] = band_itl_p90(band, nb, n1, dr, mr * fx["mean_x"])
             x["p90_interactivity_mean_band"] = 1e3 / x["itl_p90_ms_mean_band"]
-            x["itl_p90_ms"] = band_itl_p90(band, nb, n1, dr, mr * fx["tail_x"])
+            x["itl_p90_ms"] = band_itl_p90(band, nb, n1, dr, x["tail_ratio"] * fx["tail_x"])
             x["p90_interactivity"] = 1e3 / x["itl_p90_ms"]
             x["p90_interactivity_ratio"] = band["itl_p90_ms"] / x["itl_p90_ms"]
     return cp
@@ -11177,9 +11209,11 @@ def rank_predict(itl, books, spec, rtm=None, budget=32768, hour=False):
                     "total_ratio": tot_this * tr / ref_total, "over_budget": x["over_budget"], "N": x["N"],
                     "M_ms": x["M_ms"], "d_ms": x["d_ms"], "rho_x": x.get("rho_x", 1.0),
                     "rows_d_ms": x.get("rows_d_ms", 0.0)}
+        out[key].update(itl_p90_ms_mean_band=x.get("itl_p90_ms_mean_band"),
+                        p90_interactivity_mean_band=x.get("p90_interactivity_mean_band"),
+                        tail_ratio=x.get("tail_ratio"), tail_basis=x.get("tail_basis"), M90_ms=x.get("M90_ms"))
         if fx:
-            out[key].update(spacing=fx, itl_p90_ms_mean_band=x.get("itl_p90_ms_mean_band"),
-                            p90_interactivity_mean_band=x.get("p90_interactivity_mean_band"))
+            out[key]["spacing"] = fx
         out[key]["lower_ratio"] = min(out[key]["p90_ratio"], out[key]["total_ratio"])
     out["A"]["bound_change_ms"] = out["A"]["pooled_change_ms"] / (1 - share)
     out["A"]["prompt_share"] = share
@@ -11323,6 +11357,17 @@ def render_rank(res):
                     if lab in ("mid", "full") else " | | | |")
             cells.insert(1, f"{pr['A']['bound_change_ms']:.3f}")
             out.append(head + f"{lab} {r['served_ratios'][lab]:g} | " + " | ".join(cells) + tail)
+    out += ["", "P90 interactivity by the tail band (ranked above: the long gaps x the extend pass p90's ratio under "
+            "the spec, CLOSED_LOOP_PREDICT_RULE) and by the mean band (the long gaps x the mean extend pass's ratio); "
+            "the tail ratio (p90: from the timeline's mix p90; mean: no p90, the tail band is the mean band)", "",
+            "| id | served r | P90 tail / mean band: A | Ar | B | Bcr | tail ratio A / B |", "|---|---|---|---|---|---|---|"]
+    for r in res["rows"]:
+        for lab, pr in r["predictions"].items():
+            out.append(f"| {r['candidate']['id']} | {lab} {r['served_ratios'][lab]:g} | "
+                       + " | ".join(f"{f(pr[k]['p90_interactivity'], 2)} / {f(pr[k].get('p90_interactivity_mean_band'), 2)}"
+                                    for k in ("A", "Ar", "B", "Bcr"))
+                       + f" | {f(pr['A'].get('tail_ratio'), 4)} / {f(pr['B'].get('tail_ratio'), 4)} "
+                       f"({pr['A'].get('tail_basis') or '-'}) |")
     sp = [r for r in res["rows"] if "spacing" in r["candidate"]["spec"]]
     if sp:
         out += ["", "spacing candidates (RANK_SPACING_RULE): P90 by the tail band (above) and by the mean band; the "
