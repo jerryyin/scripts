@@ -465,7 +465,10 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   tok/s/GPU by `request_times.py`'s `STEER_RULE` and in P90 interactivity, the reference's model from its rounds,
   the P90 model from the rounds and the band's selection, the spreads and the gap in each score against the rungs,
   with the even bars (`BOOKS_EVEN_RULE`: the reference less twice the larger of the two engines' spreads, a `context`
-  group's bar beside it); `--against EARLIER_BOOKS_JSON` adds what changed since an earlier run's books on the same
+  group's bar beside it; `--even-spread ENGINE=NAME` makes the `--spread` group NAME, whatever its tag, that engine's
+  spread instead of the largest of its tagged groups, and `--even-ref LABEL` scales the bars from that hour's scores
+  instead of the `--ref` run's: the campaign passes the reference's three admitted hours and its hour h2; test
+  `test_even_bars_take_the_named_spread_group_and_reference_hour`); `--against EARLIER_BOOKS_JSON` adds what changed since an earlier run's books on the same
   reference, row by row and piece by piece, each piece booked to its kind of round and priced in both scores
   (`BOOKS_AGAINST_RULE`); tests in `test_batch_log.py`. `batch_log.py rank --itl ITL_JSON --books BOOKS_JSON --candidates JSON [--served
   LO,HI] [--sum LABEL=ID,...] [--budget N] [--hour] [--out-json F]` (`RANK_RULE`) predicts each candidate change (a
@@ -476,7 +479,8 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   under the spec, its busiest rank at min(budget, phi x T90 / ranks), with the mean band beside it, so a balance
   change that leaves the tail rounds at the budget leaves P90 where it was; test
   `test_closed_loop_tail_band_prices_s1_on_h2_near_h3`), discounted by the served-to-benchmark range, ranks the candidates by gain on the lower score ratio
-  per cost, and judges each `--sum` against even (the reference less twice the larger spread) with its shortfall and
+  per cost, and judges each `--sum` against even (the reference less twice the larger spread: the books' choice, or
+  `--even-spread ENGINE=NAME` / `--even-ref LABEL` over the books' spread groups and reads) with its shortfall and
   the extra decode-only or prompt-carrying ms a round that would close it; tests in `test_batch_log.py`. A cadence
   candidate's `spacing` (`RANK_SPACING_RULE`; `--spacing ID=REPLAY_JSON:LABEL:NODE_H:ENG_D` builds it from an
   `itl-budget --hold-replay` result's cadence against its count row, with `interval_s` and `ttft_s`) prices a change of

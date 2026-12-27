@@ -3451,6 +3451,103 @@ def test_books_even_bars_take_the_larger_spread_and_label_context_groups() -> No
     assert c["engine"] == "ts" and abs(c["bar"] - 600000.0 * 0.996) < 1e-6
 
 
+# The reference's spreads at C=1024 (request_times.py --group over r1-vllm-hour's h1 and h2 and r1-vllm-hours' kept
+# hour vP; r2-tk-house2) and TokenSpeed's (r5-hours-h1/h2), as books.sh's --spread groups name them
+EVEN_SPREADS = [
+    {"name": "ts-hours", "engine": "ts", "labels": ["r5h1", "r5h2"], "total tok/s/GPU": 0.00198,
+     "P90 interactivity tok/s/user": 0.00154, "pooled decode ms/token": 0.00201},
+    {"name": "vllm-c1024-kept-h2", "engine": "vllm", "labels": ["vP", "vh2"], "total tok/s/GPU": 0.006214685628180434,
+     "P90 interactivity tok/s/user": 0.01948654755426692, "pooled decode ms/token": 0.008751146588736923},
+    {"name": "vllm-c1024-3h-h1-void", "engine": "context", "labels": ["vP", "vh1", "vh2"],
+     "total tok/s/GPU": 0.005124402546745055, "P90 interactivity tok/s/user": 0.013840659208759995,
+     "pooled decode ms/token": 0.006189025120526372}]
+EVEN_READS = [{"label": "vh2", "total_tput_per_gpu": 611601.10902, "intvty_p90": 74.61123},
+              {"label": "vh1", "total_tput_per_gpu": 611721.39882, "intvty_p90": 73.77809},
+              {"label": "vP", "total_tput_per_gpu": 606249.3306, "intvty_p90": 72.58303}]
+
+
+def test_even_bars_take_the_named_spread_group_and_reference_hour(tmp_path) -> None:
+    """BOOKS_EVEN_RULE and rank's even (r2-h4 section 10): the reference's spread at C=1024 is its three admitted
+    hours h1, h2 and the kept vP (0.512 % total, 1.384 % P90; r2-void) and the bar's reference hour h2 (the user,
+    2026-12-26: 605,332.9 and 72.546). books.sh tags that group context and the kept pair (vP, h2: 0.621 %, 1.949 %)
+    vllm, so the bars were the old 603,999.3 / 71.703; --even-spread vllm=GROUP and --even-ref LABEL make the group and
+    the hour inputs, in books (its bars, spread_by_engine and render) and in rank (over the books' spread rows and
+    reads, or the books' own choice by default); an unknown group or label is refused."""
+    scores = {"total": [{"basis": "hour against hour", "this_total": 517975.23968}], "ref_total": 611601.10902,
+              "p90": {"this": 53.12025, "ref": 74.61123}}
+    h2 = {"label": "vh2", "total": 611601.10902, "p90": 74.61123}
+
+    def verdict(ev):
+        return {x["score"]: x for x in ev["bars"] if x["basis"] == "verdict"}
+    old = verdict(batch_log.books_even(scores, batch_log.books_spread_by_engine(EVEN_SPREADS), EVEN_SPREADS))
+    assert round(old["total"]["bar"], 1) == 603999.3 and round(old["p90"]["bar"], 3) == 71.703
+    assert old["p90"]["group"] == "vllm-c1024-kept-h2" and old["p90"]["ref_label"] is None
+    sp_by = batch_log.books_spread_by_engine(EVEN_SPREADS, {"vllm": "vllm-c1024-3h-h1-void"})
+    assert sp_by["vllm"]["total tok/s/GPU"] == (0.005124402546745055, "vllm-c1024-3h-h1-void")
+    assert sp_by["ts"] == batch_log.books_spread_by_engine(EVEN_SPREADS)["ts"]
+    new = verdict(batch_log.books_even(scores, sp_by, EVEN_SPREADS, h2))
+    assert round(new["total"]["bar"], 1) == 605332.9 and round(new["p90"]["bar"], 3) == 72.546
+    assert new["total"]["engine"] == "vllm" and new["p90"]["group"] == "vllm-c1024-3h-h1-void"
+    assert new["total"]["ref_label"] == "vh2" and new["total"]["this"][0]["met"] is False
+    import pytest
+    with pytest.raises(ValueError, match="no --spread group 'nope'"):
+        batch_log.books_spread_by_engine(EVEN_SPREADS, {"vllm": "nope"})
+    # rank: the books' choice by default, or the group and the hour named over the books' spreads and reads
+    _, books = _rank_inputs()
+    books = dict(books, ref="vh2", spreads=EVEN_SPREADS, reads=EVEN_READS,
+                 spread_by_engine=batch_log.books_spread_by_engine(EVEN_SPREADS),
+                 scores=dict(books["scores"], ref_total=611601.10902, p90={"ref": 74.61123, "ratio": 0.7}))
+    ev = batch_log.rank_even(books)
+    assert round(ev["total"]["bar"], 1) == 603999.3 and round(ev["p90"]["bar"], 3) == 71.703 and ev["p90"]["ref_label"] == "vh2"
+    ev = batch_log.rank_even(books, {"vllm": "vllm-c1024-3h-h1-void"}, "vh2")
+    assert round(ev["total"]["bar"], 1) == 605332.9 and round(ev["p90"]["bar"], 3) == 72.546
+    assert ev["p90"]["group"] == "vllm-c1024-3h-h1-void" and ev["total"]["engine"] == "vllm"
+    vh1 = batch_log.rank_even(books, {"vllm": "vllm-c1024-3h-h1-void"}, "vh1")
+    assert abs(vh1["total"]["bar"] - 611721.39882 * (1 - 2 * 0.005124402546745055)) < 1e-6
+    chosen = dict(books, spread_by_engine=sp_by, scores=dict(books["scores"], even={"ref": h2}))
+    ev2 = batch_log.rank_even(chosen)  # books made with --even-spread / --even-ref: rank follows them
+    assert ev2["total"]["bar"] == ev["total"]["bar"] and ev2["p90"]["bar"] == ev["p90"]["bar"]
+    with pytest.raises(ValueError, match="not among the books' reads"):
+        batch_log.rank_even(books, None, "h9")
+    # the rank CLI
+    itl, _ = _rank_inputs()
+    (tmp_path / "itl.json").write_text(json.dumps(itl))
+    (tmp_path / "books.json").write_text(json.dumps(books))
+    (tmp_path / "c.json").write_text(json.dumps([{"id": "x", "name": "x", "spec": {"d": -2.0}, "discount": False,
+                                                  "node_h": 1, "eng_d": 1}]))
+    cli = [sys.executable, str(Path(batch_log.__file__)), "rank", "--itl", str(tmp_path / "itl.json"), "--books",
+           str(tmp_path / "books.json"), "--candidates", str(tmp_path / "c.json"), "--no-solve"]
+    out = subprocess.run(cli + ["--even-spread", "vllm=vllm-c1024-3h-h1-void", "--even-ref", "vh2", "--out-json",
+                                str(tmp_path / "r.json")], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
+    r = json.loads((tmp_path / "r.json").read_text())["even"]
+    assert round(r["total"]["bar"], 1) == 605332.9 and round(r["p90"]["bar"], 3) == 72.546
+    assert "even: P90 >= 72.546" in out.stdout and "total >= 605,332.9" in out.stdout
+    assert "even's reference hour vh2; spreads: P90 1.384 % (vllm, vllm-c1024-3h-h1-void)" in out.stdout
+    for args, why in ((["--even-spread", "vllm=nope"], "no --spread group 'nope'"),
+                      (["--even-spread", "gpu=x"], "ENGINE ts or vllm"),
+                      (["--even-ref", "h9"], "not among the books' reads")):
+        bad = subprocess.run(cli + args, capture_output=True, text=True)
+        assert bad.returncode == 2 and why in bad.stderr and "Traceback" not in bad.stderr, (args, bad.stderr)
+    # the books CLI: --even-spread names the context group v3 (v2, v), --even-ref the hour v2
+    files = _books_cli_files(tmp_path)
+    done = _books_cli(files, "H", "--spread", "v3=context:v2,v", "--even-spread", "vllm=v3", "--even-ref", "v2",
+                      "--out-json", str(tmp_path / "b.json"))
+    assert done.returncode == 0, done.stderr
+    b = json.loads((tmp_path / "b.json").read_text())
+    bars = {x["score"]: x for x in b["scores"]["even"]["bars"] if x["basis"] == "verdict"}
+    assert abs(bars["total"]["bar"] - 606000.0 * (1 - 2 * 0.005)) < 1e-6 and bars["total"]["group"] == "v3"
+    assert abs(bars["p90"]["bar"] - 73.5 * (1 - 2 * 0.014)) < 1e-9 and bars["p90"]["ref_label"] == "v2"
+    assert b["spread_by_engine"]["vllm"]["pooled decode ms/token"] == [0.006, "v3"]
+    assert "Even (BOOKS_EVEN_RULE): the reference hour v2 less twice the larger spread" in done.stdout
+    rk = batch_log.rank_even(b)
+    assert rk["total"]["bar"] == bars["total"]["bar"] and rk["p90"]["ref_label"] == "v2"
+    for args, why in ((["--even-spread", "vllm=nope"], "no --spread group 'nope'"),
+                      (["--even-ref", "zz"], "not a request_times label")):
+        bad = _books_cli(files, "H", *args)
+        assert bad.returncode == 2 and why in bad.stderr and "Traceback" not in bad.stderr, (args, bad.stderr)
+
+
 def _books_like(label, ref_measured, this_measured, p90_this, pieces, p90_pieces, dec_rows, gaps_excess):
     rounds = {"window_s": 3600.0, "decode_only": {"per_s": 14.0, "ms": {"mean": 35.0}, "share": 0.5,
                                                   "rows_rank_mean": 70.0, "rows_busiest_mean": dec_rows,
@@ -3599,7 +3696,10 @@ def _books_cli_files(d: Path, label="H", slower=0.0):
                                                 {"metric": "pooled decode ms/token", "sd_rel": 0.002}]},
               {"labels": ["v", "v2"], "rows": [{"metric": "total tok/s/GPU", "sd_rel": 0.006},
                                                {"metric": "P90 interactivity tok/s/user", "sd_rel": 0.02},
-                                               {"metric": "pooled decode ms/token", "sd_rel": 0.004}]}]
+                                               {"metric": "pooled decode ms/token", "sd_rel": 0.004}]},
+              {"labels": ["v2", "v"], "rows": [{"metric": "total tok/s/GPU", "sd_rel": 0.005},
+                                               {"metric": "P90 interactivity tok/s/user", "sd_rel": 0.014},
+                                               {"metric": "pooled decode ms/token", "sd_rel": 0.006}]}]
     files = {}
     for name, obj in (("itl-ts", it), ("steps-v", st), ("itl-v", ref_itl), ("rt", {"inputs": recs, "groups": groups})):
         files[name] = d / f"{name}-{label}.json"
