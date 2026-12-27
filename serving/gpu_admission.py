@@ -53,8 +53,10 @@ served_env also for the served environment, KV_SERVED_ENV_RULE; a reference engi
 in the table is not-applicable, KV_REFERENCE_RULE: --engine ENGINE); the tolerated gaps are listed. A measurement
 window whose only violations are sampler gaps and the presence of no-compute visitors (NO_COMPUTE_VISITOR_RULE) is
 admissible when it passes SAMPLER_GAP_RULE (judge_gaps(), gap_tolerance(), whose conditions the load-window rule
-reads): only other users' processes void it, the gap limits hold, and our own server's processes and memory across a
-gap are recorded, not required; its verdict lists every gap, visitor and each condition's outcome (gap_rule).
+reads): only other users' processes void it, the gap limits hold in the warm-up and profile windows only
+(gap_limits_apply(), GAP_LIMIT_WINDOWS: the AgentX measured client's window; a GSM8K window's gaps are listed, recorded
+only), and our own server's processes and memory across a gap are recorded, not required; its verdict lists every
+gap, visitor and each condition's outcome (gap_rule).
 
   gpu_admission.py rejudge --point DIR [--measure NAME ...] [--attribution drm-vram|placement]
 
@@ -1577,6 +1579,7 @@ def window_verdict(
     match_slack: int = 0,
     near_slack: int = VERDICT_NEAR_SLACK_BYTES,
     exporters: bool = True,
+    window_name: str | None = None,
 ) -> dict:
     """Apply ADMISSIBILITY_RULE to a window's samples (the first is the pre-window baseline).
 
@@ -1584,7 +1587,9 @@ def window_verdict(
     only; a verdict that admits a measurement is always computed with the default 0. ``near_slack`` (bytes) is
     the absolute bound of the second pass, which runs only when it exceeds ``match_slack`` (default
     VERDICT_NEAR_SLACK_BYTES; 0 reproduces the verdict before the second pass). ``exporters`` False leaves the
-    fourth pass (EXPORTER_RULE) out, as placement's drm-vram cross-check does.
+    fourth pass (EXPORTER_RULE) out, as placement's drm-vram cross-check does. ``window_name`` (window_name_of
+    its directory) is recorded as the verdict's window_name, which SAMPLER_GAP_RULE's gap limits read
+    (gap_limits_apply; None: they hold).
     """
     samples = [_norm_sample(s) for s in samples]
     gpu_ids = list(meta["gpu_ids"])
@@ -1849,6 +1854,8 @@ def window_verdict(
         },
         "violations": violations,
     }
+    if window_name is not None:
+        verdict["window_name"] = window_name
     return judge_gaps(verdict, samples)
 
 
@@ -2673,7 +2680,7 @@ def read_window(out: Path) -> tuple[dict, list[dict]]:
 
 def write_verdict(out: Path, near_slack: int = VERDICT_NEAR_SLACK_BYTES) -> dict:
     """Recompute out/verdict.json from out/window.json and out/samples.jsonl."""
-    verdict = window_verdict(*read_window(out), near_slack=near_slack)
+    verdict = window_verdict(*read_window(out), near_slack=near_slack, window_name=window_name_of(out))
     verdict["samples_file"] = {
         "path": str((out / "samples.jsonl").resolve()),
         "sha256": _sha256(out / "samples.jsonl"),
@@ -3047,11 +3054,13 @@ def visitor_checks(verdict: dict, samples: list[dict], max_visit_s: float = NO_C
             "violation_pids": sorted(kinds_by_pid, key=lambda pid: (len(pid), pid)), "allowed": allowed}
 
 
-def no_compute_visitors(meta: dict, samples: list[dict], max_visit_s: float = NO_COMPUTE_VISITOR_MAX_S) -> dict:
+def no_compute_visitors(meta: dict, samples: list[dict], max_visit_s: float = NO_COMPUTE_VISITOR_MAX_S,
+                        window_name: str | None = None) -> dict:
     """NO_COMPUTE_VISITOR_RULE over one window: each foreign KFD PID-GPU pair (visitor_checks), the window verdict's
     violations by kind and pid, whether ADMISSIBILITY_RULE alone admits it (window_verdict_admissible: no violation
-    at all) and the window's verdict under the rule with SAMPLER_GAP_RULE (``max_visit_s`` the longest visit)."""
-    verdict = window_verdict(meta, samples)
+    at all) and the window's verdict under the rule with SAMPLER_GAP_RULE (``max_visit_s`` the longest visit;
+    ``window_name``: window_verdict's)."""
+    verdict = window_verdict(meta, samples, window_name=window_name)
     res = visitor_checks(verdict, samples, max_visit_s)
     judged = judge_gaps(dict(verdict), samples, max_visit_s=max_visit_s)
     samples = [_norm_sample(x) for x in samples]
@@ -3125,6 +3134,26 @@ def _violation_kinds(verdict: dict) -> dict[str, int]:
 
 SAMPLER_GAP_MAX_S = 30.0
 SAMPLER_GAP_MAX_FRACTION = 0.01
+# The warm-up and profile windows, the only measurement windows the gap limits (SAMPLER_GAP_MAX_S,
+# SAMPLER_GAP_MAX_FRACTION) hold in (the user's amendment of 2026-12-26): the AgentX measured client's window, which
+# holds its warm-up and its profile (manage_server.py's agentic-c<N> clients, with their -fast-warmup and -warmup-N
+# variants), matched to the whole window name.
+GAP_LIMIT_WINDOWS = r"agentic-c[0-9]+(?:-fast-warmup|-warmup-[0-9]+)?"
+
+
+def window_name_of(directory: Path | str) -> str:
+    """A recorded window's name as its point records it: NAME of measure/NAME/admission (or admission-measured),
+    else the directory's own name (load-window, snapshot-first)."""
+    path = Path(directory)
+    return path.parent.name if path.name in ("admission", "admission-measured") else path.name
+
+
+def gap_limits_apply(window_name: str | None) -> bool:
+    """Whether SAMPLER_GAP_RULE's gap limits (no gap over 30 s, all gaps under 1 % of the window) hold in a window:
+    in the warm-up and profile windows (the name matches GAP_LIMIT_WINDOWS) and in a window whose name is not
+    known (None: as before the names were read); in no other window, whose gaps are listed, recorded only."""
+    return window_name is None or re.fullmatch(GAP_LIMIT_WINDOWS, str(window_name)) is not None
+
 SAMPLER_GAP_RULE = (
     "sampler-gap rule, as the user amended the void rule on 2026-12-26 (campaign dsv41-mi355-dep8-catch-up-vllm: "
     "only other users' processes void a window): a host stall does not void a window by itself. A measurement "
@@ -3135,7 +3164,11 @@ SAMPLER_GAP_RULE = (
     "KFD PID in the pre-window sample) and none in any sample (no KFD PID on a measured GPU that the verdict does "
     "not attribute to the own process groups, a visitor passing NO_COMPUTE_VISITOR_RULE excepted); (2) no single gap "
     f"exceeds {SAMPLER_GAP_MAX_S:g} s; and (3) all gaps together are under {SAMPLER_GAP_MAX_FRACTION * 100:g} % of the "
-    "window (first to last sample), whatever our own server's processes or memory did across a gap: the GPUs' "
+    "window (first to last sample), conditions 2 and 3 (the gap limits) holding only in the warm-up and profile "
+    "windows (gap_limits_apply: a window whose name, the measure NAME of measure/NAME/admission as the point "
+    "records it, matches GAP_LIMIT_WINDOWS, or whose name is not known; in any other measurement window, such as a "
+    "GSM8K window, each gap's length and the gaps' total and fraction are listed, recorded only), whatever our own "
+    "server's processes or memory did across a gap: the GPUs' "
     "process set (KFD PIDs per measured GPU) and our server's memory on each measured GPU (VRAM of the own KFD PIDs, "
     "summed per GPU) on both sides of every gap are recorded (process_set_across_gaps, own_memory_across_gaps), not "
     "required (a foreign PID on either side of a gap is in a sample, so condition 1 judges it). Each gap is listed "
@@ -3305,6 +3338,10 @@ def gap_tolerance(verdict: dict | None, samples: list[dict] | None = None, own_v
     total = round(sum(x for x in lengths if x is not None), 3)
     fraction = total / span if span else None
     long_gaps = [x for x in lengths if x is None or x > SAMPLER_GAP_MAX_S]
+    name = verdict.get("window_name")
+    limits = gap_limits_apply(name)
+    recorded = "" if limits else (f" (recorded only: {name} is not a warm-up or profile window, GAP_LIMIT_WINDOWS "
+                                  f"{GAP_LIMIT_WINDOWS})")
 
     def across(changed: list, what: str) -> dict:
         if unchecked:
@@ -3346,18 +3383,20 @@ def gap_tolerance(verdict: dict | None, samples: list[dict] | None = None, own_v
         "process_set_across_gaps": across(changed_set, "the KFD process set per measured GPU"),
         "own_memory_across_gaps": across(changed_vram, "our server's VRAM per measured GPU"),
         "max_gap": {
-            "ok": not long_gaps, "limit_s": SAMPLER_GAP_MAX_S, "max_gap_s": max(lengths, default=None),
-            "reason": f"no gap over {SAMPLER_GAP_MAX_S:g} s" if not long_gaps
-            else f"gap(s) over {SAMPLER_GAP_MAX_S:g} s: " + ", ".join(map(str, long_gaps)),
+            "ok": not limits or not long_gaps, "required": limits,
+            "limit_s": SAMPLER_GAP_MAX_S, "max_gap_s": max(lengths, default=None),
+            "reason": (f"no gap over {SAMPLER_GAP_MAX_S:g} s" if not long_gaps
+                       else f"gap(s) over {SAMPLER_GAP_MAX_S:g} s: " + ", ".join(map(str, long_gaps))) + recorded,
         },
         "gap_fraction": {
-            "ok": not gaps or (fraction is not None and fraction < SAMPLER_GAP_MAX_FRACTION),
-            "limit": SAMPLER_GAP_MAX_FRACTION, "gaps_total_s": total,
+            "ok": not limits or not gaps or (fraction is not None and fraction < SAMPLER_GAP_MAX_FRACTION),
+            "required": limits, "limit": SAMPLER_GAP_MAX_FRACTION, "gaps_total_s": total,
             "window_s": round(span, 3) if span is not None else None,
             "fraction": round(fraction, 6) if fraction is not None else None,
-            "reason": f"gaps total {total} s of a {span:.3f} s window "
-            f"({'<' if fraction < SAMPLER_GAP_MAX_FRACTION else '>='} {SAMPLER_GAP_MAX_FRACTION:.0%})"
-            if fraction is not None else ("no sampler gap" if not gaps else "window length unknown"),
+            "reason": (f"gaps total {total} s of a {span:.3f} s window "
+                       f"({'<' if fraction < SAMPLER_GAP_MAX_FRACTION else '>='} {SAMPLER_GAP_MAX_FRACTION:.0%})"
+                       if fraction is not None else ("no sampler gap" if not gaps else "window length unknown"))
+            + recorded,
         },
     }
     if own_vram_growth_mib:
@@ -3367,7 +3406,8 @@ def gap_tolerance(verdict: dict | None, samples: list[dict] | None = None, own_v
             memory["tolerated_growth"] = grown
     failed = [name for name, c in conditions.items() if not c["ok"]]
     out = {"rule": sampler_gap_rule(own_vram_growth_mib), "tolerated": not failed, "gaps": gaps,
-           "conditions": conditions, "failed": failed}
+           "conditions": conditions, "failed": failed,
+           "gap_limits": {"window": name, "apply": limits, "windows": GAP_LIMIT_WINDOWS}}
     if checked is not None:
         out["visitor_rule"] = NO_COMPUTE_VISITOR_RULE.replace("MAX s", f"{max_visit_s:g} s")
         out["visitors"] = checked["visitors"]
@@ -3913,7 +3953,7 @@ def rejudge_window(directory: Path, samples_path: Path | None = None, attributio
         if attribution is not None:
             rejudged.update(attribution=attribution, recorded_attribution=meta.get("attribution", "drm-vram"))
             meta = {**meta, "attribution": attribution}
-        verdict = window_verdict(meta, samples)
+        verdict = window_verdict(meta, samples, window_name=window_name_of(directory))
         if own_vram_growth_mib:
             verdict = judge_gaps(verdict, samples, own_vram_growth_mib)
             rejudged["own_vram_growth_mib"] = own_vram_growth_mib
@@ -3924,7 +3964,8 @@ def rejudge_window(directory: Path, samples_path: Path | None = None, attributio
     if stored is None:
         return {"admissible": False, "violations": [{"kind": "no-verdict"}],
                 "rejudged": {**source, "from": "nothing (no samples, no verdict.json)"}}
-    verdict = judge_gaps(dict(stored), None, own_vram_growth_mib)
+    verdict = judge_gaps({**stored, "window_name": stored.get("window_name", window_name_of(directory))}, None,
+                         own_vram_growth_mib)
     if own_vram_growth_mib:
         source["own_vram_growth_mib"] = own_vram_growth_mib
     return {**_with_load_judgement(verdict, None), "rejudged": {**source, "from": "verdict.json (samples not kept)"}}
@@ -4558,7 +4599,7 @@ def _window_main(argv: list[str]) -> int:
         if args.no_compute_visitors:
             results = {}
             for out in args.out:
-                res = no_compute_visitors(*read_window(out), args.max_visit_s)
+                res = no_compute_visitors(*read_window(out), args.max_visit_s, window_name_of(out))
                 results[str(out)] = res
                 print(f"== {out}")
                 print(render_no_compute_visitors(res))
