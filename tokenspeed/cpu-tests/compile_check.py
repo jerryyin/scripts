@@ -292,7 +292,10 @@ line. Without --configs the output is unchanged.
 Each run also ends in the MXFP8 launch flags its rows launch with beside main's (LAUNCH_FLAGS_RULE): ' lds-scales'
 and ' scale-chunk=C' on the decode kernel (T1c, T5a), ' desc-walk' and ' quadrant-store' on the 256x256 tile (T5b),
 each only where on (--json: "launch_flags", only when not empty), so rows a region leaves to main print main's line
-and a tree without them prints what it did before; rows with other flags are another run.
+and a tree without them prints what it did before; rows with other flags are another run. A large-tile row (not the
+preshuffled 128x256 tile) of a tree whose mm.py has _nt_store_launch_option also ends in ' nt-store' where that
+function, called with the row's M, N, K and splits (NT_STORE_RULE), gives NT_STORE_ALLOWED (P2n, r3-gemm:
+non-temporal output stores; its switch TOKENSPEED_DSV41_MXFP8_NT_STORE is read at import from route's environment).
 With --outside MODULE:TABLE (OUTSIDE_RULE) each --shape routes only the rows of --rows that TREE's region table
 TABLE (a tokenspeed_kernel.regions RegionTable, imported from MODULE of TREE) leaves to main: its outside_spans
 for the key (the stand-in platform's tag, any model and layout, the shape (N, K)), each span routed on its own,
@@ -619,13 +622,60 @@ LAUNCH_FLAGS_RULE = (
     "(gluon_mm_mxfp8_gfx950) desc-walk and quadrant-store (T5b: DESC_WALK_ALLOWED and QUADRANT_STORE_ALLOWED as "
     "mm._large_tile_launch_options(M, N, K) gives them, or as the switches mm.MXFP8_DESC_WALK and "
     "mm.MXFP8_QUADRANT_STORE set them in a tree without it; DESC_WALK also needs an even K walk, K % MXFP8_K_UNROLL "
-    "== 0). A tree with none of these (main) prints none; the switches are read once, from route's environment")
+    "== 0). On the large tile (any tile but the preshuffled 128x256) nt-store (P2n: NT_STORE_ALLOWED where "
+    "mm._nt_store_launch_option gives it, NT_STORE_RULE). A tree with none of these (main) prints none; the switches "
+    "are read once, from route's environment")
+
+
+NT_STORE_RULE = (
+    "route's nt-store flag (r3-tk1, from r3-gemm's finding that route printed the non-temporal-store rows as unset): "
+    "on a large-tile row (gluon_mm_mxfp8_gfx950, not the preshuffled 128x256 tile) of a tree whose mm.py defines "
+    "_nt_store_launch_option, that function is called with the row's values by parameter name (case ignored): m, "
+    "rows -> M; n -> N; k -> K; any name holding 'split' -> the row's splits (_native_launch_config's, else "
+    "_mxfp8_num_splits'); ue8m0 -> True and fp32_scales -> False (route's call has UE8M0 scales); block_m, block_n -> "
+    "the tile; a parameter with a default and no such name keeps its default, one without is refused. A mapping "
+    "result flags the row where its NT_STORE_ALLOWED is true, any other result where it is truthy. A tree without the "
+    "function prints what it did before")
+
+
+def nt_store_allowed(mm, m: int, n: int, k: int, splits, block=None) -> bool:
+    """NT_STORE_RULE: whether the tree's mm._nt_store_launch_option turns NT_STORE_ALLOWED on for this row."""
+    fn = getattr(mm, "_nt_store_launch_option", None)
+    if fn is None:
+        return False
+    if splits is None and hasattr(mm, "_mxfp8_num_splits"):
+        splits = mm._mxfp8_num_splits(m, n, k)
+    known = {"m": m, "rows": m, "n": n, "k": k, "ue8m0": True, "fp32_scales": False,
+             "block_m": block[0] if block else None, "block_n": block[1] if block else None}
+    args, kwargs = [], {}
+    for name, param in inspect.signature(fn).parameters.items():
+        if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
+            continue
+        key = name.lower()
+        if "split" in key:
+            value = splits
+        elif key in known and known[key] is not None:
+            value = known[key]
+        elif param.default is not param.empty:
+            continue
+        else:
+            raise SystemExit(f"compile_check.py route: mm._nt_store_launch_option's parameter {name!r} is none route "
+                             f"knows (NT_STORE_RULE)")
+        if param.kind is param.POSITIONAL_ONLY:
+            args.append(value)
+        else:
+            kwargs[name] = value
+    got = fn(*args, **kwargs)
+    if hasattr(got, "get"):
+        return bool(got.get("NT_STORE_ALLOWED", False))
+    return bool(got)
 
 
 def launch_flags(mm, mm_decode, kernel: str, m: int, n: int, k: int, decode_cfg=None, block=None,
-                 marked: bool = False, a_scales=None, b_scales=None) -> list[str]:
+                 marked: bool = False, a_scales=None, b_scales=None, splits=None) -> list[str]:
     """LAUNCH_FLAGS_RULE's flags of one row: mm and mm_decode are the tree's gfx950 mxfp8 mm and decode modules,
-    decode_cfg the decode config of a decode-kernel row, block (BLOCK_M, BLOCK_N) the large tile's."""
+    decode_cfg the decode config of a decode-kernel row, block (BLOCK_M, BLOCK_N) the large tile's (None for the
+    preshuffled tile), splits the large tile's K splits where route knows them."""
     flags = []
     if kernel == "gluon_mm_mxfp8_decode_gfx950" and hasattr(mm_decode, "_lds_scales") and decode_cfg is not None:
         regions = getattr(mm_decode, "dep8_regions", None)
@@ -646,6 +696,8 @@ def launch_flags(mm, mm_decode, kernel: str, m: int, n: int, k: int, decode_cfg=
             walk, quadrant = getattr(mm, "MXFP8_DESC_WALK", False), getattr(mm, "MXFP8_QUADRANT_STORE", False)
         flags += ["desc-walk"] if walk and k % getattr(mm, "MXFP8_K_UNROLL", 1) == 0 else []
         flags += ["quadrant-store"] if quadrant else []
+    if kernel == "gluon_mm_mxfp8_gfx950" and block is not None and nt_store_allowed(mm, m, n, k, splits, block):
+        flags += ["nt-store"]
     return flags
 
 
@@ -708,7 +760,8 @@ def mm_route(ts_src: Path, shapes: list[tuple[str, int, int]], rows: range, b_pr
     except ImportError:  # a tree without the decode kernel has none of its flags
         mm_decode = None
     flagged = hasattr(mm_decode, "_lds_scales") or hasattr(mm, "_large_tile_launch_options") or hasattr(
-        mm, "MXFP8_DESC_WALK")  # LAUNCH_FLAGS_RULE: a tree without them (main) takes none of their calls
+        mm, "MXFP8_DESC_WALK") or hasattr(mm, "_nt_store_launch_option")  # LAUNCH_FLAGS_RULE: a tree without them
+    # (main) takes none of their calls
     runs = []
     for name, n, k in shapes:
         b, b_s = cpu((n, k), torch.float8_e4m3fn), cpu((n, k // 32), torch.uint8)
@@ -733,7 +786,7 @@ def mm_route(ts_src: Path, shapes: list[tuple[str, int, int]], rows: range, b_pr
                 dec = decode_config(m, n, k, marked)
                 if configs:
                     tile, splits = "dec" + ",".join(map(str, dec)), dec[6]
-            flags = (launch_flags(mm, mm_decode, kernel, m, n, k, dec, block, marked, a_s, b_s) if flagged
+            flags = (launch_flags(mm, mm_decode, kernel, m, n, k, dec, block, marked, a_s, b_s, splits) if flagged
                      else [])
             last = runs[-1] if runs else None
             if (last and last["name"] == name and last["last"] == m - 1 and last["kernel"] == kernel

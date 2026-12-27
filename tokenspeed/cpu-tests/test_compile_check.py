@@ -1508,7 +1508,8 @@ def _fake_route_tree(tmp_path, monkeypatch, flags):
     """A TokenSpeed stand-in for route (no TokenSpeed import): the decode kernel up to 256 rows (config
     128,64,128,2,2,4,1,8), the 256x256 tile above; flags "main" (no launch flag), "regions" (50361f2e's: the DEP8
     launch options from 200 rows through dep8_regions and _large_tile_launch_options) or "switches" (a937d3a1's:
-    LDS scales on every row, MXFP8_DESC_WALK on, MXFP8_QUADRANT_STORE off)."""
+    LDS scales on every row, MXFP8_DESC_WALK on, MXFP8_QUADRANT_STORE off) or "nt" ("regions" with r3-gemm's
+    mm._nt_store_launch_option: NT_STORE_ALLOWED on one-split rows 258-259, the rows below 258 at two splits)."""
     import types
     (tmp_path / pcc.TREE_FILES["mxfp8_large"][0]).parent.mkdir(parents=True)
     (tmp_path / pcc.TREE_FILES["mxfp8_large"][0]).write_text("")
@@ -1527,7 +1528,12 @@ def _fake_route_tree(tmp_path, monkeypatch, flags):
         decode._lds_scales = lambda config, k, a_s, b_s, stride: a_s.dtype.itemsize == 1 and k % config[2] == 0
         decode._scale_chunk = lambda config, k, lds: 8 if lds else 1
         decode._PER_STAGE_SCALE_CONFIGS = frozenset()
-    if flags == "regions":
+    if flags == "nt":  # r3-gemm's P2n: one-split large-tile rows of its region (here 258-259) store non-temporally
+        mm._native_launch_config = lambda m, n, k: types.SimpleNamespace(block_m=256, block_n=256,
+                                                                        splits=2 if m < 258 else 1)
+        mm._nt_store_launch_option = lambda M, N, K, num_splits, fp32_scales=True: (
+            {"NT_STORE_ALLOWED": True} if num_splits == 1 and not fp32_scales and 258 <= M <= 259 else {})
+    if flags in ("regions", "nt"):
         decode.dep8_regions = types.SimpleNamespace(uses_launch_options=lambda n, k, m: m >= 200)
         mm._large_tile_launch_options = lambda m, n, k: {} if m >= 200 else {"DESC_WALK_ALLOWED": False,
                                                                               "QUADRANT_STORE_ALLOWED": False}
@@ -1563,6 +1569,35 @@ def test_route_prints_the_mxfp8_launch_flags_where_they_are_on(tmp_path, monkeyp
     got = [r.get("launch_flags") for r in json.loads(capsys.readouterr().out)]
     assert got == {"main": [None], "regions": [None, ["lds-scales", "scale-chunk=8"]],
                    "switches": [["lds-scales", "scale-chunk=8"]]}[flags]
+
+
+def test_route_prints_nt_store_where_the_trees_option_gives_it(tmp_path, monkeypatch, capsys):
+    """NT_STORE_RULE (r3-tk1, r3-gemm's finding): a tree whose mm.py has _nt_store_launch_option gets ' nt-store'
+    after the other launch flags on the large-tile rows where the function, called with the row's M, N, K and splits
+    and UE8M0 scales, gives NT_STORE_ALLOWED; a two-split row and a row outside its region print as before (the
+    "regions" tree's lines, test_route_prints_the_mxfp8_launch_flags_where_they_are_on)."""
+    pytest.importorskip("torch")
+    _fake_route_tree(tmp_path, monkeypatch, "nt")
+    assert pcc.main(["route", "--ts-src", str(tmp_path), "--shape", "x=4096,1280", "--rows", "255-261"]) == 0
+    head = "x 4096,1280 rows "
+    assert capsys.readouterr().out.splitlines() == [
+        head + "255-256 kernel=gluon_mm_mxfp8_decode_gfx950 tile=- splits=- lds-scales scale-chunk=8",
+        head + "257-257 kernel=gluon_mm_mxfp8_gfx950 tile=256x256 splits=2 desc-walk quadrant-store",
+        head + "258-259 kernel=gluon_mm_mxfp8_gfx950 tile=256x256 splits=1 desc-walk quadrant-store nt-store",
+        head + "260-261 kernel=gluon_mm_mxfp8_gfx950 tile=256x256 splits=1 desc-walk quadrant-store"]
+    assert pcc.main(["route", "--ts-src", str(tmp_path), "--shape", "x=4096,1280", "--rows", "259-260", "--json"]) == 0
+    import json
+    assert [r["launch_flags"] for r in json.loads(capsys.readouterr().out)] == [
+        ["desc-walk", "quadrant-store", "nt-store"], ["desc-walk", "quadrant-store"]]
+    import types
+    mm = types.SimpleNamespace(_mxfp8_num_splits=lambda m, n, k: 1)
+    mm._nt_store_launch_option = lambda m, n, k, *, splits, ue8m0: splits == 1 and ue8m0  # a plain bool, keywords
+    assert pcc.nt_store_allowed(mm, 300, 4096, 1280, None, (256, 256)) is True  # splits from _mxfp8_num_splits
+    assert pcc.nt_store_allowed(mm, 300, 4096, 1280, 2, (256, 256)) is False
+    assert pcc.nt_store_allowed(types.SimpleNamespace(), 300, 4096, 1280, 1) is False  # no function: as before
+    mm._nt_store_launch_option = lambda m, n, k, scale_kind: True
+    with pytest.raises(SystemExit, match="scale_kind"):
+        pcc.nt_store_allowed(mm, 300, 4096, 1280, 1, (256, 256))
 
 
 @pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to list its MXFP8 "
