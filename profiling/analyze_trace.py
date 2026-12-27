@@ -31,7 +31,12 @@ symbol_geometry.csv: per kernel symbol, its workgroups inside the analysed steps
 (before the first anchor / step, e.g. a phase's prefill), as min/median/max and launch counts.
 --geometry-durations REGEX writes geometry_durations.csv: per rank, kernel symbol matching REGEX and workgroup count, the
 launches inside the analysed steps and their duration (mean, p10, p50, p90 us), e.g. how a kernel's time follows its
-grid (an attention launched one workgroup a query row: its time against the rows).
+grid (an attention launched one workgroup a query row: its time against the rows). --geometry-by-size keys those
+launches by workgroup size too (a workgroup_size column in geometry_durations.csv and geometry_bins.csv), so one symbol
+launched at one grid with two block sizes (a kernel at 4 and at 8 warps) gives a row each (GEOMETRY_BY_SIZE_RULE).
+--geometry-context REGEX keys them by the grid of the latest launch of a symbol matching REGEX before each too (a
+context_workgroups column), e.g. a kernel looping over row blocks in one program told apart by the rows of the call
+before it (GEOMETRY_CONTEXT_RULE).
 --window START:END keeps only kernels starting START..END s after the rank's
 first kernel; --segment K [--segment-gap S] keeps the K-th stretch of GPU activity separated by
 idle > S s (one client phase of a trace of a whole server run, e.g. -1 for the last request).
@@ -117,6 +122,15 @@ LDS_RULE = ("lds_static_bytes is rocprofv3's LDS_Block_Size: the kernel descript
             "(.group_segment_fixed_size); a launch's dynamic LDS (all of a Triton or Gluon kernel's) is not traced, so "
             "such a kernel reads 0 there. lds_bytes is static + dynamic per workgroup from --kernel-lds (code-object and "
             "Triton metadata), empty when not given or not known for the kernel")
+GEOMETRY_BY_SIZE_RULE = (
+    "--geometry-by-size keys each --geometry-durations launch by its workgroup size (work-items, rocprofv3's "
+    "Workgroup_Size_X*Y*Z) as well as its workgroups, so one symbol launched at one grid with two block sizes (a "
+    "kernel at 4 and at 8 warps) gives one row per size")
+GEOMETRY_CONTEXT_RULE = (
+    "--geometry-context REGEX keys each --geometry-durations launch by the workgroups of the latest launch before it "
+    "(GPU start order over every queue of the rank, inside the analysed steps, carried across steps) of a symbol "
+    "matching REGEX; empty before the first such launch. A launch that matches both regexes is keyed by the context "
+    "before it, then becomes the context")
 
 
 def _amdgcn_static_lds(path):
@@ -455,6 +469,17 @@ def main():
     ap.add_argument("--geometry-durations", metavar="REGEX",
                     help="write geometry_durations.csv: per rank, kernel symbol matching REGEX and workgroup count, "
                          "the launches inside the analysed steps and their duration (mean, p10, p50, p90 us)")
+    ap.add_argument("--geometry-by-size", action="store_true",
+                    help="with --geometry-durations: key each launch by its workgroup size (work-items) too, a "
+                         "workgroup_size column after workgroups in geometry_durations.csv and after kernel in "
+                         "geometry_bins.csv: two launch configurations of one symbol at the same grid (a kernel at "
+                         "4 and at 8 warps) are kept apart (GEOMETRY_BY_SIZE_RULE)")
+    ap.add_argument("--geometry-context", metavar="REGEX",
+                    help="with --geometry-durations: key each launch also by the workgroups of the latest launch "
+                         "before it (GPU start order, same rank, inside the analysed steps) of a symbol matching REGEX, "
+                         "a context_workgroups column (empty before the first): a kernel whose grid does not follow "
+                         "its rows (a loop over row blocks in one program) is told apart by the grid of a sibling "
+                         "launched with the same rows (GEOMETRY_CONTEXT_RULE)")
     ap.add_argument("--geometry-bins", metavar="NAME=LO-HI[,NAME=LO-HI...]",
                     help="with --geometry-durations, also write geometry_bins.csv: per kernel symbol and named bin "
                          "of workgroup counts [LO, HI] (inclusive), the launches of every rank pooled, their "
@@ -528,6 +553,9 @@ def main():
         ap.error("--pass-busy splits by kind of pass: give --pass-kind")
     if a.pass_kind_joint_us is not None and not a.pass_kind:
         ap.error("--pass-kind-joint-us needs --pass-kind")
+    if (a.geometry_by_size or a.geometry_context) and not a.geometry_durations:
+        ap.error("--geometry-by-size and --geometry-context key --geometry-durations launches: give "
+                 "--geometry-durations too")
     if (a.stats_context or a.stats_step_mark) and not a.kernel_stats:
         ap.error("--stats-context and --stats-step-mark split --kernel-stats rows: give --kernel-stats too")
     if a.launch_runs_mark and not a.launch_runs:
@@ -552,8 +580,10 @@ def main():
     cache = {}
     per_rank = {}  # rank -> list of step dicts
     geo = defaultdict(lambda: defaultdict(lambda: {"in": [], "out": []}))  # rank -> symbol -> workgroups
-    gdur = defaultdict(lambda: defaultdict(list))  # --geometry-durations: rank -> (symbol, workgroups) -> us
+    # --geometry-durations: rank -> (symbol, workgroups, workgroup size or None, context workgroups or None) -> us
+    gdur = defaultdict(lambda: defaultdict(list))
     gdur_rx = re.compile(a.geometry_durations) if a.geometry_durations else None
+    gctx_rx = re.compile(a.geometry_context) if a.geometry_context else None
     kern_tot = defaultdict(lambda: defaultdict(lambda: [0.0, 0]))
     # --kernel-stats: symbol -> dispatches (geo_us: the time of the dispatches with a geometry)
     kstats = defaultdict(lambda: {"dur": [], "geo": [], "ranks": set(), "geo_us": 0.0})
@@ -590,10 +620,14 @@ def main():
                         if geom(k):
                             geo[rk][k[2]]["in"].append(geom(k)[0])
             if gdur_rx:
+                ctx = None
                 for _t0, ks in steps[a.skip_steps:len(steps) - a.skip_steps] if a.skip_steps else steps:
-                    for k in ks:
+                    for k in sorted(ks, key=lambda k: k[0]) if gctx_rx else ks:
                         if geom(k) and gdur_rx.search(k[2]):
-                            gdur[rk][(k[2], geom(k)[0])].append(k[1])
+                            size = geom(k)[1] if a.geometry_by_size else None
+                            gdur[rk][(k[2], geom(k)[0], size, ctx)].append(k[1])
+                        if gctx_rx and geom(k) and gctx_rx.search(k[2]):
+                            ctx = geom(k)[0]
             if a.skip_steps and len(steps) > 2 * a.skip_steps and nexts is None:
                 steps = steps[a.skip_steps:-a.skip_steps]
             out = []
@@ -724,10 +758,11 @@ def main():
     if a.symbol_geometry:
         write_symbol_geometry(os.path.join(a.out, "symbol_geometry.csv"), geo, ranks)
     if gdur_rx:
-        write_geometry_durations(os.path.join(a.out, "geometry_durations.csv"), gdur, ranks)
+        write_geometry_durations(os.path.join(a.out, "geometry_durations.csv"), gdur, ranks, a.geometry_by_size,
+                                 bool(gctx_rx))
         if a.geometry_bins:
             write_geometry_bins(os.path.join(a.out, "geometry_bins.csv"), gdur, ranks,
-                                parse_geometry_bins(a.geometry_bins))
+                                parse_geometry_bins(a.geometry_bins), a.geometry_by_size, bool(gctx_rx))
     if lr_rx:
         write_launch_runs(os.path.join(a.out, "launch_runs.csv"), lruns, lr_steps)
     if a.kernel_stats:
@@ -1153,17 +1188,24 @@ def geometry_quantiles(v):
     return [v[min(len(v) - 1, int(f * len(v)))] for f in (0.1, 0.5, 0.9)]
 
 
-def write_geometry_durations(path, gdur, ranks):
+def write_geometry_durations(path, gdur, ranks, by_size=False, by_context=False):
     """--geometry-durations: per rank, kernel symbol and workgroup count, the launches inside the analysed steps and
-    their duration mean / p10 / p50 / p90 (us, nearest-rank percentiles), rows by symbol then workgroups."""
+    their duration mean / p10 / p50 / p90 (us, nearest-rank percentiles), rows by symbol then workgroups; with
+    by_size (--geometry-by-size) also by workgroup size, a workgroup_size column after workgroups; with by_context
+    (--geometry-context) also by the context launch's workgroups, a context_workgroups column after those."""
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["rank", "kernel", "workgroups", "launches", "us_mean", "us_p10", "us_p50", "us_p90"])
+        w.writerow(["rank", "kernel", "workgroups"] + (["workgroup_size"] if by_size else [])
+                   + (["context_workgroups"] if by_context else [])
+                   + ["launches", "us_mean", "us_p10", "us_p50", "us_p90"])
         for rk in ranks:
-            for (name, wg), v in sorted(gdur[rk].items()):
+            for (name, wg, size, ctx), v in sorted(gdur[rk].items(),
+                                                   key=lambda x: (x[0][0], x[0][1], x[0][2] or 0, x[0][3] or 0)):
                 v = sorted(v)
                 q = geometry_quantiles(v)
-                w.writerow([rk, name, wg, len(v), f"{sum(v) / len(v):.3f}"] + [f"{x:.3f}" for x in q])
+                w.writerow([rk, name, wg] + ([size] if by_size else [])
+                           + ([ctx if ctx is not None else ""] if by_context else [])
+                           + [len(v), f"{sum(v) / len(v):.3f}"] + [f"{x:.3f}" for x in q])
 
 
 def parse_geometry_bins(spec):
@@ -1177,29 +1219,34 @@ def parse_geometry_bins(spec):
     return bins
 
 
-def write_geometry_bins(path, gdur, ranks, bins):
+def write_geometry_bins(path, gdur, ranks, bins, by_size=False, by_context=False):
     """--geometry-bins: per kernel symbol and bin, the launches of every rank whose workgroup count lies in the bin,
     pooled: launches, workgroups mean, duration mean / p10 / p50 / p90 (us, nearest-rank percentiles); rows by symbol
-    then the bins' order; a bin without launches of a symbol is left out."""
-    pooled = defaultdict(lambda: defaultdict(list))  # symbol -> bin -> [(workgroups, us)]
+    then the bins' order; a bin without launches of a symbol is left out. With by_size (--geometry-by-size) per
+    symbol and workgroup size, a workgroup_size column after kernel; with by_context (--geometry-context) per context
+    workgroups too, a context_workgroups column after those."""
+    pooled = defaultdict(lambda: defaultdict(list))  # (symbol, size, context) -> bin -> [(workgroups, us)]
     for rk in ranks:
-        for (name, wg), v in gdur[rk].items():
+        for (name, wg, size, ctx), v in gdur[rk].items():
             for b, lo, hi in bins:
                 if lo <= wg <= hi:
-                    pooled[name][b] += [(wg, x) for x in v]
+                    pooled[(name, size, ctx)][b] += [(wg, x) for x in v]
     with open(path, "w", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["kernel", "bin", "lo", "hi", "launches", "workgroups_mean", "us_mean", "us_p10", "us_p50",
-                    "us_p90"])
-        for name in sorted(pooled):
+        w.writerow(["kernel"] + (["workgroup_size"] if by_size else [])
+                   + (["context_workgroups"] if by_context else []) + ["bin", "lo", "hi", "launches",
+                   "workgroups_mean", "us_mean", "us_p10", "us_p50", "us_p90"])
+        for name, size, ctx in sorted(pooled, key=lambda x: (x[0], x[1] or 0, x[2] or 0)):
             for b, lo, hi in bins:
-                pts = pooled[name].get(b)
+                pts = pooled[(name, size, ctx)].get(b)
                 if not pts:
                     continue
                 v = sorted(x for _, x in pts)
                 q = geometry_quantiles(v)
-                w.writerow([name, b, lo, hi, len(v), f"{sum(g for g, _ in pts) / len(pts):.1f}",
-                            f"{sum(v) / len(v):.3f}"] + [f"{x:.3f}" for x in q])
+                w.writerow([name] + ([size] if by_size else [])
+                           + ([ctx if ctx is not None else ""] if by_context else []) + [b, lo, hi, len(v),
+                           f"{sum(g for g, _ in pts) / len(pts):.1f}", f"{sum(v) / len(v):.3f}"]
+                           + [f"{x:.3f}" for x in q])
 
 
 def utc_iso(t_us, offset_s):

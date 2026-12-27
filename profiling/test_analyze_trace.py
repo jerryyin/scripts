@@ -147,6 +147,80 @@ def test_geometry_durations(tmp_path):
     assert r.returncode != 0 and "bad bin" in r.stderr
 
 
+def test_geometry_by_size_keeps_launch_configurations_apart(tmp_path):
+    """--geometry-by-size (GEOMETRY_BY_SIZE_RULE): one symbol launched at the same grid with two workgroup sizes (a
+    kernel at 4 and at 8 warps) gives one geometry_durations.csv row and one geometry_bins.csv row per size, each with
+    its workgroup_size; without the flag they are pooled as before."""
+    rows, t = [], 1_000_000
+    geo = {"Workgroup_Size_Y": 1, "Workgroup_Size_Z": 1, "Grid_Size_Y": 1, "Grid_Size_Z": 1}
+    launches = [("A_step", 64, 1, 1), ("rows", 256, 505, 30), ("rows", 512, 505, 20)] * 3
+    for name, size, wg, us in launches:
+        rows.append(dict(geo, Kernel_Name=name, Start_Timestamp=t, End_Timestamp=t + us * 1000, Agent_Id="1",
+                         Queue_Id="0", Workgroup_Size_X=size, Grid_Size_X=size * wg))
+        t += us * 1000 + 1000
+    trace = tmp_path / "t_kernel_trace.csv"
+    with open(trace, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [], "default": "other"}))
+    base = [sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--step-mode", "anchor",
+            "--anchor", "^A_", "--skip-steps", "0", "--geometry-durations", "^rows$", "--geometry-bins", "one=505-505"]
+    subprocess.run(base + ["--out", str(tmp_path / "by"), "--geometry-by-size", str(trace)], check=True,
+                   capture_output=True)
+    g = [(r["kernel"], int(r["workgroups"]), int(r["workgroup_size"]), int(r["launches"]), r["us_p50"])
+         for r in csv.DictReader(open(tmp_path / "by" / "geometry_durations.csv"))]
+    assert g == [("rows", 505, 256, 3, "30.000"), ("rows", 505, 512, 3, "20.000")]
+    b = [(r["kernel"], int(r["workgroup_size"]), r["bin"], int(r["launches"]), r["us_mean"])
+         for r in csv.DictReader(open(tmp_path / "by" / "geometry_bins.csv"))]
+    assert b == [("rows", 256, "one", 3, "30.000"), ("rows", 512, "one", 3, "20.000")]
+    subprocess.run(base + ["--out", str(tmp_path / "pooled"), str(trace)], check=True, capture_output=True)
+    pooled = list(csv.DictReader(open(tmp_path / "pooled" / "geometry_durations.csv")))
+    assert "workgroup_size" not in pooled[0]
+    assert [(r["kernel"], int(r["workgroups"]), int(r["launches"]), r["us_mean"]) for r in pooled] == \
+        [("rows", 505, 6, "25.000")]
+
+
+def test_geometry_context_keys_launches_by_the_latest_sibling_grid(tmp_path):
+    """--geometry-context REGEX (GEOMETRY_CONTEXT_RULE): a kernel launched at one grid for several row counts (a loop
+    over row blocks in one program) is keyed by the grid of the latest launch before it of a symbol matching REGEX (a
+    sibling whose grid follows the rows); launches before any such sibling have an empty context_workgroups."""
+    rows, t = [], 1_000_000
+    geo = {"Workgroup_Size_X": 256, "Workgroup_Size_Y": 1, "Workgroup_Size_Z": 1, "Grid_Size_Y": 1, "Grid_Size_Z": 1}
+    # (name, workgroups, us): a loop launch before any main launch, then main at 3 and at 6 row blocks, each followed by
+    # the loop at one program a tile (the same grid, 505)
+    launches = [("loop", 505, 7), ("main", 1515, 30), ("loop", 505, 10), ("loop", 505, 12),
+                ("main", 3030, 60), ("loop", 505, 20), ("main", 3030, 62), ("loop", 505, 22)]
+    for name, wg, us in launches:
+        rows.append(dict(geo, Kernel_Name=name, Start_Timestamp=t, End_Timestamp=t + us * 1000, Agent_Id="1",
+                         Queue_Id="0", Grid_Size_X=256 * wg))
+        t += us * 1000 + 1000
+    trace = tmp_path / "t_kernel_trace.csv"
+    with open(trace, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [], "default": "other"}))
+    subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out",
+                    str(tmp_path / "out"), "--step-mode", "gap", "--skip-steps", "0", "--geometry-durations",
+                    "^(loop|main)$", "--geometry-context", "^main$", "--geometry-bins", "one=505-505", str(trace)],
+                   check=True, capture_output=True)
+    g = [(r["kernel"], int(r["workgroups"]), r["context_workgroups"], int(r["launches"]), r["us_mean"])
+         for r in csv.DictReader(open(tmp_path / "out" / "geometry_durations.csv"))]
+    assert g == [("loop", 505, "", 1, "7.000"), ("loop", 505, "1515", 2, "11.000"), ("loop", 505, "3030", 2, "21.000"),
+                 ("main", 1515, "", 1, "30.000"), ("main", 3030, "1515", 1, "60.000"),
+                 ("main", 3030, "3030", 1, "62.000")]
+    b = [(r["kernel"], r["context_workgroups"], int(r["launches"]))
+         for r in csv.DictReader(open(tmp_path / "out" / "geometry_bins.csv"))]
+    assert b == [("loop", "", 1), ("loop", "1515", 2), ("loop", "3030", 2)]
+    r = subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out",
+                        str(tmp_path / "bad"), "--geometry-context", "^main$", str(trace)], capture_output=True,
+                       text=True)
+    assert r.returncode != 0 and "give --geometry-durations too" in r.stderr
+
+
 def test_launch_runs(tmp_path):
     """--launch-runs SYMBOL=JOIN: one call tiled over launches of the same Y workgroups, with only JOIN kernels between
     them, is one run (X summed); another Y, another symbol or any other kernel between ends a run; --launch-runs-mark
