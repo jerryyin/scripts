@@ -539,6 +539,19 @@
 #                          at start. G is a decimal >= 0 (digits and an optional fraction: 0.02, 0.01, 0); any other
 #                          value is refused. Needs RECIPE_EPLB=on: refused without it. Named eplb_min_gain=G after the
 #                          other RECIPE_EPLB_* items (eplb_route_hash=on included); default adds nothing
+#   RECIPE_EPLB_STEADY_STRIDE default | N -> N (an integer >= 2) exports TOKENSPEED_EPLB_STEADY_STRIDE=N in the
+#                          server's environment (every rank inherits it): after the first 12 live rebalances
+#                          (STEADY_AFTER_REBALANCES) only every N-th is planned and moved, the others declined with no
+#                          counter read, no move and no host wait, so the plan that is served counts every forward since
+#                          the last planned one (an interval of N x RECIPE_EPLB_INTERVAL once the placement has
+#                          converged, the first 12 at RECIPE_EPLB_INTERVAL). A TokenSpeed that carries the switch
+#                          (dsv41-mi355-dep8-catch-up-vllm r3-e1's diff: python/tokenspeed/runtime/utils/env.py
+#                          TOKENSPEED_EPLB_STEADY_STRIDE = EnvInt(0), read once by
+#                          python/tokenspeed/runtime/moe/expert_location_updater.py ExpertLocationUpdater) takes it; one
+#                          without it ignores the variable. Needs RECIPE_EPLB=on: refused without it, and any value but
+#                          default or an integer >= 2 is refused. Adds no flag. Named eplb_steady_stride=N after every
+#                          other RECIPE_EPLB_* item (eplb_min_gain=G included); default adds nothing. The server never
+#                          inherits TOKENSPEED_EPLB_STEADY_STRIDE from the caller (RECIPE_UNSET_ENV)
 #                          Every RECIPE_EPLB_* item follows the placement items above, in this order; a
 #                          RECIPE_EPLB_* other than its default without RECIPE_EPLB=on is refused, as TokenSpeed
 #                          refuses the flags without --enable-eplb.
@@ -1558,7 +1571,10 @@ recipe_apply_eplb_variant() {
   local window="${RECIPE_EPLB_WINDOW:-default}" chunk="${RECIPE_EPLB_LAYERS_PER_CHUNK:-default}"
   local algorithm="${RECIPE_EPLB_ALGORITHM:-auto}" draft="${RECIPE_EPLB_BALANCE_DRAFT:-off}" backend
   local route_hash="${RECIPE_EPLB_ROUTE_HASH:-off}" min_gain="${RECIPE_EPLB_MIN_BALANCE_GAIN:-default}"
+  local stride="${RECIPE_EPLB_STEADY_STRIDE:-default}"
   case "${eplb}" in off | on) ;; *) recipe_die "RECIPE_EPLB=${eplb}: expected off or on" ;; esac
+  [[ "${stride}" == default || "${stride}" =~ ^([2-9]|[1-9][0-9]+)$ ]] ||
+    recipe_die "RECIPE_EPLB_STEADY_STRIDE=${stride}: expected default or an integer N >= 2 (TOKENSPEED_EPLB_STEADY_STRIDE: every N-th live rebalance planned after the first 12)"
   case "${draft}" in off | on) ;; *) recipe_die "RECIPE_EPLB_BALANCE_DRAFT=${draft}: expected off or on" ;; esac
   case "${route_hash}" in
     off)
@@ -1587,6 +1603,8 @@ recipe_apply_eplb_variant() {
       recipe_die "RECIPE_EPLB_ROUTE_HASH=on needs RECIPE_EPLB=on (TokenSpeed reads TOKENSPEED_PETIT_EPLB_ROUTE_HASH only on a Gluon Petit layer under --enable-eplb)"
     [[ "${min_gain}" == default ]] ||
       recipe_die "RECIPE_EPLB_MIN_BALANCE_GAIN=${min_gain} needs RECIPE_EPLB=on (TokenSpeed: \"Online EPLB options have no effect without --enable-eplb\")"
+    [[ "${stride}" == default ]] ||
+      recipe_die "RECIPE_EPLB_STEADY_STRIDE=${stride} needs RECIPE_EPLB=on (TokenSpeed reads TOKENSPEED_EPLB_STEADY_STRIDE only in the live rebalancer)"
     return 0
   fi
   [[ -n "${interval}" ]] ||
@@ -1624,6 +1642,10 @@ recipe_apply_eplb_variant() {
     flags+=(--eplb-min-balance-gain "${min_gain}")
     RECIPE_VARIANT_PLACEMENT+=("eplb_min_gain=${min_gain}")
   fi
+  if [[ "${stride}" != default ]]; then
+    RECIPE_SERVER_ENV+=("TOKENSPEED_EPLB_STEADY_STRIDE=${stride}")
+    RECIPE_VARIANT_PLACEMENT+=("eplb_steady_stride=${stride}")
+  fi
 }
 
 # Petit sub-batch variant (see the header): RECIPE_VARIANT_SUBBATCH holds its item, named last.
@@ -1660,6 +1682,7 @@ recipe_env_switch() {
 # Rank host variants (see the header): RECIPE_VARIANT_HOST holds their items, named last; their variables are
 # appended to RECIPE_SERVER_ENV, and RECIPE_UNSET_ENV unsets every one of them on start.
 RECIPE_UNSET_ENV+=(TOKENSPEED_ROCM_NUMA_AFFINITY TOKENSPEED_GC_YOUNG_INTERVAL TOKENSPEED_GC_GEN0_THRESHOLD)
+RECIPE_UNSET_ENV+=(TOKENSPEED_EPLB_STEADY_STRIDE)  # RECIPE_EPLB_STEADY_STRIDE's (recipe_apply_eplb_variant)
 recipe_apply_host_variant() {
   local young="${RECIPE_GC_YOUNG_INTERVAL:-off}" gen0="${RECIPE_GC_GEN0_THRESHOLD:-default}"
   RECIPE_VARIANT_HOST=()

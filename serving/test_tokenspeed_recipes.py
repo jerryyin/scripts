@@ -20,6 +20,10 @@ no server, no TokenSpeed import.
 - RECIPE_EPLB_MIN_BALANCE_GAIN=G (with RECIPE_EPLB=on) adds --eplb-min-balance-gain G right after the draft's flag and
   eplb_min_gain=G after every other RECIPE_EPLB_* item, env unchanged; unset or default, every record is byte for byte
   the same; G without RECIPE_EPLB=on and any value but default or a decimal >= 0 are refused.
+- RECIPE_EPLB_STEADY_STRIDE=N (with RECIPE_EPLB=on) adds TOKENSPEED_EPLB_STEADY_STRIDE=N to env and
+  eplb_steady_stride=N after every other RECIPE_EPLB_* item, argv unchanged; unset or default, every record is byte for
+  byte the same; N without RECIPE_EPLB=on and any value but default or an integer >= 2 are refused; the server never
+  inherits the variable from the caller.
 - So do the port's device-memory variants (RECIPE_MEMORY_LOG, RECIPE_MEMORY_LOG_LARGEST_FREE, RECIPE_MEMORY_WATCHDOG_GIB
   with RECIPE_MEMORY_WATCHDOG_DIR, RECIPE_MEMORY_WATCHDOG_MIN_INTERVAL_S).
 - So do the port's allocator and runtime memory variants (RECIPE_TORCH_MEMORY_RESERVE_GIB, RECIPE_HSA_NO_SCRATCH_RECLAIM,
@@ -725,6 +729,82 @@ class EplbMinBalanceGainVariantTest(unittest.TestCase):
                     cases.append((layout, {**eplb, "RECIPE_EPLB_MIN_BALANCE_GAIN": value},
                                   f"RECIPE_EPLB_MIN_BALANCE_GAIN={value}: expected default or a decimal G >= 0"))
         cases += [(layout, {**self.ON, "RECIPE_EPLB_MIN_BALANCE_GAIN": "0.02"},
+                   "RECIPE_EPLB=on: the recipe serves DeepSeek V4.1 live rebalancing only under --moe-backend "
+                   "gluon_petit") for layout in ("dp2tp2", "tp2ep1")]
+        for layout, env, says in cases:
+            assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", env, says)
+
+
+class EplbSteadyStrideVariantTest(unittest.TestCase):
+    """RECIPE_EPLB_STEADY_STRIDE (the port's own variant; no amd-tracking needed; dsv41-mi355-dep8-catch-up-vllm
+    r3-e1): unset or default changes no byte of any layout's record, with live rebalancing off or on; N, with
+    RECIPE_EPLB=on on dp4ep4-petit and dp8ep8-petit, adds exactly TOKENSPEED_EPLB_STEADY_STRIDE=N to env (last) and
+    eplb_steady_stride=N after every other RECIPE_EPLB_* item (eplb_min_gain=G included) in variant and variant_id,
+    argv unchanged; N without RECIPE_EPLB=on, on a layout without Gluon Petit, and any value but default or an integer
+    >= 2 are refused; the caller's TOKENSPEED_EPLB_STEADY_STRIDE never reaches the server."""
+
+    ON = EplbRouteHashVariantTest.ON
+    L1 = EplbRouteHashVariantTest.L1
+    # H6's live placement (r2-h6-H): L1 with the gain gate 0.01
+    H6 = {**EplbRouteHashVariantTest.L1, "RECIPE_EPLB_MIN_BALANCE_GAIN": "0.01"}
+
+    def test_unset_or_default_changes_no_byte(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            envs = ({}, self.ON, self.L1, self.H6) if layout.endswith("petit") else ({},)
+            for env in envs:
+                with self.subTest(layout=layout, env=env):
+                    base = print_argv(recipe, env)
+                    self.assertEqual(base.returncode, 0, base.stderr)
+                    for value in ("default", ""):
+                        got = print_argv(recipe, {**env, "RECIPE_EPLB_STEADY_STRIDE": value})
+                        self.assertEqual((got.returncode, got.stdout, got.stderr),
+                                         (base.returncode, base.stdout, base.stderr))
+
+    def test_stride_exports_its_variable_and_names_itself_last_of_the_eplb_items(self) -> None:
+        for layout in ("dp4ep4-petit", "dp8ep8-petit"):
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            for env in (self.ON, self.L1, self.H6, {**self.ON, "RECIPE_EPLB_BALANCE_DRAFT": "on"}):
+                for stride in ("2", "4", "8", "12"):
+                    with self.subTest(layout=layout, env=env, stride=stride):
+                        base = record(print_argv(recipe, env))
+                        got = record(print_argv(recipe, {**env, "RECIPE_EPLB_STEADY_STRIDE": stride}))
+                        self.assertEqual(got["argv"], base["argv"])
+                        self.assertEqual(got["env"], {**base["env"], "TOKENSPEED_EPLB_STEADY_STRIDE": stride})
+                        self.assertEqual(list(got["env"])[-1], "TOKENSPEED_EPLB_STEADY_STRIDE")
+                        self.assertEqual(got["variant"], {**base["variant"], "eplb_steady_stride": stride})
+                        last = (",eplb_min_gain=0.01" if "RECIPE_EPLB_MIN_BALANCE_GAIN" in env else
+                                ",eplb_balance_draft=on" if env.get("RECIPE_EPLB_BALANCE_DRAFT") == "on" else
+                                ",eplb_algorithm=vector_lpt" if "RECIPE_EPLB_ALGORITHM" in env else
+                                ",eplb_interval=1000")
+                        self.assertEqual(base["variant_id"].count(last), 1)
+                        self.assertEqual(got["variant_id"],
+                                         base["variant_id"].replace(last, last + f",eplb_steady_stride={stride}"))
+                        self.assertEqual({k for k in set(got) | set(base) if got.get(k) != base.get(k)},
+                                         {"env", "variant", "variant_id"})
+
+    def test_the_callers_variable_never_reaches_the_server(self) -> None:
+        recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+        for env in ({}, self.H6):
+            with self.subTest(env=env):
+                base = record(print_argv(recipe, env))
+                got = record(print_argv(recipe, {**env, "TOKENSPEED_EPLB_STEADY_STRIDE": "4"}))
+                self.assertEqual(got, base)
+                self.assertNotIn("TOKENSPEED_EPLB_STEADY_STRIDE", got["env"])
+
+    def test_each_refusal_exits_2_with_its_reason(self) -> None:
+        cases = []
+        for layout in LAYOUTS:
+            for eplb in ({}, {"RECIPE_EPLB": "off"}):
+                cases.append((layout, {**eplb, "RECIPE_EPLB_STEADY_STRIDE": "4"},
+                              "RECIPE_EPLB_STEADY_STRIDE=4 needs RECIPE_EPLB=on"))
+            for value in ("0", "1", "-4", "4.0", "x", "off", "04", "+4"):
+                for eplb in ({}, self.ON):
+                    if eplb and not layout.endswith("petit"):
+                        continue
+                    cases.append((layout, {**eplb, "RECIPE_EPLB_STEADY_STRIDE": value},
+                                  f"RECIPE_EPLB_STEADY_STRIDE={value}: expected default or an integer N >= 2"))
+        cases += [(layout, {**self.ON, "RECIPE_EPLB_STEADY_STRIDE": "4"},
                    "RECIPE_EPLB=on: the recipe serves DeepSeek V4.1 live rebalancing only under --moe-backend "
                    "gluon_petit") for layout in ("dp2tp2", "tp2ep1")]
         for layout, env, says in cases:
