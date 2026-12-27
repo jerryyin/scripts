@@ -316,7 +316,7 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            with its members' pair RMS and the SE of the difference, RMS / sqrt(2) x sqrt(1 + 1/n), beside each pair.
        batch_log.py rebalance LOG [--slot-bytes 20889600] [--layers-per-chunk 8] [--window START,END] [--span 1]
                     [--context-rounds 50] [--size-tol 0.1] [--peer-tol-ms 20] [--log-utc-offset +HH:MM] [--json]
-                    [--out-json PATH]
+                    [--out-json PATH] [--by-age K]
            TokenSpeed's live expert rebalances (main's --enable-eplb) tied to the rounds they ran in (rebalance_table):
            the Rust controller's lines (EPLB recording window closed forward= sampled_forwards=; Expert rebalance
            <model>: snapshot of R routes over L layers; balancedness min A mean B; ... committed placement moves N
@@ -342,7 +342,10 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            over the layers (summarize_rebalance_cost). A rebalance with no 'applied' line (a log of the updater's lines
            alone, or one still running) whose cost lines all name one K takes that K (k_from "logged"). A negative
            --log-utc-offset is given as -05:00 or --log-utc-offset=-05:00 (every mode: join_utc_offset). Markdown, or
-           --json.
+           --json. --by-age K adds what a rebalance buys and costs (rebalance_by_age, REBALANCE_AGE_RULE): each layer's
+           observed busiest/mean by the age of its live row (rebalances since it was last replanned), the series'
+           observed and expected means over the rebalances of k >= K, and the fits of the net cost on the transfer's
+           device milliseconds and of a chunk's device milliseconds on its busiest rank's received slots.
        batch_log.py rounds LOG --window START,END [--verify-rows N] [--peer-tol-ms 20] [--lag 1] [--out-json PATH]
                             [--petit-sub-batch N [--calls-summary]]
            one row per batch line in [START, END) (round_rows): rank, kind, utc, round (its attention-DP round,
@@ -1332,6 +1335,133 @@ def rebalance_totals(rebalances, window=None, slot_bytes=EPLB_SLOT_BYTES):
             "net_cost_share_of_window": sum(nets) / span_ms if span_ms and nets else None}
 
 
+REBALANCE_AGE_RULE = (
+    "rebalance --by-age K (r3-e1, dsv41-mi355-dep8-catch-up-vllm): what a live rebalance buys and costs, from the kept "
+    "rebalances' own lines (no expert counts needed). Age: per layer, the rebalances since its live row was last "
+    "replanned, counted over the kept rebalances in order (a layer replans at a rebalance when some rank logged a "
+    "P2P line for it, the updater's 'Expert rebalance layer L: ...'; the gain gate's kept layers log none; unknown "
+    "until a layer first replans). Per series of the updater's balance lines (observed decode, prefill, total: the "
+    "busiest rank over the mean rank of each layer on the window just counted, under the live row) the layers' "
+    "values by age at each rebalance of k >= K, age 1 a row planned from the window before; and per series the mean "
+    "over layers of each rebalance's observed and expected (the committed rows on the same window, in sample) "
+    "values, their mean and median over the rebalances of k >= K. Cost: per rebalance the chunks' slowest-rank device "
+    "milliseconds summed (the updater's cost lines), the busiest rank's received slots summed over the chunks and "
+    "the replanned layers, and least-squares fits of the net cost (rebalance_block_cost) on the device milliseconds "
+    "(intercept: the snapshot, the commit and the chunk rounds' fixed cost; slope: how much of the transfer the "
+    "rounds wait for) and of each chunk's device milliseconds on its busiest rank's received slots (ms a slot), each "
+    "with its standard errors; and the medians over k >= K of those, of the net cost's two blocks (the snapshot's "
+    "round; the commit's through the last chunk's), of the snapshot's load all-reduce and of the bytes written.")
+
+
+def _ols(xs, ys):
+    """Least squares y = b0 + b1 x: (b0, b1, se0, se1, n), None for fewer than 3 points or no spread in x."""
+    n = len(xs)
+    if n < 3:
+        return None
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxx = sum((x - mx) ** 2 for x in xs)
+    if sxx <= 0:
+        return None
+    b1 = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+    b0 = my - b1 * mx
+    s2 = sum((y - b0 - b1 * x) ** 2 for x, y in zip(xs, ys)) / (n - 2)
+    return {"b0": b0, "b1": b1, "se_b0": math.sqrt(s2 * (1 / n + mx * mx / sxx)), "se_b1": math.sqrt(s2 / sxx),
+            "rmse": math.sqrt(s2), "n": n}
+
+
+def rebalance_by_age(rebalances, from_k=11, model="target", max_age=8):
+    """REBALANCE_AGE_RULE over rebalance_table's kept rebalances (in order): {"from_k", "by_age": {series: [{"age",
+    "n", "mean", "median"}]} (ages above max_age pooled into max_age), "per_rebalance": [{"k", "replanned_layers",
+    "device_ms", "busiest_slots", "moved_slots", "net_cost_ms", series means}], "series": {series: {"mean", "median",
+    "n"}}, "net_on_device": _ols, "chunk_device_on_slots": _ols, "max_age"} (the markdown names the pooled age max_age+)."""
+    age, by_age, per, chunk_x, chunk_y = {}, {}, [], [], []
+    kinds = ("observed decode", "observed prefill", "observed total", "expected decode", "expected prefill",
+             "expected total")
+    for rb in rebalances:
+        logged = (rb.get("logged") or {}).get(model) or {}
+        balance = logged.get("balance_by_layer") or {}
+        replanned = {layer for c in rb.get("chunks") or [] for layer in c["layers"]}
+        k = rb.get("k")
+        if k is not None and k >= from_k:
+            for series in ("observed decode", "observed prefill", "observed total"):
+                for layer, value in (balance.get(series) or {}).items():
+                    a = age.get(int(layer))
+                    if a is not None and value == value:
+                        by_age.setdefault(series, {}).setdefault(min(a, max_age), []).append(value)
+        for layer in {int(x) for x in (balance.get("observed total") or {})} | replanned | set(age):
+            if layer in replanned:
+                age[layer] = 1
+            elif age.get(layer) is not None:
+                age[layer] += 1
+        chunks = logged.get("chunks") or []
+        for c in chunks:
+            if c.get("device_ms_max") is not None and c.get("most_received") is not None:
+                chunk_x.append(c["most_received"])
+                chunk_y.append(c["device_ms_max"])
+        m = (rb.get("models") or {}).get(model) or {}
+        blocks = [q.get("max_excess_ms") if q else None for q in rb.get("net_costs") or []]
+        row = {"k": k, "replanned_layers": len(replanned), "device_ms": logged.get("device_ms_sum_of_max"),
+               "busiest_slots": sum(c.get("most_received") or 0 for c in chunks),
+               "moved_slots": (m.get("commit") or {}).get("moved_slots"), "net_cost_ms": rb.get("net_cost_ms"),
+               # rebalance_table's two blocks: the snapshot's round, the commit's through the last chunk's
+               "net_snapshot_ms": blocks[0] if len(blocks) == 2 else None,
+               "net_apply_ms": blocks[1] if len(blocks) == 2 else None,
+               "reduce_ms": (logged.get("snapshot") or {}).get("reduce_ms_max"),
+               "bytes_written": logged.get("bytes_written")}
+        for series in kinds:
+            v = [x for x in (balance.get(series) or {}).values() if x == x]
+            row[series] = sum(v) / len(v) if v else None
+        per.append(row)
+    kept = [r for r in per if r["k"] is not None and r["k"] >= from_k]
+    series = {}
+    for s in kinds:
+        v = [r[s] for r in kept if r[s] is not None]
+        series[s] = {"mean": sum(v) / len(v) if v else None, "median": statistics.median(v) if v else None,
+                     "n": len(v)}
+    fit_rows = [r for r in per if r["device_ms"] is not None and r["net_cost_ms"] is not None]
+    return {"from_k": from_k, "max_age": max_age, "rule": REBALANCE_AGE_RULE,
+            "by_age": {s: [{"age": a, "n": len(v), "mean": sum(v) / len(v), "median": statistics.median(v)}
+                           for a, v in sorted(ages.items())] for s, ages in by_age.items()},
+            "per_rebalance": per, "series": series,
+            "net_on_device": _ols([r["device_ms"] for r in fit_rows], [r["net_cost_ms"] for r in fit_rows]),
+            "chunk_device_on_slots": _ols(chunk_x, chunk_y)}
+
+
+def rebalance_age_markdown(age):
+    """rebalance_by_age as markdown: the age table, the series means and the two fits."""
+    rows = [f"### Balance by the live row's age and the cost fits (rebalance --by-age {age['from_k']})", "",
+            "| series | " + " | ".join(f"age {a['age']}{'+' if a['age'] == age.get('max_age') else ''}"
+                                      for a in age["by_age"].get("observed decode", [])) + " |"]
+    rows.append("|---|" + "---|" * len(age["by_age"].get("observed decode", [])))
+    for s in ("observed decode", "observed prefill", "observed total"):
+        rows.append(f"| {s} | " + " | ".join(f"{a['mean']:.4f} (n {a['n']})" for a in age["by_age"].get(s, [])) + " |")
+    rows += ["", "| series (layers' mean a rebalance, k >= %d) | mean | median | rebalances |" % age["from_k"],
+             "|---|---|---|---|"]
+    for s, v in age["series"].items():
+        rows.append(f"| {s} | {_rb_fmt(v['mean'], '%.4f')} | {_rb_fmt(v['median'], '%.4f')} | {v['n']} |")
+    for name, f, what in (("net_on_device", age["net_on_device"], "net cost ms = b0 + b1 x device ms"),
+                          ("chunk_device_on_slots", age["chunk_device_on_slots"],
+                           "chunk device ms = b0 + b1 x the busiest rank's received slots")):
+        rows.append("" if f is None else
+                    f"\n{what}: b0 {f['b0']:.3f} (SE {f['se_b0']:.3f}), b1 {f['b1']:.4f} (SE {f['se_b1']:.4f}), "
+                    f"rmse {f['rmse']:.2f}, n {f['n']}")
+    per = [r for r in age["per_rebalance"] if r["k"] is not None and r["k"] >= age["from_k"]]
+    if per:
+        def med(key, fmt):
+            if key == "gb_written":
+                v = [r["bytes_written"] / 1e9 for r in per if r.get("bytes_written") is not None]
+            else:
+                v = [r[key] for r in per if r.get(key) is not None]
+            return _rb_fmt(statistics.median(v) if v else None, fmt)
+        rows.append(f"\nMedians over the rebalances of k >= {age['from_k']}: replanned layers "
+                    f"{med('replanned_layers', '%g')}, moved slots {med('moved_slots', '%g')}, busiest rank's received "
+                    f"slots {med('busiest_slots', '%g')}, device ms {med('device_ms', '%.1f')}, net cost ms "
+                    f"{med('net_cost_ms', '%.1f')} (snapshot block {med('net_snapshot_ms', '%.1f')}, commit through "
+                    f"the last chunk {med('net_apply_ms', '%.1f')}), the snapshot's load all-reduce ms "
+                    f"{med('reduce_ms', '%.2f')}, GB written {med('gb_written', '%.2f')}")
+    return "\n".join(rows)
+
+
 def _rb_fmt(x, fmt="%.3f"):
     return "-" if x is None else fmt % x
 
@@ -1450,6 +1580,9 @@ def rebalance_main(argv):
                     help="a host gap: a decode-only round of this many times their median or more (itl-budget's)")
     ap.add_argument("--json", action="store_true", help="print the table as JSON")
     ap.add_argument("--out-json")
+    ap.add_argument("--by-age", type=int, metavar="K",
+                    help="also the balance by the live row's age and the cost fits over the rebalances of k >= K "
+                         "(REBALANCE_AGE_RULE; JSON key by_age, a markdown section after the tables)")
     ap.add_argument("--log-utc-offset", metavar="+HH:MM",
                     help="UTC offset of the Python lines' local times, e.g. +00:00, -05:00 or --log-utc-offset=-05:00 "
                          "(default: the run record's time zone, else this process's TZ); the Rust lines carry UTC")
@@ -1472,10 +1605,15 @@ def rebalance_main(argv):
     with open(a.log, errors="replace") as fh:
         res = rebalance_table(fh, a.layers_per_chunk, a.slot_bytes, a.peer_tol_ms / 1e3, a.context_rounds,
                               a.size_tol, a.span, window, a.host_factor)
+    if a.by_age is not None:
+        res["by_age"] = rebalance_by_age(res["rebalances"], a.by_age)
     if a.out_json:
         with open(a.out_json, "w") as fh:
             fh.write(json.dumps(res, indent=1) + "\n")
-    print(json.dumps(res, indent=1) if a.json else rebalance_markdown(res))
+    text = json.dumps(res, indent=1) if a.json else rebalance_markdown(res)
+    if a.by_age is not None and not a.json:
+        text += "\n\n" + rebalance_age_markdown(res["by_age"])
+    print(text)
     return 0
 
 

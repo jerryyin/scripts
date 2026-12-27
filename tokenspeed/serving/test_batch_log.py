@@ -3779,6 +3779,75 @@ def test_books_cli_end_to_end_from_small_inputs(tmp_path) -> None:
     assert bad.returncode == 2 and "--ts" in bad.stderr
 
 
+def test_rebalance_by_age_books_balance_by_the_live_rows_age_and_fits_the_cost() -> None:
+    """r3-e1: rebalance --by-age. Two layers over four rebalances: layer 0 replans at k 1 and 3, layer 1 only at k 1
+    (the gain gate keeps it after). At k 2 both rows are age 1; at k 3 layer 0 is age 2 and layer 1 age 2; at k 4
+    layer 0 is age 1 (replanned at 3) and layer 1 age 3. The cost: net = 10 + 2 x device ms exactly, and each chunk's
+    device ms = 0.5 + 0.1 x its busiest rank's received slots."""
+    def rb(k, replanned, obs, exp, device, slots):
+        return {"k": k, "net_cost_ms": 10.0 + 2.0 * device, "chunks": [{"layers": replanned}],
+                "models": {"target": {"commit": {"moved_slots": 8 * slots}}},
+                "logged": {"target": {"device_ms_sum_of_max": device,
+                                      "chunks": [{"most_received": slots, "device_ms_max": 0.5 + 0.1 * slots}],
+                                      "balance_by_layer": {
+                                          "observed decode": {"0": obs[0], "1": obs[1]},
+                                          "observed prefill": {"0": obs[0] - 0.01, "1": obs[1] - 0.01},
+                                          "observed total": {"0": obs[0], "1": obs[1]},
+                                          "expected decode": {"0": exp, "1": exp}}}}}
+    rbs = [rb(1, [0, 1], (1.5, 1.5), 1.0, 30.0, 100), rb(2, [], (1.02, 1.04), 1.02, 1.0, 0),
+           rb(3, [0], (1.06, 1.08), 1.01, 12.0, 20), rb(4, [], (1.03, 1.10), 1.03, 2.0, 0)]
+    age = batch_log.rebalance_by_age(rbs, from_k=2)
+    dec = {a["age"]: a for a in age["by_age"]["observed decode"]}
+    assert sorted(dec) == [1, 2, 3]
+    assert dec[1]["n"] == 3 and abs(dec[1]["mean"] - (1.02 + 1.04 + 1.03) / 3) < 1e-12
+    assert dec[2]["n"] == 2 and abs(dec[2]["mean"] - 1.07) < 1e-12 and dec[3]["n"] == 1 and dec[3]["mean"] == 1.10
+    assert abs({a["age"]: a for a in age["by_age"]["observed prefill"]}[3]["mean"] - 1.09) < 1e-12
+    s = age["series"]["observed decode"]
+    assert s["n"] == 3 and abs(s["mean"] - (1.03 + 1.07 + 1.065) / 3) < 1e-12 and abs(s["median"] - 1.065) < 1e-12
+    assert age["series"]["expected decode"]["n"] == 3 and age["series"]["expected prefill"]["n"] == 0
+    f = age["net_on_device"]
+    assert abs(f["b0"] - 10.0) < 1e-9 and abs(f["b1"] - 2.0) < 1e-9 and f["n"] == 4 and f["rmse"] < 1e-9
+    c = age["chunk_device_on_slots"]
+    assert abs(c["b0"] - 0.5) < 1e-9 and abs(c["b1"] - 0.1) < 1e-9
+    assert [r["replanned_layers"] for r in age["per_rebalance"]] == [2, 0, 1, 0]
+    assert age["per_rebalance"][0]["busiest_slots"] == 100 and age["per_rebalance"][2]["moved_slots"] == 160
+    md = batch_log.rebalance_age_markdown(age)
+    assert "| observed decode | 1.0300 (n 3) | 1.0700 (n 2) | 1.1000 (n 1) |" in md
+    # only the pooled age (max_age, default 8) is named with a "+": age 3 here is age 3 alone
+    assert "| series | age 1 | age 2 | age 3 |" in md
+    assert "| series | age 1 | age 2+ |" in batch_log.rebalance_age_markdown(batch_log.rebalance_by_age(rbs, 2, max_age=2))
+    assert "net cost ms = b0 + b1 x device ms: b0 10.000" in md and "b1 0.1000" in md
+    assert "Medians over the rebalances of k >= 2: replanned layers 0, moved slots 0" in md
+    assert "net cost ms 14.0 (snapshot block -, commit through the last chunk -)" in md and "GB written -" in md
+    blocks = dict(rbs[1], net_costs=[{"max_excess_ms": 3.0}, {"max_excess_ms": 9.0}],
+                  logged={**rbs[1]["logged"], "target": {**rbs[1]["logged"]["target"], "bytes_written": 2e9,
+                                                        "snapshot": {"reduce_ms_max": 1.5}}})
+    row = batch_log.rebalance_by_age([blocks], from_k=1)["per_rebalance"][0]
+    assert (row["net_snapshot_ms"], row["net_apply_ms"], row["reduce_ms"], row["bytes_written"]) == (3.0, 9.0, 1.5, 2e9)
+    # A layer never replanned has no age, and too few rebalances give no fit.
+    lone = batch_log.rebalance_by_age([rb(5, [], (1.0, 1.0), 1.0, 1.0, 0)], from_k=1)
+    assert lone["by_age"] == {} and lone["net_on_device"] is None
+
+
+def test_rebalance_by_age_cli(tmp_path) -> None:
+    """--by-age K adds the by_age block to --json and its section after the markdown tables."""
+    stalls = {101: 5.0, 120: 2.0, 121: 30.0, 122: 20.0, 251: 0.0, 270: 0.0, 271: 40.0, 272: 10.0}
+    lines = _in_utc(lambda: log_fixtures.rebalance_log(T, rebalances=((100, 101, 120, 1000), (250, 251, 270, 2000)),
+                                                       stalls=stalls, cost_lines=True))
+    log = tmp_path / "server.log"
+    log.write_text("".join(lines))
+    env = {**os.environ, "TZ": "UTC"}
+    base = [sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log), "--layers-per-chunk", "2",
+            "--log-utc-offset", "+00:00"]
+    res = json.loads(subprocess.run(base + ["--json", "--by-age", "1"], capture_output=True, text=True, env=env,
+                                    check=True).stdout)
+    assert res["by_age"]["from_k"] == 1 and len(res["by_age"]["per_rebalance"]) == 2
+    md = subprocess.run(base + ["--by-age", "1"], capture_output=True, text=True, env=env, check=True).stdout
+    assert "### Balance by the live row's age and the cost fits (rebalance --by-age 1)" in md
+    plain = subprocess.run(base, capture_output=True, text=True, env=env, check=True).stdout
+    assert "Balance by the live row's age" not in plain and md.startswith(plain.rstrip("\n"))
+
+
 def test_rebalance_totals_give_the_plans_balance_medians() -> None:
     """r1-books2: rebalance_totals' medians of the live plan's observed balance at the snapshot, the committed plan's
     expected balance and the layers the gain gate kept"""
