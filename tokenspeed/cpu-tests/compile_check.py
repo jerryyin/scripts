@@ -352,6 +352,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import difflib
 import hashlib
 import inspect
 import math
@@ -533,6 +534,16 @@ def compare(a: str, b: str) -> dict:
     verdict = "identical" if ia == ib else "same-but-assert-site" if sites else "differ"
     return {"identical": ia == ib, "verdict": verdict, "assert_site_lines": len(sites or ()),
             "lines": (len(ia), len(ib)), "sha256": (digest(ia), digest(ib))}
+
+
+def diff_lines(a: str, b: str) -> list[str]:
+    """The instruction lines by which listing b differs from listing a (compare's instruction streams, no
+    directives, labels, comments or debug lines): difflib's unified hunks without context or headers, each line
+    '-' (a's) or '+' (b's), in stream order; empty when the streams are identical."""
+    ia, ib = instructions(a), instructions(b)
+    # unified_diff's first two lines are its '--- ' / '+++ ' file header; then '@@' hunk heads and '-' / '+' lines
+    hunks = list(difflib.unified_diff(ia, ib, lineterm="", n=0))[2:]
+    return [line for line in hunks if line[:1] in ("-", "+")]
 
 
 def compare_dirs(old: Path, new: Path) -> dict:
@@ -2579,6 +2590,8 @@ def main(argv=None) -> int:
     d = sub.add_parser("compare")
     d.add_argument("a")
     d.add_argument("b")
+    d.add_argument("--diff", action="store_true",
+                   help="also print the differing instruction lines ('-' a's, '+' b's; diff_lines), one a line")
     dd = sub.add_parser("compare-dirs")
     dd.add_argument("old", type=Path)
     dd.add_argument("new", type=Path)
@@ -2742,6 +2755,9 @@ def main(argv=None) -> int:
         sites = (f" verdict=same-but-assert-site assert_site_lines={r['assert_site_lines']}"
                  if r["verdict"] == "same-but-assert-site" else "")
         print(f"identical={r['identical']}{sites} lines={r['lines']} sha256={r['sha256']}")
+        if a.diff:
+            for line in diff_lines(Path(a.a).read_text(), Path(a.b).read_text()):
+                print(line)
         return 0 if r["identical"] else 1
     if a.kernel in CONFIG_INTS and (a.mnk is None or len(a.mnk) != 3):
         ap.error(f"--kernel {a.kernel} needs --mnk M,N,K")

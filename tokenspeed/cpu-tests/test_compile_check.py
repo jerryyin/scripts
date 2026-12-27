@@ -42,6 +42,18 @@ def test_cli_compare_exit_code(tmp_path):
     assert pcc.main(["compare", str(a), str(b)]) == 1
 
 
+def test_cli_compare_diff_prints_the_differing_instruction_lines(tmp_path, capsys):
+    a, b = tmp_path / "a.s", tmp_path / "b.s"
+    a.write_text(ASM_A)
+    b.write_text(ASM_B)
+    assert pcc.main(["compare", "--diff", str(a), str(b)]) == 0
+    assert capsys.readouterr().out.splitlines()[1:] == []
+    b.write_text(ASM_B.replace("v_add_f32_e32 v1, v2, v3", "v_add_f32_e32 v1, v2, v4"))
+    assert pcc.main(["compare", "--diff", str(a), str(b)]) == 1
+    assert capsys.readouterr().out.splitlines()[1:] == ["-v_add_f32_e32 v1, v2, v3", "+v_add_f32_e32 v1, v2, v4"]
+    assert pcc.diff_lines(ASM_A, ASM_B) == []
+
+
 def test_cli_compare_dirs_pairs_listings_by_name(tmp_path, capsys):
     old, new = tmp_path / "old", tmp_path / "new"
     for root, asm in ((old, ASM_A), (new, ASM_B)):
