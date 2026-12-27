@@ -1,10 +1,11 @@
 """SAMPLER_GAP_RULE (gpu_admission.gap_tolerance) as the user amended the void rule on 2026-12-26 (only other users'
 processes void a window): a measurement window whose only violations are sampler gaps and no-compute visitors'
 presence (NO_COMPUTE_VISITOR_RULE) is admissible when no other user's process but such a visitor appears in it (none
-at its start, none in any sample), no gap exceeds 30 s and all gaps together are under 1 % of the window, whatever our
-own server's processes or memory did across a gap (recorded, not required); a load window's gaps alone never void a
-point (LOAD_WINDOW_RULE, the KV pool recorded beside it). Synthetic windows: one own rank (KFD PID 1001, own PID 501)
-on GPU 0."""
+at its start, none in any sample) and, in the warm-up and profile windows (GAP_LIMIT_WINDOWS, or a window of unknown
+name), no gap exceeds 30 s and all gaps together are under 1 % of the window, whatever our own server's processes or
+memory did across a gap (recorded, not required); in any other measurement window (gsm8k-N) the gap limits are recorded
+only; a load window's gaps alone never void a point (LOAD_WINDOW_RULE, the KV pool recorded beside it). Synthetic
+windows: one own rank (KFD PID 1001, own PID 501) on GPU 0."""
 # Toolkit port (jerryyin/scripts serving/) of lightseekorg/amd-tracking apps/shared/tests/test_gpu_admission_gap_rule.py at
 # 312e8f3099daeebd3105280acee3369d1f104b16: the tests of serving/gpu_admission.py, its fixtures in
 # serving/fixtures/gpu-admission/.
@@ -236,6 +237,52 @@ class GapRuleTest(unittest.TestCase):
         self.assertEqual(len(verdict["gap_rule"]["gaps"]), 3)
         self.assertEqual(verdict["gap_rule"]["conditions"]["gap_fraction"]["gaps_total_s"], 4.5)
 
+    def test_gap_limits_hold_only_in_warm_up_and_profile_windows(self) -> None:
+        """r2-h5-gR's gsm8k-2: one 3.221 s sampler gap in a 148 s window (2.2 %), no other user's process. The gap
+        limits (30 s, 1 %) hold in the warm-up and profile windows (the AgentX client's agentic-c<N> window) and in a
+        window whose name is not known; a GSM8K window with only sampler gaps is admissible, its gap listed."""
+        samples = window(count=292, gaps={150: 3.221})  # 290 x 0.5 s + 3.221 s = 148.221 s
+        gsm8k = g.window_verdict(META, samples, window_name="gsm8k-2")
+        self.assertEqual(gsm8k["window_name"], "gsm8k-2")
+        self.assertEqual(g._violation_kinds(gsm8k), {"sampler-gap": 1})
+        self.assertTrue(gsm8k["admissible"], gsm8k["gap_rule"]["failed"])
+        rule = gsm8k["gap_rule"]
+        self.assertEqual((rule["tolerated"], rule["failed"]), (True, []))
+        self.assertEqual(rule["gap_limits"], {"window": "gsm8k-2", "apply": False, "windows": g.GAP_LIMIT_WINDOWS})
+        self.assertEqual([x["gap_s"] for x in rule["gaps"]], [3.221])
+        fraction = rule["conditions"]["gap_fraction"]
+        self.assertEqual((fraction["ok"], fraction["required"], fraction["gaps_total_s"]), (True, False, 3.221))
+        self.assertGreaterEqual(fraction["fraction"], 0.01)  # recorded: 3.221 s of 148.221 s
+        self.assertIn("recorded only: gsm8k-2 is not a warm-up or profile window", fraction["reason"])
+        self.assertEqual((rule["conditions"]["max_gap"]["ok"], rule["conditions"]["max_gap"]["required"]),
+                         (True, False))
+        for name in ("agentic-c1024", None):  # the warm-up and profile window, and a window of unknown name
+            verdict = g.window_verdict(META, samples, window_name=name)
+            self.assert_void_by(verdict, ["gap_fraction"])
+            self.assertTrue(verdict["gap_rule"]["conditions"]["gap_fraction"]["required"])
+            self.assertEqual(verdict["gap_rule"]["gap_limits"]["apply"], True)
+        long = window(count=4200, gaps={2000: 30.5}, interval=0.9)  # a gap over 30 s: void only in a profile window
+        self.assertTrue(g.window_verdict(META, long, window_name="gsm8k-1")["admissible"])
+        self.assert_void_by(g.window_verdict(META, long, window_name="agentic-c1024"), ["max_gap"])
+        foreign = window(count=292, gaps={150: 3.221})  # another user's process still voids a GSM8K window
+        foreign[200]["kfd"]["2002"] = {"0": {"vram": 4 * GIB, "queues": 1, "cu_occupancy": 7, "sdma_us": 0}}
+        self.assert_void_by(g.window_verdict(META, foreign, window_name="gsm8k-2"),
+                            ["only_sampler_gaps", "no_foreign_in_samples"])
+        # the point lists the GSM8K window's gap and counts
+        load = self.verdict(window(count=20), {**META, "load": True})
+        point = g.point_verdict(load, {"gsm8k-2": gsm8k}, None)
+        self.assertTrue(point["admissible"], point["basis"])
+        self.assertEqual([x["gap_s"] for x in point["measurement_windows"]["gsm8k-2"]["tolerated_gaps"]], [3.221])
+
+    def test_gap_limit_windows_by_name(self) -> None:
+        for name in ("agentic-c1024", "agentic-c64", "agentic-c1024-fast-warmup", "agentic-c1024-warmup-1", None):
+            self.assertTrue(g.gap_limits_apply(name), name)
+        for name in ("gsm8k-1", "gsm8k-2", "smoke-agentic-c1024", "snapshot-first", "load-window", "agentic-c1024x"):
+            self.assertFalse(g.gap_limits_apply(name), name)
+        self.assertEqual(g.window_name_of(Path("/p/measure/gsm8k-2/admission")), "gsm8k-2")
+        self.assertEqual(g.window_name_of(Path("/p/measure/agentic-c1024/admission-measured")), "agentic-c1024")
+        self.assertEqual(g.window_name_of(Path("/p/snapshot-first")), "snapshot-first")
+
     def test_load_window_keeps_its_rule(self) -> None:
         samples = window(gaps={200: 2.0})
         for sample in samples[200:]:  # a loading server's memory grows across its gaps
@@ -273,9 +320,9 @@ class GapRuleTest(unittest.TestCase):
 class RejudgeTest(unittest.TestCase):
     """rejudge reads a kept point (keep_point.sh layout, samples.jsonl left out) and writes nothing."""
 
-    def make_point(self, root: Path, samples: list[dict], keep_samples: bool) -> Path:
+    def make_point(self, root: Path, samples: list[dict], keep_samples: bool, measure: str = "agentic-c1") -> Path:
         point = root / "point"
-        admission = point / "measure" / "agentic-c1" / "admission"
+        admission = point / "measure" / measure / "admission"
         admission.mkdir(parents=True)
         (point / "load-window").mkdir()
         load = g.window_verdict({**META, "load": True}, window(count=20))
@@ -780,6 +827,33 @@ class RejudgeTest(unittest.TestCase):
             )
             self.assertEqual(run.returncode, 3, run.stderr)
             self.assertEqual(json.loads(run.stdout)["windows"]["agentic-c1"]["gap_rule"]["failed"], ["gap_fraction"])
+
+    def test_rejudge_cli_admits_a_gsm8k_window_with_only_sampler_gaps(self) -> None:
+        """The window's name is its measure NAME: a gsm8k-2 window with one 3.221 s gap in 148 s is admissible
+        from its samples and from its stored verdict alone; the same window as agentic-c1 is void."""
+        samples = window(count=292, gaps={150: 3.221})
+        for keep in (True, False):
+            with tempfile.TemporaryDirectory() as tmp:
+                point = self.make_point(Path(tmp), samples, keep_samples=keep, measure="gsm8k-2")
+                before = self.tree(point)
+                run = subprocess.run(
+                    [sys.executable, "-B", str(SHARED_DIR / "gpu_admission.py"), "rejudge", "--point", str(point)],
+                    capture_output=True, text=True, check=False,
+                )
+                self.assertEqual(run.returncode, 0, run.stdout[-2000:] + run.stderr)
+                self.assertEqual(self.tree(point), before)
+                result = json.loads(run.stdout)
+                rule = result["windows"]["gsm8k-2"]["gap_rule"]
+                self.assertEqual((rule["failed"], rule["gap_limits"]["apply"]), ([], False))
+                self.assertEqual([x["gap_s"] for x in rule["gaps"]], [3.221])
+                self.assertTrue(result["points"]["gsm8k-2"]["admissible"])
+                listed = result["points"]["gsm8k-2"]["measurement_windows"]["gsm8k-2"]["tolerated_gaps"]
+                self.assertEqual([x["gap_s"] for x in listed], [3.221])
+        with tempfile.TemporaryDirectory() as tmp:
+            point = self.make_point(Path(tmp), samples, keep_samples=True)
+            result = g.rejudge_point(point)
+            self.assertEqual(result["windows"]["agentic-c1"]["gap_rule"]["failed"], ["gap_fraction"])
+            self.assertFalse(result["points"]["agentic-c1"]["admissible"])
 
 
 if __name__ == "__main__":
