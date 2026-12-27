@@ -185,7 +185,9 @@ points before the launches come from thin wrappers around the three launch objec
 (`kernel[grid](...)`; `warmup`, the compile-only path, passes through). In a TokenSpeed that has the fused
 launches, `MegaMoEStage12` (stage two inside the stage-1 launch) is marked as `s1` with the `s2` point after it,
 and `MegaMoEStage12Combine` (the combine inside too) as `s1` with the `s2`, `comb` and `comb_end` points after
-it, so every interval still holds one point and the fused launch's time is all in `s1`. `lib.moe.rocm.mega_moe` is a
+it, so every interval still holds one point and the fused launch's time is all in `s1`. `MegaMoEStage1Early` (the
+prompt rows' early stage two, `TOKENSPEED_PETIT_PROMPT_EARLY_STAGE2`: stage-two tickets inside the stage-1 launch) is
+marked as `MegaMoEStage1` is, so `s1` holds the stage-two tickets it runs and `s2` the separate launch's rest. `lib.moe.rocm.mega_moe` is a
 package whose `__getattr__` forwards to the sibling `mega_moe.py`, loaded as its own module, so the
 wrappers are set in the globals of that module (`MegaMoESolutionAdapter.__module__`), the ones `Invoke`
 reads; they are installed in this process only, like `--candidates`, and TokenSpeed's files are unchanged.
