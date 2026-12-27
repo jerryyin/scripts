@@ -348,7 +348,8 @@ or upstream main from #4071 (a04b9012) on (without it); the tool takes either fo
 with none. A tree whose `MegaMoEStage1` / `MegaMoECombine` take the `(live, padded)` row pair (`live_rows`, before
 the `Kernel` constexpr) gets it passed; without it those compiles failed with `missing 1 required
 positional argument: 'Kernel'`. `petit_launch` compiles Petit's launches as the tree's
-`MegaMoESolutionAdapter.Invoke(params, compile_only=True)` makes them for one call of `--rows R` rows a rank (required;
+`MegaMoESolutionAdapter.Invoke(params, compile_only=True)` makes them (`MegaMoEStage1Early`, the prompt rows' early
+stage two, among them where the tree has it) for one call of `--rows R` rows a rank (required;
 `--ep`, `--capacity`, `--profile` as for the Petit kernels): the call's own solution and tiles, the kernels the tree's
 `TOKENSPEED_PETIT_*` switches in the environment choose, and every keyword Invoke passes to each warmup (`llvm_fn_attrs`
 among them); `--input-bf16` passes BF16 rows with `input_bf16=True` (a tree whose `MegaMoEParams` lacks it is
