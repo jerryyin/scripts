@@ -72,6 +72,11 @@ profiling/
   query row against its rows); with `--geometry-bins NAME=LO-HI,...` also `geometry_bins.csv`: per symbol and
   named bin of workgroup counts (inclusive), every rank's launches pooled (launches, workgroups mean, duration
   mean, p10, p50, p90), e.g. a one-workgroup-a-row top-k's in-pass time near a bench's row count.
+  `--geometry-by-size` keys those launches by workgroup size too (a `workgroup_size` column in both files;
+  `GEOMETRY_BY_SIZE_RULE`): one symbol at one grid with two block sizes (4 and 8 warps) gives a row each.
+  `--geometry-context REGEX` keys them by the workgroups of the latest earlier launch (GPU start order, same rank) of a
+  symbol matching REGEX (a `context_workgroups` column, empty before the first; `GEOMETRY_CONTEXT_RULE`): a kernel
+  that loops over row blocks in one program, whose grid does not follow its rows, told apart by a sibling's grid.
   `--launch-runs SYMBOL_REGEX=JOIN_REGEX [--launch-runs-mark REGEX]` writes `launch_runs.csv`: per step (only steps
   holding a `--launch-runs-mark` kernel, e.g. prefill-carrying ones), the runs of launches of one symbol with the same
   Y and Z workgroups and only `JOIN_REGEX` kernels between them, pooled by symbol, Y, Z and the run's summed X
