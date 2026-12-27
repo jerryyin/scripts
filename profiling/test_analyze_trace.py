@@ -696,3 +696,62 @@ def test_step_excess_splits_the_marked_steps_excess(tmp_path):
                     "--step-excess-max-ms", "5.5", str(trace)], check=True, capture_output=True)
     (r2,) = list(csv.DictReader(open(out2 / "step_excess.csv")))
     assert (r2["marked"], r2["unmarked"], r2["excess_wall_us"]) == ("0", "1", "")
+
+
+def test_geometry_rank_ratio(tmp_path):
+    """--geometry-rank-ratio N (GEOMETRY_RANK_RATIO_RULE): per launch shape every rank launched at least N times, each
+    rank's p50 over the ranks' median p50, and per rank the time-weighted mean ratio and its excess in us a rank-step;
+    a shape one rank lacks (or launched fewer than N times) is left out."""
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [], "default": "other"}))
+    geo = {"Workgroup_Size_X": 256, "Workgroup_Size_Y": 1, "Workgroup_Size_Z": 1, "Grid_Size_Y": 1, "Grid_Size_Z": 1}
+    traces = []
+    # three ranks, two steps each: gemm (10 workgroups) 10 / 10 / 12 us, norm (4 workgroups) 4 / 5 / 4 us;
+    # rank 2 alone also launches "odd" (a shape the others lack)
+    for agent, (g_us, n_us) in enumerate([(10, 4), (10, 5), (12, 4)]):
+        rows, t = [], 1_000_000
+        for _step in range(2):
+            launches = [("A_step", 1, 1), ("gemm", 10, g_us), ("norm", 4, n_us)]
+            if agent == 2:
+                launches.append(("odd", 7, 3))
+            for name, wg, us in launches:
+                rows.append(dict(geo, Kernel_Name=name, Start_Timestamp=t, End_Timestamp=t + us * 1000,
+                                 Agent_Id=str(agent + 2), Queue_Id="0", Grid_Size_X=256 * wg))
+                t += us * 1000 + 1000
+            t += 10_000
+        trace = tmp_path / f"{agent}_kernel_trace.csv"
+        with open(trace, "w", newline="") as f:
+            w = csv.DictWriter(f, fieldnames=list(rows[0]))
+            w.writeheader()
+            w.writerows(rows)
+        traces.append(str(trace))
+    out = tmp_path / "out"
+    subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out",
+                    str(out), "--step-mode", "anchor", "--anchor", "^A_", "--skip-steps", "0",
+                    "--geometry-durations", "^(gemm|norm|odd)$", "--geometry-rank-ratio", "2"] + traces,
+                   check=True, capture_output=True)
+    rows = list(csv.DictReader(open(out / "geometry_rank_ratio.csv")))
+    shapes = {(r["kernel"], r["workgroups"], r["rank"]): r for r in rows if r["kernel"] not in ("all", "median")}
+    assert {k[0] for k in shapes} == {"gemm", "norm"}  # "odd" is on one rank only
+    ranks = sorted({r["rank"] for r in rows})
+    assert len(ranks) == 3
+    # gemm: p50s 10, 10, 12 -> median 10; norm: 4, 5, 4 -> median 4
+    assert [shapes[("gemm", "10", rk)]["ratio"] for rk in ranks] == ["1.0000", "1.0000", "1.2000"]
+    assert [shapes[("norm", "4", rk)]["ratio"] for rk in ranks] == ["1.0000", "1.2500", "1.0000"]
+    allrow = {r["rank"]: r for r in rows if r["kernel"] == "all"}
+    medrow = {r["rank"]: r["ratio"] for r in rows if r["kernel"] == "median"}
+    # the median of each rank's two ratios
+    assert [medrow[rk] for rk in ranks] == ["1.0000", "1.1250", "1.1000"]
+    # weights: gemm 10 us x 1 launch a step, norm 4 x 1: rank 1 (5 + 0 x 10) / 14 -> (10 x 1 + 4 x 1.25) / 14
+    assert allrow[ranks[1]]["ratio"] == f"{(10 * 1.0 + 4 * 1.25) / 14:.4f}"
+    assert allrow[ranks[2]]["ratio"] == f"{(10 * 1.2 + 4 * 1.0) / 14:.4f}"
+    # excess, us a rank-step: (p50 - median) x launches a step
+    assert [allrow[rk]["excess_us_per_step"] for rk in ranks] == ["0.000", "1.000", "2.000"]
+    assert {r["excess_us_per_step"] for r in rows if r["kernel"] != "all"} == {""}
+    report = (out / "report.md").read_text()
+    assert "Each rank at equal launch shape (--geometry-rank-ratio 2)" in report and "2 launch shapes" in report
+    assert "the 2 of 2 shapes with the largest time share" in report
+    r = subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out",
+                        str(tmp_path / "out2"), "--step-mode", "anchor", "--anchor", "^A_", "--geometry-rank-ratio", "2",
+                        traces[0]], capture_output=True, text=True)
+    assert r.returncode != 0 and "--geometry-durations" in r.stderr

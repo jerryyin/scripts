@@ -40,6 +40,10 @@ before it (GEOMETRY_CONTEXT_RULE).
 --window START:END keeps only kernels starting START..END s after the rank's
 first kernel; --segment K [--segment-gap S] keeps the K-th stretch of GPU activity separated by
 idle > S s (one client phase of a trace of a whole server run, e.g. -1 for the last request).
+--geometry-rank-ratio N (with --geometry-durations) also writes geometry_rank_ratio.csv and a report section: the
+same kernel at the same launch shape on every rank, each rank's p50 over the ranks' median p50 and per rank the
+time-weighted mean ratio and its excess in us a rank-step, so a GPU slower at equal work is told from one that
+carries more (GEOMETRY_RANK_RATIO_RULE).
 --launch-runs SYMBOL_REGEX=JOIN_REGEX writes launch_runs.csv: per analysed step (--launch-runs-mark REGEX: only steps
 holding a kernel matching it), the runs of launches of one symbol matching SYMBOL_REGEX with the same Y and Z workgroups
 and only kernels matching JOIN_REGEX between them, pooled by symbol, Y, Z and the run's summed X workgroups: one call
@@ -129,6 +133,16 @@ GEOMETRY_BY_SIZE_RULE = (
     "--geometry-by-size keys each --geometry-durations launch by its workgroup size (work-items, rocprofv3's "
     "Workgroup_Size_X*Y*Z) as well as its workgroups, so one symbol launched at one grid with two block sizes (a "
     "kernel at 4 and at 8 warps) gives one row per size")
+GEOMETRY_RANK_RATIO_RULE = (
+    "--geometry-rank-ratio N: over the --geometry-durations keys (symbol, workgroups, and workgroup size and context "
+    "workgroups when keyed by them) that every rank launched at least N times inside its analysed steps, each rank's "
+    "p50 duration over the median of the ranks' p50s (ratio, 1 = the ranks' median GPU); per rank the mean ratio "
+    "weighted by each key's median p50 x median launches a rank-step (its time share), the median of its ratios over "
+    "the keys (robust to a few shapes whose time follows rows inside one grid), and its excess: the sum over "
+    "the keys of (its p50 - the median p50) x its own launches a rank-step, in us a rank-step. Equal shape is equal "
+    "work only for a kernel whose time follows its grid, not its rows or context inside one grid, and not for a "
+    "collective or a kernel overlapped by another stream (pick the regex accordingly)")
+GEOMETRY_RANK_RATIO_TABLE_ROWS = 40  # --geometry-rank-ratio's report table: the shapes with the largest time share
 GEOMETRY_CONTEXT_RULE = (
     "--geometry-context REGEX keys each --geometry-durations launch by the workgroups of the latest launch before it "
     "(GPU start order over every queue of the rank, inside the analysed steps, carried across steps) of a symbol "
@@ -488,6 +502,11 @@ def main():
                          "of workgroup counts [LO, HI] (inclusive), the launches of every rank pooled, their "
                          "workgroups mean and their duration (mean, p10, p50, p90 us), e.g. a one-workgroup-a-row "
                          "kernel's launches near a row count")
+    ap.add_argument("--geometry-rank-ratio", type=int, metavar="N",
+                    help="with --geometry-durations, also write geometry_rank_ratio.csv and a report section: per "
+                         "launch shape every rank launched at least N times, each rank's p50 over the ranks' median "
+                         "p50, and per rank the time-weighted mean ratio and its excess in us a rank-step "
+                         "(GEOMETRY_RANK_RATIO_RULE)")
     ap.add_argument("--launch-runs", metavar="SYMBOL_REGEX=JOIN_REGEX",
                     help="write launch_runs.csv: per step, the runs of launches of a symbol matching SYMBOL_REGEX with "
                          "the same Y and Z workgroups and only kernels matching JOIN_REGEX between them (one call "
@@ -566,6 +585,10 @@ def main():
     if (a.geometry_by_size or a.geometry_context) and not a.geometry_durations:
         ap.error("--geometry-by-size and --geometry-context key --geometry-durations launches: give "
                  "--geometry-durations too")
+    if a.geometry_rank_ratio is not None and not a.geometry_durations:
+        ap.error("--geometry-rank-ratio compares --geometry-durations launches: give --geometry-durations too")
+    if a.geometry_rank_ratio is not None and a.geometry_rank_ratio < 1:
+        ap.error("--geometry-rank-ratio N needs N >= 1")
     if (a.stats_context or a.stats_step_mark) and not a.kernel_stats:
         ap.error("--stats-context and --stats-step-mark split --kernel-stats rows: give --kernel-stats too")
     if a.launch_runs_mark and not a.launch_runs:
@@ -592,6 +615,7 @@ def main():
     geo = defaultdict(lambda: defaultdict(lambda: {"in": [], "out": []}))  # rank -> symbol -> workgroups
     # --geometry-durations: rank -> (symbol, workgroups, workgroup size or None, context workgroups or None) -> us
     gdur = defaultdict(lambda: defaultdict(list))
+    gdur_steps = {}  # rank -> the steps gdur's launches were gathered over (--geometry-rank-ratio's launches a step)
     gdur_rx = re.compile(a.geometry_durations) if a.geometry_durations else None
     gctx_rx = re.compile(a.geometry_context) if a.geometry_context else None
     kern_tot = defaultdict(lambda: defaultdict(lambda: [0.0, 0]))
@@ -631,7 +655,9 @@ def main():
                             geo[rk][k[2]]["in"].append(geom(k)[0])
             if gdur_rx:
                 ctx = None
-                for _t0, ks in steps[a.skip_steps:len(steps) - a.skip_steps] if a.skip_steps else steps:
+                gsteps = steps[a.skip_steps:len(steps) - a.skip_steps] if a.skip_steps else steps
+                gdur_steps[rk] = len(gsteps)
+                for _t0, ks in gsteps:
                     for k in sorted(ks, key=lambda k: k[0]) if gctx_rx else ks:
                         if geom(k) and gdur_rx.search(k[2]):
                             size = geom(k)[1] if a.geometry_by_size else None
@@ -773,6 +799,9 @@ def main():
         if a.geometry_bins:
             write_geometry_bins(os.path.join(a.out, "geometry_bins.csv"), gdur, ranks,
                                 parse_geometry_bins(a.geometry_bins), a.geometry_by_size, bool(gctx_rx))
+        if a.geometry_rank_ratio is not None:
+            L += write_geometry_rank_ratio(os.path.join(a.out, "geometry_rank_ratio.csv"), gdur, ranks,
+                                           {rk: gdur_steps.get(rk, 0) for rk in ranks}, a.geometry_rank_ratio)
     if lr_rx:
         write_launch_runs(os.path.join(a.out, "launch_runs.csv"), lruns, lr_steps)
     if a.kernel_stats:
@@ -1272,6 +1301,71 @@ def write_geometry_durations(path, gdur, ranks, by_size=False, by_context=False)
                 w.writerow([rk, name, wg] + ([size] if by_size else [])
                            + ([ctx if ctx is not None else ""] if by_context else [])
                            + [len(v), f"{sum(v) / len(v):.3f}"] + [f"{x:.3f}" for x in q])
+
+
+def geometry_rank_ratio(gdur, ranks, steps, min_launches):
+    """GEOMETRY_RANK_RATIO_RULE over gdur (rank -> key -> [us]) and steps (rank -> the steps gdur was gathered over):
+    (rows, per_rank)
+    with rows [(key, median p50, median launches a rank-step, {rank: (launches, p50, ratio)})] for the keys every rank
+    launched at least min_launches times, by time share, and per_rank {rank: (weighted mean ratio, excess us a
+    rank-step, median ratio over the keys)}."""
+    keys = set.intersection(*[set(k for k, v in gdur[rk].items() if len(v) >= min_launches) for rk in ranks]) \
+        if ranks else set()
+    rows = []
+    for k in keys:
+        per = {}
+        for rk in ranks:
+            v = sorted(gdur[rk][k])
+            per[rk] = (len(v), geometry_quantiles(v)[1])
+        p50s = sorted(p for _, p in per.values())
+        med_p50 = statistics.median(p50s)
+        med_n = statistics.median(n / max(1, steps[rk]) for rk, (n, _) in per.items())
+        rows.append((k, med_p50, med_n, {rk: (n, p, p / med_p50 if med_p50 else float("nan"))
+                                         for rk, (n, p) in per.items()}))
+    rows.sort(key=lambda r: (-r[1] * r[2], r[0][0], r[0][1], r[0][2] or 0, r[0][3] or 0))
+    per_rank = {}
+    for rk in ranks:
+        wsum = sum(r[1] * r[2] for r in rows)
+        wmean = sum(r[1] * r[2] * r[3][rk][2] for r in rows) / wsum if wsum else float("nan")
+        excess = sum((r[3][rk][1] - r[1]) * r[3][rk][0] / max(1, steps[rk]) for r in rows)
+        med = statistics.median(r[3][rk][2] for r in rows) if rows else float("nan")
+        per_rank[rk] = (wmean, excess, med)
+    return rows, per_rank
+
+
+def write_geometry_rank_ratio(path, gdur, ranks, steps, min_launches):
+    """--geometry-rank-ratio: geometry_rank_ratio.csv (one row per launch shape and rank: launches, p50 us, ratio to
+    the ranks' median p50; then one 'all' row per rank with the weighted mean ratio and, in excess_us_per_step, the
+    excess us a rank-step, and one 'median' row per rank with the median of its ratios over the shapes) and the
+    report's lines, its shape table the GEOMETRY_RANK_RATIO_TABLE_ROWS largest by time share
+    (GEOMETRY_RANK_RATIO_RULE)."""
+    rows, per_rank = geometry_rank_ratio(gdur, ranks, steps, min_launches)
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["kernel", "workgroups", "workgroup_size", "context_workgroups", "median_p50_us",
+                    "median_launches_per_step", "rank", "launches", "us_p50", "ratio", "excess_us_per_step"])
+        for (name, wg, size, ctx), mp, mn, per in rows:
+            for rk in ranks:
+                n, p, r = per[rk]
+                w.writerow([name, wg, "" if size is None else size, "" if ctx is None else ctx, f"{mp:.3f}",
+                            f"{mn:.3f}", rk, n, f"{p:.3f}", f"{r:.4f}", ""])
+        for rk in ranks:
+            wm, ex, _ = per_rank[rk]
+            w.writerow(["all", "", "", "", "", "", rk, "", "", f"{wm:.4f}", f"{ex:.3f}"])
+        for rk in ranks:
+            w.writerow(["median", "", "", "", "", "", rk, "", "", f"{per_rank[rk][2]:.4f}", ""])
+    L = ["", f"## Each rank at equal launch shape (--geometry-rank-ratio {min_launches})", "", GEOMETRY_RANK_RATIO_RULE,
+         "", f"{len(rows)} launch shapes on every rank.", "",
+         "| rank | weighted mean ratio | median ratio | excess us a rank-step |", "|---|---|---|---|"]
+    L += [f"| {rk} | {per_rank[rk][0]:.4f} | {per_rank[rk][2]:.4f} | {per_rank[rk][1]:+.1f} |" for rk in ranks]
+    L += ["", f"Ratio per rank, the {min(len(rows), GEOMETRY_RANK_RATIO_TABLE_ROWS)} of {len(rows)} shapes with the "
+          "largest time share (every shape is in geometry_rank_ratio.csv):", "",
+          "| kernel | workgroups | median p50 us | launches a rank-step | " + " | ".join(ranks) + " |",
+          "|---|---|---|---|" + "---|" * len(ranks)]
+    for (name, wg, size, ctx), mp, mn, per in rows[:GEOMETRY_RANK_RATIO_TABLE_ROWS]:
+        L.append(f"| `{name[:60]}` | {wg} | {mp:.2f} | {mn:.2f} | " + " | ".join(f"{per[rk][2]:.3f}" for rk in ranks)
+                 + " |")
+    return L
 
 
 def parse_geometry_bins(spec):

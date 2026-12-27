@@ -77,6 +77,12 @@ profiling/
   `--geometry-context REGEX` keys them by the workgroups of the latest earlier launch (GPU start order, same rank) of a
   symbol matching REGEX (a `context_workgroups` column, empty before the first; `GEOMETRY_CONTEXT_RULE`): a kernel
   that loops over row blocks in one program, whose grid does not follow its rows, told apart by a sibling's grid.
+  `--geometry-rank-ratio N` (with `--geometry-durations`) writes `geometry_rank_ratio.csv` and a report section: per
+  launch shape every rank launched at least N times, each rank's p50 over the ranks' median p50, and per rank the
+  time-weighted mean ratio and its excess in us a rank-step (the `all` rows' `excess_us_per_step`; launches a
+  rank-step count the steps the launches were gathered over; `GEOMETRY_RANK_RATIO_RULE`), the report's shape table
+  the `GEOMETRY_RANK_RATIO_TABLE_ROWS` (40) largest by time share: a GPU slower at equal work (the same kernel at
+  the same shape) told from one that carries more.
   `--launch-runs SYMBOL_REGEX=JOIN_REGEX [--launch-runs-mark REGEX]` writes `launch_runs.csv`: per step (only steps
   holding a `--launch-runs-mark` kernel, e.g. prefill-carrying ones), the runs of launches of one symbol with the same
   Y and Z workgroups and only `JOIN_REGEX` kernels between them, pooled by symbol, Y, Z and the run's summed X
