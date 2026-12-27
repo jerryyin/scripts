@@ -651,3 +651,48 @@ def test_pass_busy_per_kind_launch_mode_and_gaps(tmp_path):
     # without joint typing rank 2's prompt pass is its own kind, decode-only
     alone = run(tmp_path / "alone")
     assert int(alone[("all ranks", "mix")]["passes"]) == 1 and int(alone[("all ranks", "decode-only")]["passes"]) == 5
+
+
+def test_step_excess_splits_the_marked_steps_excess(tmp_path):
+    """r3-e1: --step-excess. Five anchor steps of A (1 ms) + g (4 ms) then 1 ms idle (6 ms a step); steps 1 and 3 also
+    carry a transfer kernel n (2 ms) and a copy c (0.5 ms) after g and 1.5 ms more idle (10 ms a step). The others'
+    median wall is 6 ms, so the two marked steps exceed it by 8 ms: 4 ms of transfer, 1 ms of copies, 3 ms of idle.
+    The last step's wall is its GPU span (no next anchor), so a --step-excess-max-ms below it leaves only full steps."""
+    rows, t = [], 1_000_000
+    for step in range(5):
+        seq = [("A_embed", 1000, 0), ("g_gemm", 4000, 0)]
+        if step in (1, 3):
+            seq += [("nccl_x", 2000, 0), ("c_copyBuffer", 500, 1500)]
+        for name, dur, gap_after in seq:  # us, written in ns as rocprofv3 does
+            rows.append({"Kernel_Name": name, "Start_Timestamp": t, "End_Timestamp": t + dur * 1000, "Agent_Id": "1",
+                         "Queue_Id": "0"})
+            t += (dur + gap_after) * 1000
+        t += 1_000_000
+    trace = tmp_path / "t_kernel_trace.csv"
+    with open(trace, "w", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=list(rows[0]))
+        w.writeheader()
+        w.writerows(rows)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [{"category": "comm", "regex": "^nccl"},
+                                               {"category": "copy", "regex": "copyBuffer"},
+                                               {"category": "gemm", "regex": "gemm"}], "default": "other"}))
+    out = tmp_path / "out"
+    subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out", str(out),
+                    "--step-mode", "anchor", "--anchor", "^A_", "--skip-steps", "0", "--step-excess", "^nccl",
+                    str(trace)], check=True, capture_output=True)
+    (r,) = list(csv.DictReader(open(out / "step_excess.csv")))
+    assert (r["marked"], r["unmarked"]) == ("2", "3")
+    # the unmarked steps: 6, 6 and the last one's 5 ms span: median 6 ms
+    assert r["base_wall_us"] == "6000.0" and r["excess_wall_us"] == "8000.0"
+    assert (r["excess_comm"], r["excess_copy"], r["excess_idle_us"], r["excess_gemm"]) == ("4000.0", "1000.0",
+                                                                                           "3000.0", "0.0")
+    assert r["excess_rest_us"] == "0.0"
+    report = (out / "report.md").read_text()
+    assert "| r0:agent1 | 2 | 3 | 6.00 | 8.0 | 3.0 | 4.0 | 1.0 | 0.0 |" in report
+    out2 = tmp_path / "out2"
+    subprocess.run([sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--out", str(out2),
+                    "--step-mode", "anchor", "--anchor", "^A_", "--skip-steps", "0", "--step-excess", "^nccl",
+                    "--step-excess-max-ms", "5.5", str(trace)], check=True, capture_output=True)
+    (r2,) = list(csv.DictReader(open(out2 / "step_excess.csv")))
+    assert (r2["marked"], r2["unmarked"], r2["excess_wall_us"]) == ("0", "1", "")

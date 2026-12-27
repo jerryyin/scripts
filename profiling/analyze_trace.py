@@ -56,6 +56,9 @@ start or end), so one symbol that serves several tensors (an in-place RoPE launc
 indexer, after the output) gets one row per call site; --stats-step-mark REGEX (with --kernel-stats) splits every row by whether its step holds a kernel matching
 REGEX (" | step=marked" / " | step=unmarked", e.g. prefill-carrying against decode-only steps), and each row's
 dispatches_per_rank_step then counts only the rank-steps of its kind.
+--step-excess REGEX writes step_excess.csv: per rank, the steps holding a kernel matching REGEX against the median of
+the others (--step-excess-max-ms MS: steps of wall under MS on both sides), their summed wall, busy, idle and
+per-category excess (STEP_EXCESS_RULE), e.g. a live rebalance's chunk rounds split into transfer, copies and idle.
 --queue-stats writes queue_stats.csv: per rank, hardware queue (a rocprofv3 trace's Queue_Id; a Chrome trace's
 kernel args.stream, else 0) and category over the analysed steps, the dispatches and their total us, and adds a report section with each rank's
 queue count and, per category, the queues its dispatches ran on (e.g. whether a HIP graph's replays used one
@@ -502,6 +505,13 @@ def main():
     ap.add_argument("--stats-step-mark", metavar="REGEX",
                     help="with --kernel-stats: split every row by whether its step holds a kernel matching REGEX "
                          "(' | step=marked' / ' | step=unmarked'); dispatches per rank-step count that kind's steps")
+    ap.add_argument("--step-excess", metavar="REGEX",
+                    help="step_excess.csv and a report section (STEP_EXCESS_RULE): per rank, the steps holding a kernel "
+                         "matching REGEX (an op some steps carry, e.g. a live rebalance's RCCL transfer) against the "
+                         "median of the other steps: their summed wall, busy, idle and per-category excess")
+    ap.add_argument("--step-excess-max-ms", type=float, metavar="MS",
+                    help="--step-excess: only steps of wall under MS on either side (e.g. decode-only rounds, the "
+                         "prompt-carrying ones left out)")
     ap.add_argument("--queue-stats", action="store_true",
                     help="write queue_stats.csv: dispatches and us per rank, hardware queue and category")
     ap.add_argument("--kernel-lds", action="append", default=[], metavar="PATH",
@@ -770,6 +780,9 @@ def main():
                            a.lds, mark_steps if mark_rx else None, suffixed=bool(context_rx or mark_rx))
     if a.queue_stats:
         L += write_queue_stats(os.path.join(a.out, "queue_stats.csv"), qstats, ranks, cats)
+    if a.step_excess:
+        L += write_step_excess(os.path.join(a.out, "step_excess.csv"), per_rank, ranks, cats, a.step_excess,
+                               a.step_excess_max_ms)
     if a.pass_busy:
         L += write_pass_busy(a, per_rank, ranks)
     if a.detail:
@@ -1143,6 +1156,59 @@ def write_kernel_stats(path, kstats, rank_steps, lds=None, mark_steps=None, suff
 def _queue_key(q):
     """Queue IDs in numeric order (9 before 10), any non-numeric ID after them."""
     return (0, int(q), "") if q.isdigit() else (1, 0, q)
+
+
+STEP_EXCESS_RULE = (
+    "--step-excess REGEX (r3-e1, dsv41-mi355-dep8-catch-up-vllm): per rank, the marked steps (holding a kernel whose "
+    "name matches REGEX) against the unmarked ones, both limited to a wall under --step-excess-max-ms when given: the "
+    "marked steps' count, the unmarked steps' median wall, busy and idle and per-category median, and over the marked "
+    "steps the summed excess of each (value less that median); rest = wall excess less idle excess less the "
+    "categories' summed excess (negative when kernels of the marked steps ran concurrently). An op a step carries "
+    "costs the step its wall excess: e.g. a live rebalance's chunk rounds against the decode-only rounds around them, "
+    "split into the transfer (collective_comm), the copies (memcpy_d2d_memset) and the idle GPU (the host).")
+
+
+def write_step_excess(path, per_rank, ranks, cats, regex, max_ms=None):
+    """STEP_EXCESS_RULE: writes step_excess.csv (one row per rank) and returns the report section's lines."""
+    rx = re.compile(regex)
+    rows = []
+    for rk in ranks:
+        steps = [x for x in per_rank[rk] if max_ms is None or x["wall_us"] < max_ms * 1e3]
+        marked = [x for x in steps if any(rx.search(k[2]) for k in x["kernels"])]
+        base = [x for x in steps if not any(rx.search(k[2]) for k in x["kernels"])]
+        if not marked or not base:
+            rows.append({"rank": rk, "marked": len(marked), "unmarked": len(base)})
+            continue
+        row = {"rank": rk, "marked": len(marked), "unmarked": len(base)}
+        for key in ("wall_us", "busy_us", "idle_us"):
+            m = med([x[key] for x in base])
+            row["base_" + key] = m
+            row["excess_" + key] = sum(x[key] for x in marked) - len(marked) * m
+        for c in cats:
+            m = med([x["cat"].get(c, 0.0) for x in base])
+            row["excess_" + c] = sum(x["cat"].get(c, 0.0) for x in marked) - len(marked) * m
+        row["excess_rest_us"] = row["excess_wall_us"] - row["excess_idle_us"] - sum(row["excess_" + c] for c in cats)
+        rows.append(row)
+    cols = (["rank", "marked", "unmarked", "base_wall_us", "base_busy_us", "base_idle_us", "excess_wall_us",
+             "excess_busy_us", "excess_idle_us"] + ["excess_" + c for c in cats] + ["excess_rest_us"])
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(cols)
+        for r in rows:
+            w.writerow([r.get(c, "") if not isinstance(r.get(c), float) else f"{r[c]:.1f}" for c in cols])
+    shown = [c for c in cats if any(abs(r.get("excess_" + c, 0.0)) >= 100.0 for r in rows)]
+    L = ["", f"## Steps holding `{regex}` against the others (STEP_EXCESS_RULE; ms)", "",
+         "| rank | marked steps | others | others' median wall | wall excess | idle excess | "
+         + " | ".join(f"{c} excess" for c in shown) + " | rest |", "|---|" + "---|" * (6 + len(shown))]
+    for r in rows:
+        if "excess_wall_us" not in r:
+            L.append(f"| {r['rank']} | {r['marked']} | {r['unmarked']} | - | - | - | " + " | ".join("-" for _ in shown)
+                     + " | - |")
+            continue
+        L.append(f"| {r['rank']} | {r['marked']} | {r['unmarked']} | {r['base_wall_us'] / 1e3:.2f} | "
+                 f"{r['excess_wall_us'] / 1e3:.1f} | {r['excess_idle_us'] / 1e3:.1f} | "
+                 + " | ".join(f"{r['excess_' + c] / 1e3:.1f}" for c in shown) + f" | {r['excess_rest_us'] / 1e3:.1f} |")
+    return L
 
 
 def write_queue_stats(path, qstats, ranks, cats):
