@@ -1006,6 +1006,7 @@ def _synthetic(ws=2, slots=(5, 6)):
             put(0, 3, 8, t + lag + 320); put(0, 3, 9, t + lag + 800)
             put(0, 3, 10, t + lag + 1800); put(0, 3, 11, t + lag + 1900)
             put(1, 0, 0, t + lag + 2300); put(1, 0, 2, t + lag + 2400); put(1, 0, 3, t + lag + 2900)
+            put(1, 0, 4, t + lag + 2950)
             for site, d in ((0, 3000), (1, 3010), (2, 3100), (4, 3300), (5, 3400)):
                 put(2, 0, site, t + lag + d)
     return [ring.tobytes() + ping.tobytes() for ring, ping in zip(rings, pings)]
@@ -1052,6 +1053,7 @@ def test_hops_chain_reconstruction():
     assert med["hop3_planready"][0] == 1.05 and med["push_chain"][0] == 2.9
     assert med["hop4_payload"][0] == 4.8 and med["tile"][0] == 10.0 and med["epilogue"][0] == 1.0
     assert med["s1_to_s2"][0] == 3.0 and med["w2_tile"][0] == 5.0
+    assert med["w2_writeback"][0] == 0.5  # stage 2 site 4 - site 3: the route returns issued
     assert med["combine_barrier"][0] == 0.9 and med["hop5_epoch"][0] == 2.0 and med["reduce"][0] == 1.0
     assert abs(med["launch_skew"][2] - 0.5) <= 0.02  # rank 1's later entry, after clock alignment
     assert abs(med["push_to_payload"][2] - 3.9) <= 0.02  # rank 0's PlanReady seen -> rank 0's payload seen
@@ -1146,6 +1148,21 @@ def test_hop_summary_columns():
     out = petit_hops.hop_summary([("a 6/1", h)]).splitlines()
     assert out[0] == "| interval | a 6/1 |"
     assert "| call | 1.00 |" in out and "| site7_to_9 | 2.50 |" in out and "| X | 0.50 |" in out
+
+
+def test_hop_table_and_summary_read_a_record_decoded_before_w2_writeback():
+    """A kept --hops record written before CHAIN gained w2_writeback prints as it did (no row for it), and beside a
+    newer record in --hop-summary its cell is empty."""
+    import petit_hops
+    old = {k: [None, None, {"median": 1.0, "min": 1.0, "max": 1.0}] for k in petit_hops.CHAIN if k != "w2_writeback"}
+    new = dict(old, w2_writeback=[None, None, {"median": 2.0, "min": 2.0, "max": 2.0}])
+    h_old = {"ranks": 2, "chain_us": old, "x_us": None, "x_us_by_peer": [None], "sites_us_from_call_start": {}}
+    h_new = dict(h_old, chain_us=new)
+    t_old, t_new = petit_hops.hop_table(h_old), petit_hops.hop_table(h_new)
+    assert "w2_writeback" not in t_old and "| w2_writeback | " in t_new
+    assert t_new.count("\n") == t_old.count("\n") + 1
+    assert "w2_writeback" not in petit_hops.hop_summary([("old", h_old)])
+    assert "| w2_writeback |  | 2.00 |" in petit_hops.hop_summary([("old", h_old), ("new", h_new)]).splitlines()
 
 
 def test_rows_name_the_recorded_layer_kind_and_plan() -> None:
