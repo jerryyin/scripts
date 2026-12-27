@@ -4535,3 +4535,19 @@ def test_launch_timeline_straddle_fits_the_anchor_against_the_part_running_into_
     md = "\n".join(kc.launch_timeline_markdown(res))
     assert "Straddle (" in md and "| all rows | 10 |" in md
     assert "Straddle (" not in "\n".join(kc.launch_timeline_markdown(plain))
+
+
+def test_symbol_sum_part_counts_only_the_parts_own_launches():
+    """--symbol-sum-part: a kernel both the target layers and the DSpark draft launch is summed for the draft alone."""
+    rec = {"parts": {"dense projections": 3.0, "DSpark draft": 1.0}, "parts_share": {"dense projections": 2.5,
+           "DSpark draft": 0.75}, "idle_ms": 0.25, "overlap_ms": 0.5,
+           "symbols": {"dense projections\tgluon_mm_mxfp8_gfx950": [4, 3.0, 2.5],
+                       "DSpark draft\tgluon_mm_mxfp8_gfx950": [1, 0.75, 0.5],
+                       "DSpark draft\t_block_step_kernel": [5, 0.25, 0.25]}}
+    sums = [("gemm", re.compile("^gluon_mm_mxfp8")), ("markov", re.compile("_block_step_kernel"))]
+    both = kc._record_rows(rec, (), sums, "share")
+    assert both["sym: gemm"] == 3.0 and both["sym: markov"] == 0.25
+    draft = kc._record_rows(rec, (), sums, "share", "DSpark draft")
+    assert draft["sym: gemm"] == 0.5 and draft["sym: markov"] == 0.25
+    assert kc._record_rows(rec, (), sums, "kernel", "DSpark draft")["sym: gemm"] == 0.75
+    assert draft["DSpark draft"] == 0.75 and draft["(idle)"] == 0.25

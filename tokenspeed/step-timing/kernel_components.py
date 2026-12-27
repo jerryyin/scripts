@@ -7083,10 +7083,11 @@ def _bin_of(x, edges):
     return _bin_names(edges)[-1]
 
 
-def _record_rows(x, rebook=(), sums=(), basis="kernel"):
+def _record_rows(x, rebook=(), sums=(), basis="kernel", sum_part=None):
     """A --step-records record's rows: its parts after rebook [(from, compiled regex, to)], '(idle)', OVERLAP_ROW and
     'sym: NAME' for sums [(name, compiled regex)] (STEP_BINS_RULE); basis "share": the parts by busy share
-    (parts_share, BUSY_SHARE_RULE; no OVERLAP_ROW, the symbols' share ms)."""
+    (parts_share, BUSY_SHARE_RULE; no OVERLAP_ROW, the symbols' share ms). With sum_part (--symbol-sum-part) a sum
+    counts only the symbols the record books to that part (as booked, before rebook)."""
     j = 1 if basis == "kernel" else 2
     if basis == "kernel":
         d = dict(x["parts"], **{"(idle)": x["idle_ms"], OVERLAP_ROW: -x["overlap_ms"]})
@@ -7100,7 +7101,8 @@ def _record_rows(x, rebook=(), sums=(), basis="kernel"):
                 d[src] = d.get(src, 0.0) - v[j]
                 d[dst] = d.get(dst, 0.0) + v[j]
     for name, rx in sums:
-        d["sym: " + name] = sum(v[j] for key, v in syms.items() if rx.search(key.split("\t", 1)[1]))
+        d["sym: " + name] = sum(v[j] for key, v in syms.items() if rx.search(key.split("\t", 1)[1])
+                                and (sum_part is None or key.split("\t", 1)[0] == sum_part))
     return d
 
 
@@ -7147,7 +7149,8 @@ def _merge_prep(records, prep_ms):
 
 
 def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=None, slack_ms=50.0, max_lag_ms=600.0,
-                groups=None, windows=None, rebook=(), sums=(), prep_ms=0.0, min_tokens=1.0, basis="kernel"):
+                groups=None, windows=None, rebook=(), sums=(), prep_ms=0.0, min_tokens=1.0, basis="kernel",
+                sum_part=None):
     """--step-bins: one side's data-parallel passes from its --step-records records (STEP_BINS_RULE). Returns
     (passes, info): each pass {window, start_ns, start_utc_epoch, ranks, tokens {rank: T}, rows {rank: decode rows},
     T, Tmax, tmax_rank, setter_rank, wall_ms, wall_spread_ms, log_ms, log_lag_ms, views {setter|mean|tmax: {row:
@@ -7199,7 +7202,7 @@ def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=Non
             per = {}
             for x in c:
                 g = defaultdict(float)
-                for q, v in _record_rows(x, rebook, sums, basis).items():
+                for q, v in _record_rows(x, rebook, sums, basis, sum_part).items():
                     g[member.get(q, q)] += v
                 per[amap[x["agent"]]] = g
             walls = [x["wall_ms"] for x in c]
@@ -7481,6 +7484,9 @@ def main():
     ap.add_argument("--symbol-sum", action="append", default=[], metavar="NAME=REGEX",
                     help="--compare-traces: per side and step type the kernels REGEX searches by part, ms per rank-step "
                     "and share of the wall (repeatable; SYMBOL_SUM_RULE)")
+    ap.add_argument("--symbol-sum-part", default=None, metavar="PART",
+                    help="--step-bins: each --symbol-sum counts only the symbols a record books to PART (e.g. the "
+                    "DSpark draft's own launches of a kernel the target layers also run)")
     ap.add_argument("--rank-work", action="store_true",
                     help="--compare-traces: each side's computed prefill tokens per DP rank per trace window and the "
                     "largest rank over the mean (RANK_WORK_RULE)")
@@ -7837,7 +7843,7 @@ def main():
             ps, info = step_passes(recs["records"], a.bins_tol_us, a.bins_ranks, rounds,
                                    parse_agent_ranks(a.agent_ranks) if lab in logs else None, a.bins_slack_ms,
                                    a.bins_max_lag_ms, groups, wins.get(lab), rb, sums, a.bins_merge_prep_ms,
-                                   a.bins_min_tokens, a.bins_basis)
+                                   a.bins_min_tokens, a.bins_basis, a.symbol_sum_part)
             sides.append((lab, ps, info))
         try:
             sum_edges, max_edges = parse_edges(a.bins_sum_edges, STEP_BINS_SUM_EDGES), parse_edges(a.bins_max_edges,
