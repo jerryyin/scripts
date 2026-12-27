@@ -404,7 +404,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            snapshot and interpolated over a window. Definition: serving/README.md.
        batch_log.py books --ts LABEL=ITL_JSON --ref LABEL=STEPS_JSON --ref-itl ITL_JSON --request-times RT_JSON
                     [--steer-fit A,B,...] [--side-hour NAME=SIDES:HOURS]... [--hour] [--spread NAME=ENGINE:A,B]...
-                    [--read LABEL]... [--rungs R,...] [--min-passes 30] [--out-json PATH]
+                    [--even-spread ENGINE=NAME]... [--even-ref LABEL] [--read LABEL]... [--rungs R,...]
+                    [--min-passes 30] [--out-json PATH]
            both engines' rounds side by side (BOOKS_RULE): the per-round table (count, rate, length, work summed, a
            rank and on the busiest rank, time outside rounds, acceptance), each kind at equal work by fits (with SE)
            and by bins, the gap's pieces (decode-only and prompt-carrying at equal work, cadence and work a round,
@@ -413,7 +414,7 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            P90 model, the spreads and the gap in each score against the rungs.
        batch_log.py rank --itl ITL_JSON --books BOOKS_JSON --candidates JSON [--served LO,HI] [--sum LABEL=ID,...]...
                     [--spacing ID=REPLAY_JSON:LABEL:NODE_H:ENG_D]... [--budget 32768] [--hour] [--no-solve]
-                    [--out-json PATH]
+                    [--even-spread ENGINE=NAME]... [--even-ref LABEL] [--out-json PATH]
            candidate changes as closed-loop predictions (RANK_RULE): each predicted with the prompt-carrying round
            held fixed (A), following its load (B) and following the closed loop's prompt arrival (Bc), in pooled ms,
            P90 interactivity and total tok/s/GPU (STEER_RULE closed loop), discounted by the served-to-benchmark range,
@@ -10528,8 +10529,10 @@ def _load_request_times_module():
 
 
 def books(it, st, ref_itl, rt, this_label, ref_label, steer_fit_labels=(), side_hours=(), this_is_side=True,
-          rungs=(0.75, 0.80, 0.85, 0.90, 0.95, 1.0), spreads=(), min_passes=30, reads=()):
-    """BOOKS_RULE over one TokenSpeed run against the reference."""
+          rungs=(0.75, 0.80, 0.85, 0.90, 0.95, 1.0), spreads=(), min_passes=30, reads=(), even_spread=None,
+          even_ref=None):
+    """BOOKS_RULE over one TokenSpeed run against the reference; even_spread {engine: --spread group name} and
+    even_ref (a request_times label) as BOOKS_EVEN_RULE takes them."""
     recs = {r["label"]: r for r in rt["inputs"]}
     read_rows = []
     for lab in reads or (this_label, ref_label):
@@ -10625,13 +10628,7 @@ def books(it, st, ref_itl, rt, this_label, ref_label, steer_fit_labels=(), side_
         for m in g["rows"]:
             row[m["metric"]] = m["sd_rel"]
         spr.append(row)
-    sp_by = {}
-    for row in spr:
-        for m in ("total tok/s/GPU", "P90 interactivity tok/s/user", "pooled decode ms/token"):
-            if m in row:
-                cur = sp_by.setdefault(row["engine"], {}).get(m)
-                if cur is None or row[m] > cur[0]:
-                    sp_by[row["engine"]][m] = (row[m], row["name"])
+    sp_by = books_spread_by_engine(spr, even_spread)
     gap_pooled = pieces["pooled"]["measured_gap"]
     sp_ms = {}
     for m, val in (("ts", tr["throughput_terms"]["pooled_ms_per_token"]), ("vllm", rr["throughput_terms"]["pooled_ms_per_token"])):
@@ -10641,7 +10638,11 @@ def books(it, st, ref_itl, rt, this_label, ref_label, steer_fit_labels=(), side_
     closure = {"remainder_ms": pieces["pooled"]["remainder"], "remainder_share_of_gap": pieces["pooled"]["remainder"] / gap_pooled,
                "gap_sd_ms": gap_sd, "within_2sd": (abs(pieces["pooled"]["remainder"]) <= 2 * gap_sd) if gap_sd else None,
                "pooled_sd_ms": sp_ms}
-    scores["even"] = books_even(scores, sp_by, spr)
+    if even_ref is not None and even_ref not in recs:
+        raise ValueError(f"even_ref {even_ref!r}: not a request_times label ({', '.join(sorted(recs))})")
+    er = recs[even_ref] if even_ref is not None else rr
+    scores["even"] = books_even(scores, sp_by, spr, {"label": even_ref if even_ref is not None else ref_label,
+                                                      "total": er["total_tput_per_gpu"], "p90": er["intvty_p90"]})
     return {"rule": BOOKS_RULE, "this": this_label, "ref": ref_label, "reads": read_rows, "rounds": rounds, "equal_work": eqw,
             "pieces": pieces, "priced": priced, "closure": closure, "ref_model": ref_model, "this_model": this_model,
             "p90_model": p90m, "scores": scores, "spreads": spr, "spread_by_engine": sp_by,
@@ -10651,17 +10652,43 @@ def books(it, st, ref_itl, rt, this_label, ref_label, steer_fit_labels=(), side_
 BOOKS_EVEN_RULE = (
     "even (standing orders, The end state): a score is even when TokenSpeed's is at least the reference's less twice "
     "the larger of the two engines' measured spreads for that score; the bar = the reference's score x (1 - 2 x "
-    "max(ts, vllm)), each the largest relative sd of the --spread groups tagged with that engine (the verdict's bar); "
+    "max(ts, vllm)), each engine's spread the --spread group --even-spread ENGINE=NAME names (any tag), else the "
+    "largest relative sd of the --spread groups tagged with that engine (the verdict's bar), and the reference's "
+    "score the --even-ref hour's (a request_times label; default the --ref run's); "
     "each group tagged context gives a labelled alternative bar, the reference's score x (1 - 2 x max(ts, that "
     "group)), never the verdict; for each score the bar's fraction of the reference (the even rung as a ratio), this "
     "run's score over the bar and whether it is met")
 
 
-def books_even(scores, sp_by, spreads):
-    """BOOKS_EVEN_RULE: the even bars of total throughput and P90 interactivity from the books' scores and spreads."""
+SPREAD_METRICS = ("total tok/s/GPU", "P90 interactivity tok/s/user", "pooled decode ms/token")
+
+
+def books_spread_by_engine(spreads, even_spread=None):
+    """BOOKS_EVEN_RULE: each engine's spread per metric, (relative sd, group name): the group even_spread {engine:
+    name} names (any tag), else the largest of the groups tagged with that engine."""
+    sp_by = {}
+    for row in spreads:
+        for m in SPREAD_METRICS:
+            if m in row:
+                cur = sp_by.setdefault(row["engine"], {}).get(m)
+                if cur is None or row[m] > cur[0]:
+                    sp_by[row["engine"]][m] = (row[m], row["name"])
+    by_name = {row["name"]: row for row in spreads}
+    for eng, name in (even_spread or {}).items():
+        if name not in by_name:
+            raise ValueError(f"even spread {eng}={name}: no --spread group {name!r} with request_times rows "
+                             f"({', '.join(sorted(by_name)) or 'none'})")
+        sp_by[eng] = {m: (by_name[name][m], name) for m in SPREAD_METRICS if m in by_name[name]}
+    return sp_by
+
+
+def books_even(scores, sp_by, spreads, ref=None):
+    """BOOKS_EVEN_RULE: the even bars of total throughput and P90 interactivity from the books' scores and spreads;
+    ref {label, total, p90}: the hour the bars scale (default the books' reference)."""
     out = []
     for key, metric in (("total", "total tok/s/GPU"), ("p90", "P90 interactivity tok/s/user")):
-        ref = scores["ref_total"] if key == "total" else scores["p90"]["ref"]
+        ref_v = scores["ref_total"] if key == "total" else scores["p90"]["ref"]
+        ref_v = ref[key] if ref else ref_v
         this = ([(x["basis"], x["this_total"]) for x in scores["total"]] if key == "total"
                 else [("measured", scores["p90"]["this"])])
         ts = sp_by.get("ts", {}).get(metric)
@@ -10677,10 +10704,11 @@ def books_even(scores, sp_by, spreads):
                     sd, eng, grp = ts[0], "ts", ts[1]
                 bases.append({"basis": "context: " + row["name"], "engine": eng, "group": grp, "sd_rel": sd})
         for bs in bases:
-            bar = ref * (1 - 2 * bs["sd_rel"])
-            out.append({**bs, "score": key, "ref": ref, "bar": bar, "bar_over_ref": bar / ref,
+            bar = ref_v * (1 - 2 * bs["sd_rel"])
+            out.append({**bs, "score": key, "ref": ref_v, "ref_label": ref["label"] if ref else None, "bar": bar,
+                        "bar_over_ref": bar / ref_v,
                         "this": [{"basis": nm, "value": v, "over_bar": v / bar, "met": v >= bar} for nm, v in this]})
-    return {"rule": BOOKS_EVEN_RULE, "bars": out}
+    return {"rule": BOOKS_EVEN_RULE, "bars": out, "ref": ref}
 
 
 BOOKS_AGAINST_RULE = (
@@ -10936,7 +10964,9 @@ def render_books(b):
     out.append(f"| pooled ms per output token | reference over this | {sc['pooled']['this']:.4f} | {sc['pooled']['ref']:.4f} | {sc['pooled']['ref_over_this']:.4f} | - |")
     ev = (sc.get("even") or {}).get("bars")
     if ev:
-        out += ["", "Even (BOOKS_EVEN_RULE): the reference less twice the larger spread", "",
+        er = (sc.get("even") or {}).get("ref") or {}
+        out += ["", "Even (BOOKS_EVEN_RULE): the reference" + (f" hour {er['label']}" if er.get("label") else "")
+                + " less twice the larger spread", "",
                 "| score | bar basis | spread (engine, group) | reference | bar (fraction of the reference) | this over the bar: met |",
                 "|---|---|---|---|---|---|"]
         for x in ev:
@@ -10969,6 +10999,11 @@ def books_main(argv):
     ap.add_argument("--hour", action="store_true", help="the TokenSpeed run is an hour (default: a side)")
     ap.add_argument("--spread", action="append", default=[], metavar="NAME=ENGINE:A,B[,...]",
                     help="a request_times --group (its labels) as ENGINE's (ts or vllm) spread")
+    ap.add_argument("--even-spread", action="append", default=[], metavar="ENGINE=NAME",
+                    help="the --spread group NAME (any tag) is ENGINE's (ts or vllm) spread for the even bars "
+                    "(BOOKS_EVEN_RULE; default: the largest of the groups tagged ENGINE); repeatable")
+    ap.add_argument("--even-ref", metavar="LABEL", help="the request_times label whose total and P90 the even bars "
+                    "scale (BOOKS_EVEN_RULE; default: the --ref run)")
     ap.add_argument("--rungs", default="0.75,0.80,0.85,0.90,0.95,1.0")
     ap.add_argument("--min-passes", type=int, default=30)
     ap.add_argument("--read", action="append", default=[], metavar="LABEL",
@@ -10989,9 +11024,15 @@ def books_main(argv):
         name, _, rest = x.partition("=")
         eng, _, labs = rest.partition(":")
         spr.append((name, eng, labs.split(",")))
-    res = books(json.load(open(tp)), json.load(open(rp)), json.load(open(a.ref_itl)), json.load(open(a.request_times)),
-                tl, rl, [x for x in a.steer_fit.split(",") if x], sh, not a.hour,
-                tuple(float(x) for x in a.rungs.split(",")), spr, a.min_passes, a.read)
+    es = _even_spread_arg(ap, a.even_spread)
+    try:
+        res = books(json.load(open(tp)), json.load(open(rp)), json.load(open(a.ref_itl)), json.load(open(a.request_times)),
+                    tl, rl, [x for x in a.steer_fit.split(",") if x], sh, not a.hour,
+                    tuple(float(x) for x in a.rungs.split(",")), spr, a.min_passes, a.read, es, a.even_ref)
+    except ValueError as e:
+        if str(e).startswith(("even spread", "even_ref")):
+            ap.error(str(e))
+        raise
     if a.against:
         with open(a.against) as fh:
             res["against"] = books_against(res, json.load(fh))
@@ -11000,6 +11041,17 @@ def books_main(argv):
         with open(a.out_json, "w") as fh:
             json.dump(res, fh, indent=1, sort_keys=True, default=str)
     return 0
+
+
+def _even_spread_arg(ap, values):
+    """--even-spread ENGINE=NAME (repeatable) as {engine: name}."""
+    out = {}
+    for x in values:
+        eng, sep, name = x.partition("=")
+        if not sep or eng not in ("ts", "vllm") or not name or eng in out:
+            ap.error(f"--even-spread {x!r}: ENGINE=NAME, ENGINE ts or vllm, once each")
+        out[eng] = name
+    return out
 
 
 RANK_RULE = (
@@ -11027,7 +11079,9 @@ RANK_RULE = (
     "predicted, not ranked). A --sum combines its candidates' "
     "specs (d, a, ttft_s add; rho_x multiplies; any other key set by one candidate only) and is judged against even: "
     "each score at "
-    "least the reference's less twice the larger of the two engines' spreads (the books' spread_by_engine); its "
+    "least the reference's less twice the larger of the two engines' spreads (the books' spread_by_engine, or the "
+    "books' --spread groups rank --even-spread ENGINE=NAME names; the reference's score the books' even reference "
+    "hour, books --even-ref, or the books' reads row rank --even-ref LABEL names); its "
     "shortfall per score and the extra d (decode-only ms a round) or a (prompt-carrying ms a round) beyond the sum "
     "that would reach even in each score, by bisection on the same model (Ar and Bcr; None when no value in range "
     "reaches it). " + "A cadence candidate may carry spacing (RANK_SPACING_RULE): a hold_replay's hold row against its "
@@ -11220,14 +11274,34 @@ def rank_predict(itl, books, spec, rtm=None, budget=32768, hour=False):
     return out
 
 
-def rank_even(books):
-    """RANK_RULE: the even bar per score, the reference less twice the larger of the two engines' spreads."""
-    se = books["spread_by_engine"]
+def rank_even(books, even_spread=None, even_ref=None):
+    """RANK_RULE: the even bar per score, the reference less twice the larger of the two engines' spreads: each
+    engine's spread the books' (spread_by_engine, as books --even-spread chose it) or the books' --spread group
+    even_spread {engine: name} names; the reference's score the books' even reference hour (books --even-ref, else
+    the books' reference) or even_ref's, a label of the books' reads."""
+    se = dict(books["spread_by_engine"])
+    if even_spread:
+        se.update(books_spread_by_engine(books.get("spreads") or [], even_spread))
+        se = {k: v for k, v in se.items() if k in ("ts", "vllm")}
+    if even_ref is not None:
+        rd = {r["label"]: r for r in books.get("reads") or []}
+        if even_ref not in rd:
+            raise ValueError(f"even_ref {even_ref!r}: not among the books' reads ({', '.join(sorted(rd)) or 'none'}; "
+                             f"books --read {even_ref})")
+        ref = {"label": even_ref, "total": rd[even_ref]["total_tput_per_gpu"], "p90": rd[even_ref]["intvty_p90"]}
+    else:
+        ref = (books["scores"].get("even") or {}).get("ref") or {
+            "label": books.get("ref"), "total": books["scores"]["ref_total"], "p90": books["scores"]["p90"]["ref"]}
     out = {}
-    for score, key, ref in (("p90", "P90 interactivity tok/s/user", books["scores"]["p90"]["ref"]),
-                            ("total", "total tok/s/GPU", books["scores"]["ref_total"])):
-        s = max(se["ts"][key][0], se["vllm"][key][0])
-        out[score] = {"ref": ref, "spread": s, "bar": ref * (1 - 2 * s), "bar_ratio": 1 - 2 * s}
+    for score, key in (("p90", "P90 interactivity tok/s/user"), ("total", "total tok/s/GPU")):
+        missing = [e for e in ("ts", "vllm") if key not in se.get(e, {})]
+        if missing:
+            raise ValueError(f"even: no {key} spread for {', '.join(missing)} (RANK_RULE)")
+        eng = max(("ts", "vllm"), key=lambda e: se[e][key][0])
+        s, grp = se[eng][key]
+        r = ref["total"] if score == "total" else ref["p90"]
+        out[score] = {"ref": r, "ref_label": ref.get("label"), "spread": s, "engine": eng, "group": grp,
+                      "bar": r * (1 - 2 * s), "bar_ratio": 1 - 2 * s}
     return out
 
 
@@ -11261,8 +11335,10 @@ def _rank_solve(itl, books, spec, key, score, bar, rtm, budget, hour, pred="A", 
     return lo
 
 
-def rank(itl, books, cands, served=(0.42, 0.78), sums=(), budget=32768, hour=False, solve=True):
-    """RANK_RULE over a candidate list [{id, name, spec, discount, node_h, eng_d, ...}]."""
+def rank(itl, books, cands, served=(0.42, 0.78), sums=(), budget=32768, hour=False, solve=True, even_spread=None,
+         even_ref=None):
+    """RANK_RULE over a candidate list [{id, name, spec, discount, node_h, eng_d, ...}]; even_spread and even_ref as
+    rank_even takes them."""
     rtm = _load_request_times_module()
     base = _rank_base(itl["timeline"])
     lo_r, hi_r = served
@@ -11292,7 +11368,7 @@ def rank(itl, books, cands, served=(0.42, 0.78), sums=(), budget=32768, hour=Fal
     rows.sort(key=order)
     for i, r in enumerate(rows, 1):
         r["rank"] = None if r["candidate"].get("reference") else i
-    ev = rank_even(books)
+    ev = rank_even(books, even_spread, even_ref)
     by_id = {c["id"]: c for c in cands}
     sums_out = []
     for lab, ids in sums:
@@ -11340,7 +11416,10 @@ def render_rank(res):
            f"baseline: P90 ratio {res['baseline_p90_ratio']:.4f}, total ratio {res['baseline']['total_ratio']:.4f}, lower "
            f"{res['baseline_lower_ratio']:.4f}; even: P90 >= {ev['p90']['bar']:.3f} ({ev['p90']['bar_ratio']:.4f} of "
            f"{ev['p90']['ref']:.3f}), total >= {ev['total']['bar']:,.1f} ({ev['total']['bar_ratio']:.4f} of "
-           f"{ev['total']['ref']:,.1f}); served ratios {res['served']}", "",
+           f"{ev['total']['ref']:,.1f}); served ratios {res['served']}",
+           "even's reference hour " + str(ev["p90"].get("ref_label")) + "; spreads: P90 " + (
+               f"{100 * ev['p90']['spread']:.3f} % ({ev['p90'].get('engine')}, {ev['p90'].get('group')}), total "
+               f"{100 * ev['total']['spread']:.3f} % ({ev['total'].get('engine')}, {ev['total'].get('group')})"), "",
            "| rank | id | candidate | layer | round | served r | A: pooled ms change / P90 / total | A / (1 - prompt "
            "share) | Ar: same | B: same | "
            "Bcr: same "
@@ -11418,6 +11497,11 @@ def rank_main(argv):
     ap.add_argument("--hour", action="store_true", help="the run is an hour (default: a side, moved to an hour by the "
                     "books' first side-to-hour basis)")
     ap.add_argument("--no-solve", action="store_true", help="skip the extra-d / extra-a bisection of each --sum")
+    ap.add_argument("--even-spread", action="append", default=[], metavar="ENGINE=NAME",
+                    help="the books' --spread group NAME is ENGINE's (ts or vllm) spread for the even bars (default: "
+                    "the books' spread_by_engine); repeatable")
+    ap.add_argument("--even-ref", metavar="LABEL", help="the books' reads row whose total and P90 the even bars scale "
+                    "(default: the books' even reference hour, else its reference)")
     ap.add_argument("--out-json")
     a = ap.parse_args(argv)
     sums = []
@@ -11430,7 +11514,8 @@ def rank_main(argv):
         books_in = json.load(fh)
     if not books_in.get("steer_fit"):
         ap.error("--books: made without --steer-fit (RANK_RULE prices every prediction on the STEER_RULE closed loop)")
-    missing = [e for e in ("ts", "vllm") if not (books_in.get("spread_by_engine") or {}).get(e)]
+    es = _even_spread_arg(ap, a.even_spread)
+    missing = [e for e in ("ts", "vllm") if not (books_in.get("spread_by_engine") or {}).get(e) and e not in es]
     if missing:
         ap.error(f"--books: no --spread for {', '.join(missing)} (RANK_RULE's even bar needs both engines' spreads)")
     with open(a.candidates) as fh:
@@ -11465,8 +11550,12 @@ def rank_main(argv):
     for lab, ids in sums:
         if set(ids) - known:
             ap.error(f"--sum {lab}: unknown ids {sorted(set(ids) - known)}")
+    try:
+        rank_even(books_in, es, a.even_ref)
+    except ValueError as e:
+        ap.error(str(e))
     res = rank(itl_in, books_in, cands,
-               tuple(float(x) for x in a.served.split(",")), sums, a.budget, a.hour, not a.no_solve)
+               tuple(float(x) for x in a.served.split(",")), sums, a.budget, a.hour, not a.no_solve, es, a.even_ref)
     print(render_rank(res))
     if a.out_json:
         with open(a.out_json, "w") as fh:
