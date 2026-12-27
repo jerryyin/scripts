@@ -292,6 +292,82 @@ def test_asm_dir_writes_each_compile_listing_of_each_test(tmp_path):
     assert r.returncode == 0 and len(list(asm.iterdir())) == 4, r.stdout + r.stderr
 
 
+# tokenspeed_triton as a Gluon compile test reaches its compiler: the package's compile calls the compiler package's
+# (two wrapped names, one build), and jit.py's JITFunction binds `compiler.compile` to its `compile` attribute when it
+# is first bound to a device (create_binder), then warmup compiles through that attribute, cached in memory
+GLUON_TRITON_INIT = """
+from . import compiler as _compiler
+def compile(src, target=None, options=None):
+    return _compiler.compile(src, target=target, options=options)
+"""
+GLUON_COMPILER_INIT = "from .compiler import compile\n"
+GLUON_COMPILER = """
+import types
+def compile(src, target=None, options=None):
+    return types.SimpleNamespace(asm={"amdgcn": "v_mfma " + src}, metadata=types.SimpleNamespace(name=src))
+"""
+GLUON_JIT = """
+class JITFunction:
+    def __init__(self, fn):
+        self.fn, self.cache = fn, {}
+    def create_binder(self):
+        from ..compiler import compile
+        self.compile = compile
+    def warmup(self, *args, grid=None):
+        if args in self.cache:
+            return self.cache[args]
+        if "compile" not in vars(self):
+            self.create_binder()
+        k = self.compile(self.fn.__name__ + "_" + "_".join(map(str, args)))
+        self.cache[args] = k
+        return k
+class GluonJITFunction(JITFunction):
+    pass
+def jit(fn):
+    return GluonJITFunction(fn)
+"""
+GLUON_TEST = """
+import tokenspeed_triton as triton
+from tokenspeed_triton.runtime.jit import jit
+@jit
+def early(x):
+    pass
+@jit
+def late(x):
+    pass
+early.warmup(0)  # bound to the device at collection, before the plugin's first test setup
+def test_warmup_compiles():
+    assert late.warmup(1).asm["amdgcn"] == "v_mfma late_1"
+    late.warmup(1)  # the in-memory cache: no compile, no listing
+    early.warmup(2, grid=(1,))
+    triton.compile("direct")
+"""
+
+
+def test_asm_dir_writes_the_listing_of_a_gluon_warmup_compile(tmp_path):
+    """r2-woa: CPU_TESTS_ASM_DIR wrote no listing for the Gluon compile tests, which build with JITFunction.warmup:
+    jit.py binds tokenspeed_triton.compiler.compile to the JITFunction, not tokenspeed_triton.compile. The plugin
+    wraps that name before the first test, and the compile attribute of a JITFunction already bound (at
+    collection); a build reached through both wrapped names writes one listing; an in-memory cache hit none."""
+    tree = fake_tree(tmp_path / "tree")
+    for rel, text in {"python/tokenspeed_triton/__init__.py": GLUON_TRITON_INIT,
+                      "python/tokenspeed_triton/compiler/__init__.py": GLUON_COMPILER_INIT,
+                      "python/tokenspeed_triton/compiler/compiler.py": GLUON_COMPILER,
+                      "python/tokenspeed_triton/runtime/jit.py": GLUON_JIT,
+                      "test/runtime/test_gluon_warmup.py": GLUON_TEST}.items():
+        (tree / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tree / rel).write_text(text)
+    asm = tmp_path / "asm"
+    env = dict(os.environ, NO_GPU_CACHE=str(tmp_path / "cache"), CPU_TESTS_ASM_DIR=str(asm),
+               CPU_TESTS_ONLY="test/runtime/test_gluon_warmup.py")
+    r = subprocess.run([str(RUN), str(tree), "OFF"], capture_output=True, text=True, env=env, cwd=tree)
+    assert r.returncode == 0 and "1 passed" in r.stdout, r.stdout + r.stderr
+    node = "test_runtime_test_gluon_warmup.py__test_warmup_compiles"
+    assert sorted(p.name for p in asm.iterdir()) == [
+        f"{node}.0.late_1.s", f"{node}.1.early_2.s", f"{node}.2.direct.s"]
+    assert (asm / f"{node}.1.early_2.s").read_text() == "v_mfma early_2"
+
+
 def test_asm_dir_keeps_each_switch_sets_listings_apart(tmp_path):
     tree = fake_tree(tmp_path / "tree")
     asm = tmp_path / "asm"
