@@ -65,6 +65,9 @@ resources and instruction mix per source region.
                          [--configs] [--outside MODULE:TABLE [--spans]]
   compile_check.py compare A.s B.s
   compile_check.py compare-dirs OLD_DIR NEW_DIR
+  compile_check.py petit-matrix --out DIR --side LABEL TREE [VAR=VALUE ...] [--side ...] --pair A:B[@LO-HI] [--pair ...]
+                                (--case PROFILE,EP,ROWS ... | --cases FILE) [--capacity 32768] [--jobs N] [--reuse]
+                                [--drop-caches]   (run it under board/no-gpu/no-gpu-run: its compiles inherit it)
   compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--loops] [--phases] [--json]
   compile_check.py flydsl-meta ARTIFACT.pkl ... [--json]   (the resources of FlyDSL kernels aiter JIT-compiled: the
                                                 kernel metadata in each cached CompiledArtifact's IR, no GPU, no
@@ -313,6 +316,19 @@ one switch set's subdirectory of each), recursively by relative path; prints eac
 same-but-assert-site file and each file present on one side only, then one line 'compared N, identical M, differ
 D, only-old O, only-new W' ('same-but-assert-site A, ' before 'differ' when A > 0, so a run without one prints
 what it did before); exit 0 when both directories hold the same names and every pair is identical, 1 otherwise.
+petit-matrix (PETIT_MATRIX_RULE; the off-path matrix of a Petit change, r3-p6rd's matrix.sh and matrix-read.sh
+folded in): for each case (PROFILE, EP, ROWS: --case, or --cases FILE of 'PROFILE EP ROWS' lines) and each --side a
+--pair names whose rows cover the case (@LO-HI: only cases of LO <= ROWS <= HI), one `compile --kernel petit_launch
+--profile PROFILE --ep EP --capacity C --rows ROWS` of the side's TREE in a fresh Triton cache DIR/tc-LABEL-CASE,
+with the caller's environment less every TOKENSPEED_* variable plus the side's VAR=VALUE switches (CASE is
+PROFILE-epEP-ROWS; DIR/LABEL-CASE.s the first launch's listing, .info compile's line, .MegaMoEStage2.amdgcn and
+.MegaMoECombine.amdgcn copied from the cache where compiled); --jobs N at once (default 1). Then one line a case:
+CASE, and for each pair covering it 'B:FIRST/STAGE2/COMBINE args=same|DIFF', each part 'same' (both listings and
+compare's instruction streams identical), 'absent' (neither side has it) or 'DIFF', args comparing the two .info
+lines without compile_s (the launches with their LDS requests and group segments, VGPRs, instruction count).
+--reuse compiles only the cases whose .info DIR lacks (so an earlier run's DIR, e.g. a kept matrix, is read as it
+is); without it DIR must be absent or empty. --drop-caches removes each compile's Triton cache once its listings are
+copied. Exit 0 with the lines, 1 naming each compile that failed (no lines), 2 for a usage error.
 facts (generic, any AMDGCN listing with .loc lines, e.g. CPU_TESTS_ASM_DIR's): the kernel's resource metadata
 (VGPRs, AGPRs, total, SGPRs, VGPR/SGPR spills, scratch bytes, LDS bytes, occupancy in waves a SIMD, code bytes)
 and, for the whole kernel and each --region, the instruction mix: vector memory loads by kind and width
@@ -528,6 +544,111 @@ def compare_dirs(old: Path, new: Path) -> dict:
     return {"compared": len(a & b), "differ": sorted(n for n, v in verdicts.items() if v == "differ"),
             "assert_site": sorted(n for n, v in verdicts.items() if v == "same-but-assert-site"),
             "only_old": sorted(a - b), "only_new": sorted(b - a)}
+
+
+PETIT_MATRIX_RULE = (
+    "petit-matrix (r3-tk1, folding r3-p6rd's matrix.sh / matrix-read.sh into compile_check): each case PROFILE, EP, "
+    "ROWS is compiled by `compile --kernel petit_launch --profile PROFILE --ep EP --capacity C --rows ROWS` once for "
+    "each side a pair covering the case names, in a fresh Triton cache, the environment the caller's less every "
+    "TOKENSPEED_* variable plus the side's switches; each pair A:B then compares B against A on the case: the first "
+    "launch's listing, MegaMoEStage2's and MegaMoECombine's (the first of each name in the side's cache, by sorted "
+    "path), each 'same' when both exist and their instruction streams are identical (compare's identical; a "
+    "same-but-assert-site pair is DIFF), 'absent' when neither exists, else 'DIFF'; and args, compile's info line "
+    "less compile_s, 'same' or 'DIFF'")
+PETIT_MATRIX_PARTS = ("s", "MegaMoEStage2.amdgcn", "MegaMoECombine.amdgcn")
+
+
+def _matrix_case(case) -> str:
+    profile, ep, rows = case
+    return f"{profile}-ep{ep}-{rows}"
+
+
+def _matrix_compile(tree: str, switches: list[str], case, capacity: int, out: Path, label: str) -> tuple[int, str]:
+    """One PETIT_MATRIX_RULE compile as a child process of this file: (exit status, its stderr's last lines). Writes
+    out/LABEL-CASE.s and .info and copies the stage-two and combine listings from its fresh cache."""
+    import shutil
+    import subprocess
+
+    profile, ep, rows = case
+    name = f"{label}-{_matrix_case(case)}"
+    cache = out / f"tc-{name}"
+    if cache.exists():
+        shutil.rmtree(cache)
+    cache.mkdir(parents=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TOKENSPEED_")}
+    env.update(dict(sw.split("=", 1) for sw in switches))
+    env.update(PYTHONDONTWRITEBYTECODE="1", TRITON_CACHE_DIR=str(cache))
+    done = subprocess.run([sys.executable, str(Path(__file__).resolve()), "compile", "--ts-src", tree, "--kernel",
+                           "petit_launch", "--profile", profile, "--ep", str(ep), "--capacity", str(capacity),
+                           "--rows", str(rows), "--asm-out", str(out / f"{name}.s")],
+                          env=env, capture_output=True, text=True)
+    if done.returncode != 0 or not done.stdout.strip():
+        return done.returncode or 1, "\n".join(done.stderr.strip().splitlines()[-3:])
+    (out / f"{name}.info").write_text(done.stdout.strip().splitlines()[-1] + "\n")
+    for part in PETIT_MATRIX_PARTS[1:]:
+        found = sorted(p for p in cache.rglob(part) if p.is_file())
+        if found:
+            shutil.copyfile(found[0], out / f"{name}.{part}")
+    return 0, ""
+
+
+def petit_matrix_lines(out: Path, pairs, cases) -> list[str]:
+    """PETIT_MATRIX_RULE's comparison over DIR's files: one line a case, each pair (a, b, lo, hi) covering it whose B
+    side has an .info."""
+    def part(a: Path, b: Path) -> str:
+        if not a.exists() and not b.exists():
+            return "absent"
+        if a.exists() and b.exists() and compare(a.read_text(), b.read_text())["identical"]:
+            return "same"
+        return "DIFF"
+
+    def info(path: Path):
+        return re.sub(r" compile_s=[0-9.]+", "", path.read_text()) if path.exists() else None
+
+    lines = []
+    for case in cases:
+        c = _matrix_case(case)
+        line = c
+        for a, b, lo, hi in pairs:
+            if not lo <= case[2] <= hi or not (out / f"{b}-{c}.info").exists():
+                continue
+            v = "/".join(part(out / f"{a}-{c}.{p}", out / f"{b}-{c}.{p}") for p in PETIT_MATRIX_PARTS)
+            same = info(out / f"{a}-{c}.info") == info(out / f"{b}-{c}.info")
+            line += f" {b}:{v} args={'same' if same else 'DIFF'}"
+        lines.append(line)
+    return lines
+
+
+def petit_matrix(out: Path, sides: dict, pairs, cases, capacity: int = 32768, jobs: int = 1, reuse: bool = False,
+                 drop_caches: bool = False, compile_one=None) -> tuple[list[str], list[str]]:
+    """PETIT_MATRIX_RULE: sides {label: (tree, [VAR=VALUE])}, pairs [(a, b, lo, hi)], cases [(profile, ep, rows)].
+    Runs the compiles (compile_one(tree, switches, case, capacity, out, label) -> (status, error), _matrix_compile by
+    default) and returns (lines, failures); lines are empty when a compile failed."""
+    import concurrent.futures
+    import shutil
+
+    compile_one = compile_one or _matrix_compile
+    todo = []
+    for case in cases:
+        for label in dict.fromkeys(x for a, b, lo, hi in pairs if lo <= case[2] <= hi for x in (a, b)):
+            if reuse and (out / f"{label}-{_matrix_case(case)}.info").exists():
+                continue
+            todo.append((label, case))
+    out.mkdir(parents=True, exist_ok=True)
+    failures = []
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
+        futures = {pool.submit(compile_one, sides[label][0], sides[label][1], case, capacity, out, label):
+                   (label, case) for label, case in todo}
+        for future in concurrent.futures.as_completed(futures):
+            label, case = futures[future]
+            status, error = future.result()
+            if status != 0:
+                failures.append(f"{label}-{_matrix_case(case)} exit {status}: {error}")
+            if drop_caches:
+                shutil.rmtree(out / f"tc-{label}-{_matrix_case(case)}", ignore_errors=True)
+    if failures:
+        return [], sorted(failures)
+    return petit_matrix_lines(out, pairs, cases), []
 
 
 # What compile needs from TokenSpeed beyond upstream main: tokenspeed_kernel.ops.moe.gluon._megamoe_config,
@@ -2461,6 +2582,18 @@ def main(argv=None) -> int:
     dd = sub.add_parser("compare-dirs")
     dd.add_argument("old", type=Path)
     dd.add_argument("new", type=Path)
+    pm = sub.add_parser("petit-matrix")
+    pm.add_argument("--out", required=True, type=Path, help="the matrix directory (listings, info lines, caches)")
+    pm.add_argument("--side", action="append", nargs="+", required=True, metavar="ARG",
+                    help="LABEL TREE [VAR=VALUE ...]: a labelled tree and its switch set (repeatable)")
+    pm.add_argument("--pair", action="append", required=True, metavar="A:B[@LO-HI]",
+                    help="compare side B against side A, on the cases of LO <= ROWS <= HI only when given")
+    pm.add_argument("--case", action="append", default=[], metavar="PROFILE,EP,ROWS")
+    pm.add_argument("--cases", type=Path, metavar="FILE", help="cases, one 'PROFILE EP ROWS' a line")
+    pm.add_argument("--capacity", type=int, default=32768, help="per-rank capacity (default 32768)")
+    pm.add_argument("--jobs", type=int, default=1, help="compiles at once (default 1)")
+    pm.add_argument("--reuse", action="store_true", help="compile only the cases whose .info DIR lacks")
+    pm.add_argument("--drop-caches", action="store_true", help="remove each compile's Triton cache after it")
     f = sub.add_parser("facts")
     f.add_argument("listing")
     f.add_argument("--region", action="append", default=[], metavar="NAME=FILE_REGEX",
@@ -2555,6 +2688,42 @@ def main(argv=None) -> int:
                       f"tile={r_['tile']} splits={sp}" + (" preshuffled" if r_.get("b_preshuffled") else "")
                       + "".join(f" {f}" for f in r_.get("launch_flags", ())))
         return 0
+    if a.cmd == "petit-matrix":
+        sides = {}
+        for side in a.side:
+            if len(side) < 2 or not re.fullmatch(r"[A-Za-z0-9_.+-]+", side[0]) or side[0] in sides:
+                ap.error(f"petit-matrix: --side {' '.join(side)}: expected a new LABEL ([A-Za-z0-9_.+-]) and TREE")
+            if not all(re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=.*", sw) for sw in side[2:]):
+                ap.error(f"petit-matrix: --side {side[0]}: switches are VAR=VALUE, not {' '.join(side[2:])}")
+            sides[side[0]] = (side[1], side[2:])
+        pairs = []
+        for spec in a.pair:
+            m = re.fullmatch(r"([^:@]+):([^:@]+)(?:@(\d+)-(\d+))?", spec)
+            if not m or m.group(1) not in sides or m.group(2) not in sides:
+                ap.error(f"petit-matrix: --pair {spec}: expected A:B[@LO-HI] of two --side labels")
+            pairs.append((m.group(1), m.group(2), int(m.group(3) or 1), int(m.group(4) or sys.maxsize)))
+        specs = [tuple(c.split(",")) for c in a.case]
+        if a.cases:
+            specs += [tuple(line.split()) for line in a.cases.read_text().splitlines() if line.strip()]
+        cases = []
+        for spec in specs:
+            if (len(spec) != 3 or spec[0] not in PROFILES or spec[1] not in ("4", "8") or not spec[2].isdigit()
+                    or int(spec[2]) < 1):
+                ap.error(f"petit-matrix: case {' '.join(spec)}: expected PROFILE ({', '.join(PROFILES)}), EP (4 or 8) "
+                         f"and ROWS > 0")
+            cases.append((spec[0], int(spec[1]), int(spec[2])))
+        if not cases:
+            ap.error("petit-matrix: give --case or --cases")
+        if a.jobs < 1 or a.capacity < 1:
+            ap.error("petit-matrix: --jobs and --capacity must be positive")
+        if not a.reuse and a.out.exists() and any(a.out.iterdir()):
+            ap.error(f"petit-matrix: {a.out} is not empty (--reuse reads an earlier run's)")
+        lines, failures = petit_matrix(a.out, sides, pairs, cases, a.capacity, a.jobs, a.reuse, a.drop_caches)
+        for failure in failures:
+            print(f"compile_check.py petit-matrix: {failure}", file=sys.stderr)
+        for line in lines:
+            print(line)
+        return 1 if failures else 0
     if a.cmd == "compare-dirs":
         for root in (a.old, a.new):
             if not root.is_dir():

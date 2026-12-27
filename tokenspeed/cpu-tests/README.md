@@ -357,6 +357,32 @@ refused). Its line names each launch with its `amdgpu-lds-size` request and its 
 launch without the request): a stage launched without the request reserves no LDS (TokenSpeed #4809). The listing
 written to `--asm-out` is the first launch's; the others are in the Triton cache (tests
 `test_petit_launch_needs_rows_and_takes_input_bf16_alone`, `test_petit_launch_compiles_every_stage_with_its_lds`).
+`compile_check.py petit-matrix` (`PETIT_MATRIX_RULE`) is the off-path matrix of a Petit change, r3-p6rd's
+`matrix.sh` / `matrix-read.sh` folded into the owner: `--side LABEL TREE [VAR=VALUE ...]` names each tree and switch
+set, `--pair A:B[@LO-HI]` each comparison (B against A, only on the cases of LO <= ROWS <= HI when given), `--case
+PROFILE,EP,ROWS` or `--cases FILE` (`PROFILE EP ROWS` lines) the calls. Each case is compiled once for each side a
+pair covering it names, as `compile --kernel petit_launch --capacity C` (`--capacity`, default 32768), in a fresh
+Triton cache `DIR/tc-LABEL-CASE`, with the caller's environment less every `TOKENSPEED_*` variable plus the side's
+switches (`--jobs N` at once). `DIR` (`--out`) keeps `LABEL-CASE.s` (the first launch), `.info` (compile's line) and
+`.MegaMoEStage2.amdgcn` / `.MegaMoECombine.amdgcn` from the cache (`CASE` is `PROFILE-epEP-ROWS`), r3-p6rd's names,
+so `--reuse` (compile only the cases whose `.info` is missing) reads a kept matrix as it is; `--drop-caches` removes
+each cache after its listings are copied. It prints one line a case, `CASE B:FIRST/STAGE2/COMBINE args=same|DIFF ...`,
+each part `same` (`compare`'s identical), `absent` (neither side has the launch: the decode modes' fused first launch
+has no separate stage two) or `DIFF`, and `args` comparing the `.info` lines without `compile_s`. Run it under
+`board/no-gpu/no-gpu-run` (its compiles inherit it). E.g. r3-p6rd's 11-case matrix:
+
+```bash
+board/no-gpu/no-gpu-run -- python3 tokenspeed/cpu-tests/compile_check.py petit-matrix --out "$W/matrix" --jobs 3 \
+  --side base "$W/trees/base" --side p6rd-unset "$W/trees/p6rd" \
+  --side p6rd-0 "$W/trees/p6rd" TOKENSPEED_PETIT_PROMPT_ROUTE_I8=0 --side rows-unset "$W/trees/rows" \
+  --side base-ps2 "$W/trees/base" TOKENSPEED_PETIT_PROMPT_STAGE2=1 \
+  --side rows-unset-ps2 "$W/trees/rows" TOKENSPEED_PETIT_PROMPT_STAGE2=1 \
+  --pair base:p6rd-unset --pair base:p6rd-0 --pair base:rows-unset --pair base-ps2:rows-unset-ps2@1025-32768 \
+  --cases "$W/cases.txt"
+```
+
+Tests: `test_petit_matrix_compiles_each_side_once_a_case_and_compares_the_pairs` and
+`test_petit_matrix_failures_and_usage`, on stand-in trees (no TokenSpeed import).
 `compile_check.py compare A.s B.s` is generic: it compares the
 instruction lines of any two AMDGCN listings (no directives, labels, comments or debug lines), e.g.
 to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ. Listings that differ

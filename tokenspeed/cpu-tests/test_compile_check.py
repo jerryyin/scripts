@@ -832,6 +832,132 @@ def test_facts_loops_and_phases_with_the_latch_before_the_header(tmp_path, capsy
         pcc.main(["facts", str(b), "--phases"])
 
 
+def _standin_petit_trees(tmp_path):
+    """Stand-in TokenSpeed trees for petit-matrix: each holds the listings its petit_launch compile gives (first.s,
+    MegaMoEStage2.amdgcn, MegaMoECombine.amdgcn and info), the decode rows (<= 1024) with no stage-two launch;
+    "p6rd" equals "base" but for comments and source paths, "rows" differs from 4,096 rows (its big/ listings) unless
+    TOKENSPEED_STANDIN_OFF=1."""
+    def listing(op, path):
+        return f'\t.file\t1 "{path}" "k.py"\nk:\n\t.loc\t1 7 0 ; {path}\n\ts_load_dword s0, s[0:1], 0x0\n\t{op}\n'
+    trees = {}
+    for name, path in (("base", "/a/base"), ("p6rd", "/b/p6rd"), ("rows", "/c/rows")):
+        tree = tmp_path / "trees" / name
+        for sub, op, n in (("", "v_add_f32_e32 v1, v2, v3", 3610), ("big/", "v_mul_f32_e32 v1, v2, v3", 3611)):
+            if sub and name != "rows":
+                continue
+            (tree / sub).mkdir(parents=True, exist_ok=True)
+            for kernel in ("first.s", "MegaMoEStage2.amdgcn", "MegaMoECombine.amdgcn"):
+                (tree / sub / kernel).write_text(listing(op, f"{path}/{kernel}"))
+            (tree / sub / "info").write_text(f"kernel=petit_launch launches=MegaMoEStage1:lds=65552 vgprs=242 "
+                                             f"instructions={n}")
+        trees[name] = tree
+    return trees
+
+
+def _standin_petit_compile(calls):
+    """subprocess.run for petit-matrix's compiles of stand-in trees: checks the child's environment (no caller
+    TOKENSPEED_* variable, the side's switches, a fresh cache) and writes what the tree holds."""
+    import shutil
+    import types
+
+    def run(argv, env, capture_output, text):
+        arg = lambda flag: argv[argv.index(flag) + 1]  # noqa: E731
+        assert argv[2:6] == ["compile", "--ts-src", arg("--ts-src"), "--kernel"] and arg("--kernel") == "petit_launch"
+        tree, rows, cache = Path(arg("--ts-src")), int(arg("--rows")), Path(env["TRITON_CACHE_DIR"])
+        assert env["PYTHONDONTWRITEBYTECODE"] == "1" and cache.is_dir() and not any(cache.iterdir())
+        assert "TOKENSPEED_CALLER_ONLY" not in env
+        calls.append((tree.name, arg("--profile"), arg("--ep"), rows, arg("--capacity"),
+                      tuple(sorted(k for k in env if k.startswith("TOKENSPEED_")))))
+        if (tree / "fail").exists():
+            return types.SimpleNamespace(returncode=3, stdout="", stderr="Traceback\nSystemExit: stand-in failure\n")
+        src = tree / "big" if rows >= 4096 and (tree / "big").is_dir() and env.get("TOKENSPEED_STANDIN_OFF") != "1" \
+            else tree
+        shutil.copyfile(src / "first.s", arg("--asm-out"))
+        for kernel in ("MegaMoEStage2.amdgcn", "MegaMoECombine.amdgcn"):
+            if kernel == "MegaMoEStage2.amdgcn" and rows <= 1024:
+                continue
+            (cache / "HASH").mkdir(exist_ok=True)
+            shutil.copyfile(src / kernel, cache / "HASH" / kernel)
+        return types.SimpleNamespace(returncode=0, stderr="",
+                                     stdout=f"noise\n{(src / 'info').read_text()} compile_s={rows / 1000:.1f}\n")
+    return run
+
+
+def test_petit_matrix_compiles_each_side_once_a_case_and_compares_the_pairs(tmp_path, monkeypatch, capsys):
+    """PETIT_MATRIX_RULE (r3-tk1, r3-p6rd's matrix.sh and matrix-read.sh folded in) on stand-in trees: one compile of
+    each side a pair covering the case names, in a fresh cache with only the side's TOKENSPEED_* switches; one line a
+    case in r3-p6rd's format (first listing / MegaMoEStage2 / MegaMoECombine, then args); a pair's @LO-HI limits its
+    cases; --reuse compiles nothing an earlier run left, so a kept matrix directory reads as it is."""
+    import subprocess
+
+    trees = _standin_petit_trees(tmp_path)
+    calls = []
+    monkeypatch.setattr(subprocess, "run", _standin_petit_compile(calls))
+    monkeypatch.setenv("TOKENSPEED_CALLER_ONLY", "1")
+    out = tmp_path / "matrix"
+    argv = ["petit-matrix", "--out", str(out), "--side", "base", str(trees["base"]),
+            "--side", "p6rd-unset", str(trees["p6rd"]), "--side", "rows-unset", str(trees["rows"]),
+            "--side", "rows-off", str(trees["rows"]), "TOKENSPEED_STANDIN_OFF=1",
+            "--pair", "base:p6rd-unset", "--pair", "base:rows-unset", "--pair", "base:rows-off@1025-32768",
+            "--case", "dsv41_flash_r32,8,1024", "--case", "dsv41_flash_r32,8,4096", "--jobs", "2"]
+    assert pcc.main(argv) == 0
+    want = ["dsv41_flash_r32-ep8-1024 p6rd-unset:same/absent/same args=same rows-unset:same/absent/same args=same",
+            "dsv41_flash_r32-ep8-4096 p6rd-unset:same/same/same args=same rows-unset:DIFF/DIFF/DIFF args=DIFF "
+            "rows-off:same/same/same args=same"]
+    assert capsys.readouterr().out.splitlines() == want
+    assert sorted(calls) == sorted(
+        [(t, "dsv41_flash_r32", "8", r, "32768", ()) for t in ("base", "p6rd", "rows") for r in (1024, 4096)]
+        + [("rows", "dsv41_flash_r32", "8", 4096, "32768", ("TOKENSPEED_STANDIN_OFF",))])
+    assert (out / "rows-unset-dsv41_flash_r32-ep8-4096.info").read_text() == (
+        "kernel=petit_launch launches=MegaMoEStage1:lds=65552 vgprs=242 instructions=3611 compile_s=4.1\n")
+    assert sorted(p.name for p in out.glob("base-*")) == [
+        f"base-dsv41_flash_r32-ep8-{r}.{x}" for r in (1024, 4096) for x in
+        (("MegaMoECombine.amdgcn", "info", "s") if r == 1024 else
+         ("MegaMoECombine.amdgcn", "MegaMoEStage2.amdgcn", "info", "s"))]
+    # a filled directory is refused without --reuse; with it nothing compiles and the lines are the same
+    with pytest.raises(SystemExit):
+        pcc.main(argv)
+    assert "is not empty" in capsys.readouterr().err
+    calls.clear()
+    assert pcc.main(argv + ["--reuse", "--drop-caches"]) == 0
+    assert capsys.readouterr().out.splitlines() == want and calls == []
+    # --cases FILE as r3-p6rd's cases.txt; a new case under --reuse compiles only itself, and --drop-caches drops
+    # its cache
+    cases = tmp_path / "cases.txt"
+    cases.write_text("dsv41_flash_r32 8 1024\ndsv41_flash 4 4096\n")
+    argv2 = argv[:argv.index("--case")] + ["--jobs", "2"]
+    assert pcc.main(argv2 + ["--cases", str(cases), "--reuse", "--drop-caches"]) == 0
+    assert capsys.readouterr().out.splitlines() == [
+        want[0], "dsv41_flash-ep4-4096 p6rd-unset:same/same/same args=same rows-unset:DIFF/DIFF/DIFF args=DIFF "
+                 "rows-off:same/same/same args=same"]
+    assert len(calls) == 4 and {c[1:4] for c in calls} == {("dsv41_flash", "4", 4096)}
+    assert not list(out.glob("tc-*-dsv41_flash-ep4-4096"))
+
+
+def test_petit_matrix_failures_and_usage(tmp_path, monkeypatch, capsys):
+    """A compile that fails is named on stderr with its last lines and no line is printed (exit 1); a pair of an
+    unknown side, a bad case, a side switch that is not VAR=VALUE and no case are usage errors."""
+    import subprocess
+
+    trees = _standin_petit_trees(tmp_path)
+    (trees["rows"] / "fail").write_text("")
+    monkeypatch.setattr(subprocess, "run", _standin_petit_compile([]))
+    base = ["petit-matrix", "--out", str(tmp_path / "m"), "--side", "base", str(trees["base"]),
+            "--side", "rows", str(trees["rows"])]
+    assert pcc.main(base + ["--pair", "base:rows", "--case", "dsv41_flash,8,4096"]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "rows-dsv41_flash-ep8-4096 exit 3: Traceback" in captured.err and "stand-in failure" in captured.err
+    for extra in (["--pair", "base:other", "--case", "dsv41_flash,8,4096"],
+                  ["--pair", "base:rows", "--case", "dsv41_flash,6,4096"],
+                  ["--pair", "base:rows", "--case", "nope,8,4096"],
+                  ["--pair", "base:rows"],
+                  ["--pair", "base:rows", "--case", "dsv41_flash,8,4096", "--side", "x", "/t", "NOT A SWITCH"]):
+        with pytest.raises(SystemExit):
+            pcc.main([x if x != str(tmp_path / "m") else str(tmp_path / "fresh") for x in base] + extra)
+        assert "petit-matrix" in capsys.readouterr().err
+
+
 def test_cli_facts_rejects_bad_region(tmp_path, capsys):
     a = tmp_path / "a.s"
     a.write_text(ASM_FACTS)
