@@ -20,6 +20,8 @@ Analysis modes (no GPU):
   petit_layer.py --project ROWS.csv [...] --target-profile P --target-layers N --draft-layers M
                  [--draft-profile P --draft-active-ranks R --draft-tokens T] [--baseline off] [--where NAME=VALUE]
   petit_layer.py --stage-table OUT.json [OUT.json ...]     --stages net times per rank and max over ranks (us)
+  petit_layer.py --stage-split BASE.json CAND.json [...]   per rank, a candidate against a base on the marked graph's
+                 clock (the routed path prep..comb and the tail after it, raw) and the marked and unmarked calls (us)
   petit_layer.py --stage-balance OUT.json [...] [--counts REC ... --count-kind K] [--predict NAME=PLAN ...]
                  [--predict-tokens T] [--predict-steps N] [--replica-choice route|source] [--ts-src TS]
                  per run the ranks' own compute (s1 + s2) against the slowest rank's, a fit of each stage per rank
@@ -1248,6 +1250,93 @@ def stage_table(record: dict) -> str:
     return "\n".join(rows)
 
 
+ROUTED_STAGES = ("prep", "s1", "s2", "comb")  # --stage-split's routed path: the call's start to the routed MoE's end
+TAIL_STAGES = tuple(s for s in STAGES if s not in ROUTED_STAGES)  # --stage-split's tail: post
+
+
+def stage_split_rows(base: dict, cand: dict) -> list[dict]:
+    """--stage-split: per (mode, tokens) the two --stages JSONs share and per rank (then "max"), where a candidate's
+    call moves against a base's, on the marked graph's own clock and against the unmarked call. ``routed`` is the
+    marked call's start to the routed MoE's end, prep + s1 + s2 + comb raw (Combine's end; with the combine inside a
+    fused launch, that launch's end and the marks after it), ``tail`` the rest, post raw (the join with a forked
+    shared expert and the add); ``marked`` and ``unmarked`` the two whole calls and ``unmarked - marked`` what the
+    timing points cost (positive) or saved (negative) the call: each the median over repetitions, us ("max": each
+    repetition's max over ranks of the per-rank values). Raw, not net: the net times subtract one marker cost from
+    every stage, which is wrong where the timing points change the call itself (a negative cost). ``routes`` are the
+    candidate's routes received per destination rank. A (tokens, mode) only one record holds gives no row
+    (``stage_split_unmatched`` names it); a pair whose shared rows differ in rank count is refused (ValueError)."""
+    def per_rep(record_result, mode):
+        return record_result["stages_ms"][mode]["closure_per_repetition"]
+
+    def split(reps, who):
+        ranks = range(len(reps[0]["per_rank"]))
+
+        def value(x, k, what):
+            c = x["per_rank"][k]
+            if what == "routed":
+                return sum(c["stage_raw_ms"][s] for s in ROUTED_STAGES)
+            if what == "tail":
+                return sum(c["stage_raw_ms"][s] for s in TAIL_STAGES)
+            return c[what]
+
+        out = {}
+        for what in ("routed", "tail", "marked_call_ms", "unmarked_call_ms"):
+            if who == "max":
+                v = [max(value(x, k, what) for k in ranks) for x in reps]
+            else:
+                v = [value(x, who, what) for x in reps]
+            out[what] = statistics.median(v) * 1e3
+        gap = [(x["per_rank"][who]["unmarked_call_ms"] - x["per_rank"][who]["marked_call_ms"]) if who != "max" else
+               (max(value(x, k, "unmarked_call_ms") for k in ranks) - max(value(x, k, "marked_call_ms") for k in ranks))
+               for x in reps]
+        return dict(routed=out["routed"], tail=out["tail"], marked=out["marked_call_ms"],
+                    unmarked=out["unmarked_call_ms"], gap=statistics.median(gap) * 1e3)
+
+    by_key = {(r["tokens_per_gpu"], mode): r for r in base["results"] for mode in r.get("stages_ms", {})}
+    out = []
+    for c in cand["results"]:
+        for mode in sorted(c.get("stages_ms", {})):
+            b = by_key.get((c["tokens_per_gpu"], mode))
+            if b is None:
+                continue
+            breps, creps = per_rep(b, mode), per_rep(c, mode)
+            n = len(breps[0]["per_rank"])
+            if any(len(x["per_rank"]) != n for x in breps + creps):
+                raise ValueError(f"--stage-split: {mode} at {c['tokens_per_gpu']} tokens/GPU: the base's and the "
+                                 f"candidate's repetitions differ in rank count")
+            dest = c.get("routing", {}).get("routes_by_source_rank_to_destination_rank")
+            routes = [sum(col) for col in zip(*dest)] if dest else [None] * n
+            for who in list(range(n)) + ["max"]:
+                x, y = split(breps, who), split(creps, who)
+                out.append(dict(mode=mode, tokens=c["tokens_per_gpu"], rank=who,
+                                routes=routes[who] if who != "max" else (None if None in routes else max(routes)),
+                                base=x, cand=y, **{f"d_{k}": y[k] - x[k] for k in x}))
+    return out
+
+
+def stage_split_unmatched(base: dict, cand: dict) -> tuple[list, list]:
+    """The (tokens_per_gpu, mode) pairs with --stages times that only the base, and only the candidate, holds:
+    stage_split_rows leaves them out, and --stage-split names them."""
+    def keys(record):
+        return {(r["tokens_per_gpu"], mode) for r in record["results"] for mode in r.get("stages_ms", {})}
+    kb, kc = keys(base), keys(cand)
+    return sorted(kb - kc), sorted(kc - kb)
+
+
+def stage_split_markdown(rows: list[dict]) -> str:
+    """Markdown of stage_split_rows: base / candidate / candidate - base, us."""
+    head = ["mode", "tokens/GPU", "rank", "routes"]
+    for k in ("routed", "tail", "marked", "unmarked", "gap"):
+        head += [f"{k} base", f"{k} cand", f"d {k}"]
+    lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    for r in rows:
+        cells = [r["mode"], str(r["tokens"]), str(r["rank"]), "-" if r["routes"] is None else str(r["routes"])]
+        for k in ("routed", "tail", "marked", "unmarked", "gap"):
+            cells += [f"{r['base'][k]:.1f}", f"{r['cand'][k]:.1f}", f"{r['d_' + k]:+.1f}"]
+        lines.append("| " + " | ".join(cells) + " |")
+    return "\n".join(lines)
+
+
 def _median_stage(reps, who, name):
     """Median over repetitions of one rank's (or "max") net stage time, us."""
     cells = [x["max_over_ranks"] if who == "max" else x["per_rank"][who] for x in reps]
@@ -2282,6 +2371,26 @@ def main(argv=None) -> int:
             print(f"### {Path(path).name}: {record['profile']['name']} "
                   f"switches={switches_label(record.get('petit_switches', {}))}\n")
             print(stage_table(record) + "\n")
+        return 0
+    if argv and argv[0] == "--stage-split":  # petit_layer.py --stage-split BASE.json CAND.json [BASE CAND ...]
+        if len(argv) < 3 or len(argv) % 2 == 0:
+            raise SystemExit("usage: petit_layer.py --stage-split BASE.json CAND.json [BASE.json CAND.json ...]")
+        for bpath, cpath in zip(argv[1::2], argv[2::2]):
+            base, cand = (json.loads(Path(p).read_text()) for p in (bpath, cpath))
+            print(f"### {Path(cpath).parent.name}/{Path(cpath).name} "
+                  f"({switches_label(cand.get('petit_switches', {}))}) against "
+                  f"{Path(bpath).parent.name}/{Path(bpath).name} "
+                  f"({switches_label(base.get('petit_switches', {}))}): {cand['profile']['name']}\n")
+            try:
+                rows = stage_split_rows(base, cand)
+            except ValueError as e:
+                raise SystemExit(f"{cpath} against {bpath}: {e}")
+            if not rows:
+                raise SystemExit(f"--stage-split: {cpath} and {bpath} share no (tokens/GPU, mode) with --stages times")
+            print(stage_split_markdown(rows) + "\n")
+            only_b, only_c = stage_split_unmatched(base, cand)
+            if only_b or only_c:
+                print(f"left out, (tokens/GPU, mode) in one record only: base {only_b}, candidate {only_c}\n")
         return 0
     if argv and argv[0] == "--hop-table":  # petit_layer.py --hop-table OUT.json [OUT.json ...]
         for path in argv[1:]:
