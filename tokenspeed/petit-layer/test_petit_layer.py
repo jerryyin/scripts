@@ -943,7 +943,8 @@ def test_stage_marks_wrap_the_c3_combine_when_present(monkeypatch):
         pass
     FusedAdapter.__module__ = mod.__name__
     mod.MegaMoESolutionAdapter = FusedAdapter
-    for name in ("MegaMoEStage1", "MegaMoEStage2", "MegaMoEStage12", "MegaMoEStage12Combine", "MegaMoECombine"):
+    for name in ("MegaMoEStage1", "MegaMoEStage1Early", "MegaMoEStage2", "MegaMoEStage12", "MegaMoEStage12Combine",
+                 "MegaMoECombine"):
         setattr(mod, name, object())
     monkeypatch.setitem(sys.modules, mod.__name__, mod)
     sys.modules["lib.moe.rocm.mega_moe"].MegaMoESolutionAdapter = FusedAdapter
@@ -951,6 +952,10 @@ def test_stage_marks_wrap_the_c3_combine_when_present(monkeypatch):
     fused = mod.MegaMoEStage12
     assert isinstance(fused, petit_layer._MarkedLaunch)
     assert (fused._before, fused._after) == ("petit.s1", "petit.s2")
+    # the stage-1 launch with the prompt rows' early stage two opens s1 as MegaMoEStage1 does (MegaMoEStage2 opens s2)
+    early = mod.MegaMoEStage1Early
+    assert isinstance(early, petit_layer._MarkedLaunch)
+    assert (early._before, early._after) == ("petit.s1", None)
     one = mod.MegaMoEStage12Combine
     assert (one._before, one._after) == ("petit.s1", ("petit.s2", "petit.comb", "petit.comb_end"))
     # its launch records the four points in stream order

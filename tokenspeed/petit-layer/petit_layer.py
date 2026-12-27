@@ -395,6 +395,9 @@ def install_stage_marks() -> None:
     # own module; Invoke resolves the launch objects in that module's globals, so patch them there.
     mega_moe = sys.modules[package.MegaMoESolutionAdapter.__module__]
     for name, before, after in (("MegaMoEStage1", "petit.s1", None), ("MegaMoEStage2", "petit.s2", None),
+                                # stage 1 with the prompt rows' early stage two (TOKENSPEED_PETIT_PROMPT_EARLY_STAGE2),
+                                # in a TokenSpeed that has it: s1 holds the stage-two tickets it runs, s2 the rest
+                                ("MegaMoEStage1Early", "petit.s1", None),
                                 # stage 1 with stage 2 inside (TOKENSPEED_PETIT_FUSED_STAGE2), in a TokenSpeed that
                                 # has it: s1 is the fused launch and s2 holds only the marks between it and Combine;
                                 # with the combine inside too (TOKENSPEED_PETIT_FUSED_COMBINE) s1 is the whole layer
