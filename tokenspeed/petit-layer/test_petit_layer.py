@@ -667,6 +667,53 @@ def test_stage_table_per_rank_and_max() -> None:
     assert petit_layer.stage_table({"results": [{"tokens_per_gpu": 1, "stages_ms": {}}]}).count("\n") == 1
 
 
+def test_stage_split_routed_path_tail_and_the_marks_cost(tmp_path) -> None:
+    # Raw stages (marker cost included) split into the routed path (prep..comb) and the tail (post), per rank and
+    # as each repetition's max over ranks; marked and unmarked calls and their gap (unmarked - marked).
+    def cell(prep, s1, s2, comb, post, marked, unmarked):
+        raw = dict(zip(petit_layer.STAGES, (prep, s1, s2, comb, post)))
+        raw = {k: v * 1e-3 for k, v in raw.items()}
+        return {"stage_raw_ms": raw, "stage_net_ms": raw, "marked_call_ms": marked * 1e-3,
+                "unmarked_call_ms": unmarked * 1e-3, "marker_cost_ms": (marked - unmarked) / 6 * 1e-3}
+
+    def record(cells_by_rep, routes):
+        reps = [{"per_rank": cells, "max_over_ranks": cells[0]} for cells in cells_by_rep]
+        return {"results": [{"tokens_per_gpu": 466, "routing": {"routes_by_source_rank_to_destination_rank":
+                                                                  [[r // 2 for r in routes]] * 2},
+                             "stages_ms": {"graph": {"closure_per_repetition": reps}}}]}
+
+    base = record([[cell(60, 300, 4, 50, 14, 450, 435), cell(60, 330, 4, 20, 14, 450, 435)]] * 3, [100, 200])
+    cand = record([[cell(60, 350, 5, 5, 20, 445, 463), cell(60, 352, 5, 5, 18, 445, 463)]] * 3, [100, 200])
+    rows = petit_layer.stage_split_rows(base, cand)
+    assert [r["rank"] for r in rows] == [0, 1, "max"]
+    r0, r1, top = rows
+    assert r0["routes"] == 100 and r1["routes"] == 200 and top["routes"] == 200
+    assert round(r0["base"]["routed"], 6) == 414 and round(r0["cand"]["routed"], 6) == 420
+    assert round(r1["d_routed"], 6) == 422 - 414 and round(r1["d_tail"], 6) == 4
+    # the max row takes the max over ranks of each per-rank sum, not of the stages one by one
+    assert round(top["base"]["routed"], 6) == 414 and round(top["cand"]["routed"], 6) == 422
+    assert round(top["base"]["gap"], 6) == -15 and round(top["cand"]["gap"], 6) == 18 and round(top["d_gap"], 6) == 33
+    assert round(top["d_marked"], 6) == -5 and round(top["d_unmarked"], 6) == 28
+    lines = petit_layer.stage_split_markdown(rows).splitlines()
+    assert len(lines) == 2 + 3 and lines[-1].startswith("| graph | 466 | max | 200 | 414.0 | 422.0 | +8.0 |")
+    # a token count only one record has is left out
+    other = record([[cell(1, 1, 1, 1, 1, 9, 5)] * 2] * 3, [1, 1])
+    other["results"][0]["tokens_per_gpu"] = 64
+    assert petit_layer.stage_split_rows(base, other) == []
+    assert petit_layer.stage_split_unmatched(base, other) == ([(466, "graph")], [(64, "graph")])
+    assert petit_layer.stage_split_unmatched(base, cand) == ([], [])
+    # a pair that shares nothing, or whose shared rows differ in rank count, is refused, not printed empty
+    with pytest.raises(ValueError, match="rank count"):
+        petit_layer.stage_split_rows(base, record([[cell(60, 300, 4, 50, 14, 450, 435)]] * 3, [100]))
+    with pytest.raises(SystemExit, match="usage"):
+        petit_layer.main(["--stage-split", "only-one.json"])
+    profile = {"profile": {"name": "p"}}
+    (tmp_path / "base.json").write_text(json.dumps(dict(base, **profile)))
+    (tmp_path / "other.json").write_text(json.dumps(dict(other, **profile)))
+    with pytest.raises(SystemExit, match="share no"):
+        petit_layer.main(["--stage-split", str(tmp_path / "base.json"), str(tmp_path / "other.json")])
+
+
 def test_petit_switches_recorded_and_labelled():
     env = {"TOKENSPEED_PETIT_FUSE_PREP": "1", "TOKENSPEED_PETIT_STAGE1_N128": "0", "HIP_VISIBLE_DEVICES": "0"}
     switches = petit_layer.petit_switches(env)
