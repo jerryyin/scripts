@@ -3744,6 +3744,70 @@ def test_rank_predict_baseline_and_directions() -> None:
     assert abs(t["A"]["pooled_change_ms"]) < 1e-12 and t["A"]["total"] < 496000.0
 
 
+# H2 (r2-h2-H, TokenSpeed's hour without S1) as books.sh's itl-budget --timeline --carried-view --band reads it (its
+# itl-H2-vh2.json; r2-s2r section 1): the summary values closed_loop_predict and rank read, and its band's terms
+H2_SUMMARY = {
+    "window_s": 3600.0, "ranks": list(range(8)),
+    "kinds": {"decode-only": {"mean": 34.594240871908035, "n": 51570, "s": 1784.0250017642975},
+              "mix": {"n": 3222, "s": 1813.54288315773, "mean": 562.8624714952607, "p90": 644.6388959884644},
+              "prefill-only": {"n": 6, "s": 2.6963281631469727}},
+    "cadence": {"decode_only_between": {"mean": 15.980477223427332}},
+    "fits": {"extend_by_max_tokens": {"a": -100.24324296899852, "b": 0.021012235158194455},
+             "extend_by_sum_tokens": {"a": 280.87974970242806, "b": 0.0015084642067780174},
+             "decode_by_sum_rows": {"a": 18.50720577458036, "b": 0.027438686315794953, "x_mean": 564.7491721531809}},
+    "carried_view": {"extend": {"tokens_plain_mean": 186793.82744733582, "tokens_max_rank_plain_mean": 31548.03810408922,
+                                "prompt_tokens_per_s": 167491.79861111112}}}
+H2_BAND = {"itl_p90_ms": 20.14187404968193, "band": {"terms": {
+    "s": 0.061142727598913725, "short_gap_ms": 36.583102032985835, "long_gap_ms": 586.7855546966757,
+    "tokens_per_chunk": 3.4834132410065077}}}
+
+
+def test_closed_loop_tail_band_prices_s1_on_h2_near_h3() -> None:
+    """CLOSED_LOOP_PREDICT_RULE's tail band (r2-s2r 2.1 and 2.3): S1 (chunk balance 1.3) on H2's books, phi 1.3511 ->
+    1.2587 (the replay's busiest over mean; H3 measured 1.2609). Its mean round moves 562.9 -> 517.3 ms (0.919x), its
+    p90 round (at the summed fit's 241,145 tokens, busiest rank at the budget either way) not at all, so the tail band
+    gives H2's own P90 49.65 where the mean band gave 51.78 (the replay: 51.79 mean band, 49.70 tail band). H3 measured
+    49.955 with D4w's decode tables (D4: d -0.338), which the tail band prices at 49.89; the mean band's 52.04 was the
+    over-prediction (rank's S1 + D4w Ar read 52.81). A balance that brings the p90 round's busiest rank under the
+    budget (phi 1.0) moves the tail too; without the mix p90 the tail band is the mean band."""
+    tl = {"summary": H2_SUMMARY, "reconciliation": {"acceptance": 3.4929211747468707,
+                                                    "measured_pooled_ms_per_token": 18.93804901297126}}
+    h3_p90 = 49.955
+    cp = batch_log.closed_loop_predict(tl, {"phi": 1.2587}, H2_BAND)
+    A = cp["predictions"]["A"]
+    assert abs(cp["baseline"]["tail"]["T90"] - 241145.36) < 0.1 and cp["baseline"]["tail"]["Tmax90"] == 32768
+    assert abs(A["M_ms"] - 517.3) < 0.1 and A["tail_ratio"] == 1.0 and A["tail_basis"] == "p90"
+    assert abs(A["p90_interactivity_mean_band"] - 51.79) < 0.02          # the replay's mean band
+    assert abs(A["p90_interactivity"] - 1e3 / 20.14187404968193) < 1e-9   # H2's own: the tail round did not move
+    assert abs(A["p90_interactivity"] - 49.70) < 0.06                     # the replay's tail band
+    assert abs(A["p90_interactivity"] / h3_p90 - 1) < 0.007 and A["p90_interactivity_mean_band"] / h3_p90 - 1 > 0.03
+    with_d4w = batch_log.closed_loop_predict(tl, {"phi": 1.2587, "d": -0.338}, H2_BAND)["predictions"]["A"]
+    assert abs(with_d4w["p90_interactivity"] - h3_p90) < 0.1 and with_d4w["p90_interactivity_mean_band"] > 52.0
+    # the tail moves where its busiest rank falls under the budget: phi 1.0 puts it at 241,145 / 8 = 30,143 tokens
+    even = batch_log.closed_loop_predict(tl, {"phi": 1.0}, H2_BAND)["predictions"]["A"]
+    assert abs(even["M90_ms"] - (644.6388959884644 + 0.021012235158194455 * (241145.36138911938 / 8 - 32768))) < 1e-6
+    assert even["p90_interactivity"] < even["p90_interactivity_mean_band"]
+    # an intercept change moves the tail round by the same ms; no mix p90: the tail band is the mean band
+    a = batch_log.closed_loop_predict(tl, {"a": -30.0}, H2_BAND)["predictions"]["A"]
+    assert abs(a["M90_ms"] - (644.6388959884644 - 30.0)) < 1e-9
+    import copy
+    nop90 = copy.deepcopy(tl)
+    del nop90["summary"]["kinds"]["mix"]["p90"]
+    m = batch_log.closed_loop_predict(nop90, {"phi": 1.2587}, H2_BAND)["predictions"]["A"]
+    assert m["tail_basis"] == "mean" and m["itl_p90_ms"] == m["itl_p90_ms_mean_band"] == A["itl_p90_ms_mean_band"]
+    assert "| A |" in batch_log.render_closed_loop_predict(cp, "H2")
+    # rank prices P90 interactivity by the tail band and reports the mean band beside it
+    _, books = _rank_inputs()
+    r = batch_log.rank_predict({"timeline": tl, "itl_band": H2_BAND}, books, {"phi": 1.2587})
+    for k in ("A", "Ar", "B", "Bcr"):
+        assert r[k]["p90_interactivity"] < r[k]["p90_interactivity_mean_band"] and r[k]["tail_basis"] == "p90"
+    assert abs(r["A"]["p90_interactivity"] - A["p90_interactivity"]) < 1e-9
+    assert abs(r["Ar"]["p90_interactivity"] / h3_p90 - 1) < 0.01
+    res = batch_log.rank({"timeline": tl, "itl_band": H2_BAND}, books, [
+        {"id": "S1", "name": "S1", "spec": {"phi": 1.2587}, "discount": False, "node_h": 1.6, "eng_d": 4}], solve=False)
+    assert "P90 interactivity by the tail band" in batch_log.render_rank(res)
+
+
 def test_rank_scale_even_and_sums() -> None:
     itl, books = _rank_inputs()
     base = batch_log._rank_base(itl["timeline"])

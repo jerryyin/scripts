@@ -472,7 +472,10 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   `closed_loop_predict` spec, plus `ttft_s`) on the run the books priced, with the prompt-carrying round held (A),
   following its load (B), following the closed loop's prompt arrival (Bc) and with the decode rows the closed loop
   frees (Ar, Bcr), in pooled ms, P90 interactivity and total tok/s/GPU (`STEER_RULE` closed loop over the books'
-  `--steer-fit`), discounted by the served-to-benchmark range, ranks the candidates by gain on the lower score ratio
+  `--steer-fit`; P90 interactivity by `closed_loop_predict`'s tail band, the long gaps x the extend pass p90's ratio
+  under the spec, its busiest rank at min(budget, phi x T90 / ranks), with the mean band beside it, so a balance
+  change that leaves the tail rounds at the budget leaves P90 where it was; test
+  `test_closed_loop_tail_band_prices_s1_on_h2_near_h3`), discounted by the served-to-benchmark range, ranks the candidates by gain on the lower score ratio
   per cost, and judges each `--sum` against even (the reference less twice the larger spread) with its shortfall and
   the extra decode-only or prompt-carrying ms a round that would close it; tests in `test_batch_log.py`. A cadence
   candidate's `spacing` (`RANK_SPACING_RULE`; `--spacing ID=REPLAY_JSON:LABEL:NODE_H:ENG_D` builds it from an
