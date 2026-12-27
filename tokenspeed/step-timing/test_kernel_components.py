@@ -1445,6 +1445,60 @@ def test_vllm_dep8_ee51a202_parts_book_the_new_image_symbols():
         k: v for k, v in old.items() if k not in ("_doc", "parts", "collective_kernel")}
 
 
+# The prompt-row shared expert of image fa6a0f2be0cd (ee51a202 recipe) after the one-launch MegaMoE, as the reference's
+# C=1024 traced start (r2-trace-vllm-c1024-a1-ts, rank 2693718) launches it: gate_up (K=5,120; one launch, or a head
+# launch and a _t2x2 / _t2x4 tail), the activation, the scale shuffle and down (K=2,304; one or two launches), with no
+# activation quantize between them; then a dense K=5,120 projection (one or two launches) before add_rmsnorm_quant.
+VLLM_EE51A202_PROMPT_SHARED = {
+    "one launch each": ["flydsl_mxfp8_4wave_v5_k5120_xcd1_nt_w32", "_silu_and_mul_mxfp8_kernel",
+                        "_shuffle_scale_rm_kernel", "flydsl_mxfp8_4wave_v5_k2304_xcd1_nt_w32"],
+    "two launches each": ["flydsl_mxfp8_4wave_v5_k5120_xcd1_nt_w32", "flydsl_mxfp8_4wave_v5_k5120_xcd1_nt_t2x2_w32",
+                          "_silu_and_mul_mxfp8_kernel", "_shuffle_scale_rm_kernel",
+                          "flydsl_mxfp8_4wave_v5_k2304_xcd0_nt_w32", "flydsl_mxfp8_4wave_v5_k2304_xcd0_nt_t2x2_w32"],
+}
+VLLM_EE51A202_PROMPT_DENSE_K5120 = {
+    "one launch": ["_shuffle_scale_rm_kernel", "flydsl_mxfp8_4wave_v5_k5120_xcd1_nt_w32",
+                   "_ZN5aiter24add_rmsnorm_quant_kernelIDF16bDF16bLi256ELi24ELb0ELb0ELb1ELi1ELb0EEEvPT0_PT_PfS4_S4_S4_dbiiiiiiibb"],
+    "two launches": ["_shuffle_scale_rm_kernel", "flydsl_mxfp8_4wave_v5_k5120_xcd1_nt_w32",
+                     "flydsl_mxfp8_4wave_v5_k5120_xcd1_nt_t2x4_w32",
+                     "_ZN5aiter24add_rmsnorm_quant_kernelIDF16bDF16bLi256ELi24ELb0ELb0ELb1ELi1ELb0EEEvPT0_PT_PfS4_S4_S4_dbiiiiiiibb"],
+}
+
+
+@pytest.mark.parametrize("shared", sorted(VLLM_EE51A202_PROMPT_SHARED))
+@pytest.mark.parametrize("dense", sorted(VLLM_EE51A202_PROMPT_DENSE_K5120))
+def test_vllm_dep8_ee51a202_parts_book_the_prompt_row_shared_expert(shared, dense):
+    """parts-vllm-dep8-ee51a202.json books the prompt-row shared expert's GEMMs (every flydsl_mxfp8_4wave_v5_k2304
+    launch: down; the K=5,120 launch right before the activation and, when gate_up is split in two, the head launch
+    before that tail) to the shared expert, as its doc says, where the rules by neighbour alone booked the split
+    gate_up's head and every down (the scale shuffle sits between the activation and down) to dense projections; the
+    scale shuffles, the activation quantize and a dense K=5,120 projection (one launch or split) stay dense
+    projections."""
+    layer = VLLM_EE51A202_PROMPT_SHARED[shared]
+    dense_k5120 = VLLM_EE51A202_PROMPT_DENSE_K5120[dense]
+    names = (["_prepare_prefill_inputs_kernel", "_hash_ids_kernel", "per_1x32_mx_quant_fp8_n5120",
+              "megamoe_large_stage1_t128x512x256_w8_gm1_dcu96_pw1ma1sw1aa1_tr1wpe2_bnt0_ws4_pc384_pmb8_sl10p0_s2bm64bn512"
+              "nw8c3_09dae966eb_combu4", "_shuffle_scale_rm_kernel"] + layer
+             + ["void at::native::vectorized_elementwise_kernel<8, at::native::CUDAFunctor_add<c10::BFloat16>, x>"]
+             + dense_k5120 + ["_hc_head_reduce_store_kernel"])
+    spec = kc.read_parts(os.path.join(HERE, "parts-vllm-dep8-ee51a202.json"))
+    rules, default, _ = kc.load_parts(spec)
+    parts = [r["part"] for r in kc.assign_parts(kc.classify_by_parts([dict(kernel=k) for k in names], spec), rules,
+                                                default)]
+    want_layer = ["dense projections" if n == "_shuffle_scale_rm_kernel" else "shared expert" for n in layer]
+    assert parts == (["glue", "dense projections", "dense projections", "MoE fused (dispatch+experts+combine)",
+                      "dense projections"] + want_layer + ["norms+elementwise"]
+                     + ["dense projections"] * (len(dense_k5120) - 1) + ["norms+elementwise", "norms+elementwise"])
+    # the rules the map had before (by neighbour only) booked these GEMMs to dense projections
+    old = dict(spec, parts=[r for r in spec["parts"] if r.get("kernel") not in (
+        "^flydsl_mxfp8_4wave_v5_k2304", "^flydsl_mxfp8_4wave_v5_k5120")])
+    rules, default, _ = kc.load_parts(old)
+    before = [r["part"] for r in kc.assign_parts(kc.classify_by_parts([dict(kernel=k) for k in names], old), rules,
+                                                 default)][5:5 + len(layer)]
+    assert [n for n, p in zip(layer, before) if p == "dense projections" and n != "_shuffle_scale_rm_kernel"] == [
+        n for i, n in enumerate(layer) if "k2304" in n or (i == 0 and shared == "two launches each")]
+
+
 # One target layer of a TokenSpeed DP8EP8 Mix round (8ff75853, gfx950) without its indexer kernels
 TS_DP8EP8_LAYER = [
     "gluon_mhc_apply_pre_gfx950", "gluon_mm_mxfp8_gfx950", "_rmsnorm_fp8_group32_ue8m0", "gluon_mm_mxfp8_gfx950",
