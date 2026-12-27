@@ -98,7 +98,10 @@ profiling/
   (per rank, hardware queue and category over the analysed steps: dispatches and total us; the queue is rocprofv3's
   `Queue_Id`, a Chrome trace's kernel `args.stream`) and a report section with each rank's queue count and, per
   category, the queues its dispatches ran on (e.g. whether a HIP graph's replays used one hardware queue or
-  several). `--pass-busy` (with `--pass-kind KIND=REGEX`, `--pass-kind-absent`, `--pass-kind-default`, joint typing
+  several). `--step-excess REGEX` (with `--step-excess-max-ms MS`) writes `step_excess.csv` and a report section:
+  per rank, the steps holding a kernel matching REGEX against the median of the other steps, their summed wall,
+  busy, idle and per-category excess (`STEP_EXCESS_RULE`; e.g. a live rebalance's chunk rounds split into the RCCL
+  transfer, the copies and the idle GPU). `--pass-busy` (with `--pass-kind KIND=REGEX`, `--pass-kind-absent`, `--pass-kind-default`, joint typing
   over the DP ranks by `--pass-kind-joint-us` / `--pass-kind-joint-as`, `--pass-collective REGEX`, `--gap-classes`)
   writes `pass_busy.csv`, `pass_gaps.csv` and `pass_top_gaps.csv` (`PASS_BUSY_RULE`): per rank and kind of pass the
   wall (to the next pass's first kernel), GPU span, busy union, idle inside the span and before the next pass, idle
