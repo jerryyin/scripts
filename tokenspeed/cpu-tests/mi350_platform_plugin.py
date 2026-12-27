@@ -86,12 +86,13 @@ def _wrap_compile(triton) -> None:
         import gc
 
         for obj in gc.get_objects():
-            try:
-                bound = isinstance(obj, jit_function) and "compile" in vars(obj)
-            except Exception:  # an object whose isinstance or vars() raises is no JITFunction of ours
+            # type(), not isinstance(): isinstance reads obj.__class__, which a deprecated module proxy answers
+            # with a warning (torch.distributed.reduce_op's FutureWarning)
+            if not issubclass(type(obj), jit_function):
                 continue
-            if bound and callable(obj.compile):
-                obj.compile = _listing(obj.compile)
+            fn = vars(obj).get("compile")
+            if callable(fn):
+                obj.compile = _listing(fn)
     triton._cpu_tests_asm_wrapped = True
 
 
