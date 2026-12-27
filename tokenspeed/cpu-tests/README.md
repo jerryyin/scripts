@@ -407,7 +407,7 @@ FlyDSL (vLLM's dense MXFP8 GEMMs) from their cache entries (`<HOME>/flydsl-runti
 waves a SIMD its VGPRs allow (512 a SIMD lane) and workgroups a CU (VGPRs and 160 KiB of LDS). It reads the
 pickle's compressed IR with `pickletools`, loading no FlyDSL class, so it runs without the image's Python.
 
-`compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--loops] [--json]` is generic
+`compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--loops] [--phases] [--json]` is generic
 too: for any AMDGCN listing with `.loc` lines (e.g. one `CPU_TESTS_ASM_DIR` wrote) it prints the kernel's
 resources (VGPRs, AGPRs, total, SGPRs, VGPR/SGPR spills, scratch bytes, LDS bytes, occupancy in waves a SIMD,
 code bytes) and the static instruction mix of the whole kernel and of each `--region`: vector memory loads by
@@ -424,11 +424,16 @@ the region of the latest `.loc` whose source file name matches the region's rege
 in any other file ends it. `--json` prints one object (`resources`, `kernel`, `regions`) instead of one line
 each. `--loops` adds each innermost loop's mix (`LOOP_RULE`: the lines from a label the compiler comments
 `=>This Inner Loop Header`, on its line or the comment line after it, to the last branch back to it, one
-iteration's static counts; a loop whose latch precedes its header is not listed) with its `s_barrier`
-count, LDS reads by kind and the `vmcnt` values its waits use: a K loop's VMEM, barriers and waits before and
-after a change (e.g. the gfx950 MXFP8 decode GEMM's per-lane scale byte loads against LDS-staged scales).
-`test_compile_check.py` checks the regions, the inherited and ending files, the counts, a loop's bounds and the
-usage error on a small listing. E.g. the decode monokernel's MXFP4 expert stages:
+iteration's static counts; when LLVM lays the latch out before the header, a label commented
+`in Loop: Header=<the header's block>` above it, from that latch to the last branch back to the latch) with its
+`s_barrier` count, LDS reads by kind and the `vmcnt` values its waits use: a K loop's VMEM, barriers and waits
+before and after a change (e.g. the gfx950 MXFP8 decode GEMM's per-lane scale byte loads against LDS-staged
+scales). `--phases` (`PHASE_RULE`, a listing with exactly one innermost loop, else a usage error) adds the same
+mix, with `s_barrier` and LDS accesses by kind, for the prologue (the instructions before the loop), the loop and
+the epilogue (after it): work a change moved out of a kernel's prologue or epilogue while its loop stayed the same
+(e.g. the dsv41 FP8 prefill's q quantization ahead of its gather ring, r3-p1). `test_compile_check.py` checks the
+regions, the inherited and ending files, the counts, a loop's bounds (also with the latch before the header), the
+phases and the usage errors on small listings. E.g. the decode monokernel's MXFP4 expert stages:
 
 ```bash
 python3 tokenspeed/cpu-tests/compile_check.py facts "$LISTING" --region ug='decode_stage1\.py' \

@@ -786,6 +786,52 @@ def test_facts_loops_count_one_iteration_of_each_innermost_loop(tmp_path, capsys
     assert named != asm and pcc.loops(named) == [loop]
 
 
+def test_facts_loops_and_phases_with_the_latch_before_the_header(tmp_path, capsys):
+    """LOOP_RULE with the latch laid out before the header (a label commented 'in Loop: Header=BB0_4' above it, the
+    body ending in a branch back to that latch), and PHASE_RULE: the prologue before the latch, the loop, the epilogue
+    after its last branch; a listing without one innermost loop is a usage error for --phases."""
+    asm = "\n".join([
+        "\tbuffer_load_dwordx4 v[0:3], v4, s[0:3], 0 offen",
+        "\tv_div_fixup_f32 v5, v6, v7, v8",
+        "\tds_write_b64 v9, v[0:1]",
+        "\ts_barrier",
+        "\ts_branch .LBB0_4",
+        ".LBB0_3:                                ;   in Loop: Header=BB0_4 Depth=1",
+        "\ts_add_i32 s0, s0, 1",
+        ".LBB0_4:                                ; =>This Inner Loop Header: Depth=1",
+        "\ts_waitcnt vmcnt(0)",
+        "\tbuffer_load_dwordx4 v3, s[4:7], 0 offen lds",
+        "\tds_read_b128 v[8:11], v5",
+        "\tv_mfma_scale_f32_16x16x128_f8f6f4 v[0:3], v[8:15], v[8:15], v[0:3], v12, v12",
+        "\ts_cbranch_execz .LBB0_3",
+        "; %bb.5:                                ;   in Loop: Header=BB0_4 Depth=1",
+        "\tv_add_u32 v1, v2, v3",
+        "\ts_branch .LBB0_3",
+        ".LBB0_8:",
+        "\tscratch_load_dword v3, off, off",
+        "\tbuffer_store_dwordx4 v[0:3], v4, s[0:3], 0 offen",
+        "\ts_endpgm",
+    ]) + "\n"
+    (loop,) = pcc.loops(asm)
+    assert loop["label"] == ".LBB0_4" and loop["instructions"] == 8
+    assert loop["mfma_scaled"] == 1 and loop["ds_reads"] == {"ds_read_b128": 1} and loop["vmcnt_values"] == [0]
+    p = pcc.phases(asm)
+    assert (p["prologue"]["instructions"], p["loop"]["instructions"], p["epilogue"]["instructions"]) == (5, 8, 3)
+    assert p["prologue"]["s_barrier"] == 1 and p["prologue"]["ds"] == {"ds_write_b64": 1}
+    assert p["loop"]["ds"] == {"ds_read_b128": 1} and p["loop"]["s_barrier"] == 0
+    assert p["epilogue"]["scratch_ops"] == 1 and p["epilogue"]["stores"] == 1
+    a = tmp_path / "a.s"
+    a.write_text(asm)
+    assert pcc.main(["facts", str(a), "--phases"]) == 0
+    out = capsys.readouterr().out
+    assert "phase prologue instructions=5" in out and "phase loop instructions=8" in out
+    assert "phase epilogue instructions=3" in out
+    b = tmp_path / "b.s"
+    b.write_text(ASM_FACTS)
+    with pytest.raises(SystemExit):
+        pcc.main(["facts", str(b), "--phases"])
+
+
 def test_cli_facts_rejects_bad_region(tmp_path, capsys):
     a = tmp_path / "a.s"
     a.write_text(ASM_FACTS)

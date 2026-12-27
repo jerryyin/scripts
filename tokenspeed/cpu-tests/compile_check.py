@@ -65,7 +65,7 @@ resources and instruction mix per source region.
                          [--configs] [--outside MODULE:TABLE [--spans]]
   compile_check.py compare A.s B.s
   compile_check.py compare-dirs OLD_DIR NEW_DIR
-  compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--loops] [--json]
+  compile_check.py facts LISTING.s [--region NAME=FILE_REGEX ...] [--inherit FILE_REGEX] [--loops] [--phases] [--json]
   compile_check.py flydsl-meta ARTIFACT.pkl ... [--json]   (the resources of FlyDSL kernels aiter JIT-compiled: the
                                                 kernel metadata in each cached CompiledArtifact's IR, no GPU, no
                                                 FlyDSL import)
@@ -325,6 +325,9 @@ files) keeps the current region, any other file ends it. E.g. the MXFP4 expert s
 With --loops (LOOP_RULE) it also gives each innermost loop's mix: the instructions from a label the compiler marks
 "Inner Loop Header" to the last branch back to it, with s_barrier, LDS reads by kind and the vmcnt values its waits
 use beside the mix above (a K loop's VMEM, barriers and waits per iteration, e.g. a GEMM's before and after a change).
+With --phases (PHASE_RULE), for a listing with one innermost loop, the same mix for the instructions before the loop
+(prologue), the loop (one iteration) and after it (epilogue): where a change moved work out of a kernel's prologue or
+epilogue while its loop stayed the same (e.g. the dsv41 FP8 prefill's q quantization and output store).
 """
 from __future__ import annotations
 
@@ -2117,11 +2120,16 @@ def _resources(asm: str) -> dict:
 LOOP_RULE = ("an innermost loop is the listing's lines from a label the compiler comments '=>This Inner Loop Header' "
              "(on the label's line, or on the comment line right after it when LLVM names the block, '.LBB0_1: ; %loop') "
              "to the last s_cbranch_* or s_branch to that label; its counts are static (one iteration's instructions); "
-             "a loop with no branch back to its header after it (a latch laid out before the header) is not listed")
+             "a loop with no branch back to its header after it whose latch LLVM laid out before the header (a label "
+             "commented 'in Loop: Header=<the header's block> Depth=' above the header) runs from that latch's label "
+             "to the last branch back to the latch after the header; any other such loop is not listed")
+PHASE_RULE = ("with exactly one innermost loop (LOOP_RULE), the prologue is the kernel's instructions before the loop's "
+              "first line, the epilogue those after its last (every path out of the loop and the early returns laid "
+              "out after it); counts are static")
 
 
-def loops(asm: str) -> list[dict]:
-    """Each innermost loop's ``_mix`` with its label, barrier count, LDS reads by kind and vmcnt wait values."""
+def _innermost_loops(asm: str) -> list[tuple[str, int, int]]:
+    """LOOP_RULE: (header label, first line, last line) of each innermost loop of the listing."""
     lines = asm.splitlines()
     out = []
     label_rx = r"^(\.?[A-Za-z0-9_$.]+):"
@@ -2137,16 +2145,56 @@ def loops(asm: str) -> list[dict]:
         ends = [j for j in range(i + 1, len(lines))
                 if re.match(rf"^\s+s_(cbranch_\w+|branch)\s+{re.escape(label)}\b", lines[j])]
         if not ends:
-            continue
-        ops = instructions("\n".join(lines[start:ends[-1] + 1]))
-        ds = {}
-        for op in ops:
-            name = op.split()[0]
-            if name.startswith("ds_read"):
-                ds[name] = ds.get(name, 0) + 1
+            # a latch laid out before the header: its label's comment names the header's block (".LBB0_4" -> BB0_4)
+            block = label[2:] if label.startswith(".L") else label
+            latch = next((j for j in range(start) if re.match(label_rx, lines[j])
+                          and re.search(rf"in Loop: Header={re.escape(block)} Depth=", lines[j])), None)
+            if latch is None:
+                continue
+            latch_label = re.match(label_rx, lines[latch]).group(1)
+            ends = [j for j in range(i + 1, len(lines))
+                    if re.match(rf"^\s+s_(cbranch_\w+|branch)\s+{re.escape(latch_label)}\b", lines[j])]
+            if not ends:
+                continue
+            start = latch
+        out.append((label, start, ends[-1]))
+    return out
+
+
+def _lds_kinds(ops: list[str], prefix: str) -> dict:
+    kinds = {}
+    for op in ops:
+        name = op.split()[0]
+        if name.startswith(prefix):
+            kinds[name] = kinds.get(name, 0) + 1
+    return dict(sorted(kinds.items()))
+
+
+def loops(asm: str) -> list[dict]:
+    """Each innermost loop's ``_mix`` with its label, barrier count, LDS reads by kind and vmcnt wait values."""
+    lines = asm.splitlines()
+    out = []
+    for label, start, end in _innermost_loops(asm):
+        ops = instructions("\n".join(lines[start:end + 1]))
         vm = sorted({int(v) for op in ops if op.startswith("s_waitcnt") for v in re.findall(r"vmcnt\((\d+)\)", op)})
         out.append({"label": label, **_mix(ops), "s_barrier": sum(op.split()[0] == "s_barrier" for op in ops),
-                    "ds_reads": dict(sorted(ds.items())), "vmcnt_values": vm})
+                    "ds_reads": _lds_kinds(ops, "ds_read"), "vmcnt_values": vm})
+    return out
+
+
+def phases(asm: str) -> dict:
+    """PHASE_RULE: ``_mix`` of the prologue, the one innermost loop and the epilogue, each with its s_barrier count
+    and LDS accesses by kind. A listing without exactly one innermost loop raises ValueError."""
+    spans = _innermost_loops(asm)
+    if len(spans) != 1:
+        raise ValueError(f"--phases needs exactly one innermost loop, the listing has {len(spans)}")
+    (_, start, end), = spans
+    lines = asm.splitlines()
+    out = {}
+    for name, part in (("prologue", lines[:start]), ("loop", lines[start:end + 1]), ("epilogue", lines[end + 1:])):
+        ops = instructions("\n".join(part))
+        out[name] = {**_mix(ops), "s_barrier": sum(op.split()[0] == "s_barrier" for op in ops),
+                     "ds": _lds_kinds(ops, "ds_")}
     return out
 
 
@@ -2367,6 +2415,8 @@ def main(argv=None) -> int:
     f.add_argument("--inherit", default=r"standard\.py|core\.py|_triton",
                    help="source files whose .loc keeps the current region")
     f.add_argument("--loops", action="store_true", help="also each innermost loop's mix (LOOP_RULE)")
+    f.add_argument("--phases", action="store_true",
+                   help="also the prologue's, the one innermost loop's and the epilogue's mix (PHASE_RULE)")
     f.add_argument("--json", action="store_true", help="one JSON object instead of text lines")
     fm = sub.add_parser("flydsl-meta")
     fm.add_argument("artifacts", nargs="+", type=Path)
@@ -2392,6 +2442,11 @@ def main(argv=None) -> int:
         r = facts(text, regions, a.inherit)
         if a.loops:
             r["loops"] = loops(text)
+        if a.phases:
+            try:
+                r["phases"] = phases(text)
+            except ValueError as error:
+                ap.error(str(error))
         if a.json:
             import json
             print(json.dumps(r))
@@ -2401,6 +2456,8 @@ def main(argv=None) -> int:
                 print(f"{name} " + " ".join(f"{k}={v}" for k, v in mix.items()))
             for loop in r.get("loops", []):
                 print("loop " + " ".join(f"{k}={v}" for k, v in loop.items()))
+            for name, mix in r.get("phases", {}).items():
+                print(f"phase {name} " + " ".join(f"{k}={v}" for k, v in mix.items()))
         return 0
     if a.cmd == "route":
         shapes = []
