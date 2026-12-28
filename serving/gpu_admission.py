@@ -61,8 +61,8 @@ gap, visitor and each condition's outcome (gap_rule).
   gpu_admission.py rejudge --point DIR [--measure NAME ...] [--attribution drm-vram|placement]
 
 re-judges a kept point (keep_point.sh layout) without writing anything: each measure/NAME/admission window
-from its window.json and samples (samples.jsonl or .gz; else its stored verdict.json, where the conditions that
-need samples fail as unchecked) by window_verdict and SAMPLER_GAP_RULE, then the point by point_verdict with
+from its window.json and samples (samples.jsonl or .gz; else its stored verdict.json, which cannot
+establish a no-compute visitor exception) by window_verdict and SAMPLER_GAP_RULE, then the point by point_verdict with
 the stored load-window verdict and kv-capacity-check.json (a reference engine's point, by its emit record's engine,
 read by KV_REFERENCE_RULE); prints JSON; exit 0 every point admissible, 3 not.
 --attribution MODE re-derives every window, the load window too, from its samples under MODE instead of the
@@ -3908,11 +3908,11 @@ def rejudge_window(directory: Path, samples_path: Path | None = None, attributio
     window.json and its samples, the window's samples.jsonl or samples.jsonl.gz (the uncompressed bytes checked
     against the stored verdict's samples_file.sha256 when it has one) or ``samples_path``, its samples.jsonl kept
     elsewhere (used only when its SHA-256 equals that stored digest); ValueError on a mismatch. Without samples,
-    from the stored verdict.json by judge_gaps (the across-gap conditions fail as unchecked). The result is the
+    from the stored verdict.json by judge_gaps (no visitor exception without samples). The result is the
     window verdict with "rejudged" naming its source and the stored verdict's admissibility. ``attribution`` (one
     of ATTRIBUTION_MODES) re-derives it under that attribution in place of window.json's, recorded as
     rejudged.attribution beside the recorded one; it needs the samples. ``own_vram_growth_mib`` (above 0) judges
-    the sampler gaps with sampler_gap_rule's option, recorded as rejudged.own_vram_growth_mib."""
+    the recorded growth check only and is kept as rejudged.own_vram_growth_mib."""
     directory = Path(directory)
     if attribution is not None and attribution not in ATTRIBUTION_MODES:
         raise ValueError(f"attribution {attribution!r} not in {ATTRIBUTION_MODES}")
@@ -4264,8 +4264,8 @@ def window_summary(directory: Path, own_vram_growth_mib: float = 0.0) -> dict:
 def _rule_only_conditions(point_verdict_: Mapping) -> dict:
     """The KV condition a `rejudge --rule-only` summary keeps of a point verdict (toolkit port addition): its
     status and the layout it was checked for (the stored check's, or --kv-table's recheck), {"conditions":
-    {"kv_capacity": {"status", "layout"}}}, so a load window judged tolerable shows why its point holds or fails
-    on the KV pool; {} for a verdict without a KV condition."""
+    {"kv_capacity": {"status", "layout"}}}, for reporting alongside admission. The pool does not decide admission.
+    Return {} for a verdict without a KV condition."""
     kv = (point_verdict_.get("conditions") or {}).get("kv_capacity")
     if not isinstance(kv, Mapping):
         return {}
