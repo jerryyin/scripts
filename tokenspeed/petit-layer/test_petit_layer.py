@@ -264,6 +264,100 @@ def test_timed_routing_keeps_test_offset_and_uniform_generator():
     assert torch.equal(weights, torch.rand((2, 2), generator=gen).softmax(1))
 
 
+def test_route_i8_reference_arguments(capsys):
+    args = ["--ts-src", "/ts", "--out", "o", "--profile", "dsv41_flash_r32", "--capacity", "32768",
+            "--tokens", "26934,32768"]
+    assert petit_layer.parse_args(args).reference == "bf16"
+    args += ["--reference", "route-i8"]
+    screen = petit_layer.parse_args([*args, "--mode", "eager", "--layers", "4", "--weights", "random",
+                                     "--routing", "dest6", "--shared-expert", "fork", "--exact-io"])
+    assert screen.reference == "route-i8" and screen.exact_io and screen.weights == "random"
+    for bad in (["--profile", "dsv41_flash_dspark"], ["--active-ranks", "7"], ["--post", "add"],
+                ["--stage2-tile", "n128"], ["--candidates", "all"], ["--switch-to", "other"]):
+        with pytest.raises(SystemExit):
+            petit_layer.parse_args([*args, *bad])
+        assert "--reference route-i8 needs" in capsys.readouterr().err
+
+
+@pytest.fixture(scope="module")
+def petit_cpu():
+    if not (os.environ.get("TS_SRC") and os.environ.get("KFD_GUARD_LOG")
+            and os.environ.get("CPU_TESTS_PLATFORM_STANDIN") == "1"):
+        pytest.skip("needs TS_SRC under no-gpu-run with the CPU platform stand-in")
+    mod, info = petit_layer.load_test(Path(os.environ["TS_SRC"]))
+    config = mod.petit._megamoe_config(mod.petit._DSV41_FLASH_R32_PROFILE, 8, 32768)
+    return mod, info["tolerance"], config
+
+
+def test_route_i8_reference_dispatch(petit_cpu, monkeypatch):
+    mod, _, config = petit_cpu
+    launch = mod._petit_launch_module()
+    monkeypatch.setattr(launch, "kPromptRouteI8Forced", None)
+    combine = petit_layer.route_i8_combine(mod, config, [4096, 26934, 32768])
+    assert combine is mod._route_output_module().RouteI8CombineReference
+    for count in (0, 468, 4095):
+        with pytest.raises(ValueError, match=f"at {count} rows"):
+            petit_layer.route_i8_combine(mod, config, [26934, count])
+    monkeypatch.setattr(launch, "kPromptRouteI8Forced", False)
+    with pytest.raises(ValueError, match="at 26934 rows"):
+        petit_layer.route_i8_combine(mod, config, [26934])
+    monkeypatch.setattr(launch, "kPromptRouteI8Forced", True)
+    assert config.round_capable(468)
+    with pytest.raises(ValueError, match="at 468 rows"):
+        petit_layer.route_i8_combine(mod, config, [468])
+
+
+def test_route_i8_reference_weight_before_codec(petit_cpu, monkeypatch):
+    import torch
+    mod, tol, config = petit_cpu
+    combine = petit_layer.route_i8_combine(mod, config, [26934])
+    # Weighted BF16 maxima 36 and 20 give steps 1/2 and 1/4. In route zero
+    # 0.75 rounds up to 1 and 2.25 down to 2. The second chunk has just one row.
+    x = torch.zeros((257, 32), dtype=torch.bfloat16)
+    routes = torch.zeros((257, 6, 32))
+    routes[-1, 0, :3] = torch.tensor([120., 2.5, 7.5])
+    routes[-1, 1, :3] = torch.tensor([100., -3.75, 7.5])
+    weights = torch.tensor([[0.2999, 0.2, 0.1251, 0.125, 0.125, 0.125]]).expand(257, -1)
+    monkeypatch.setattr(mod, "_route_reference", lambda *args: routes)
+    args = (mod, x, None, weights, None, tol)
+    actual = x.clone()
+    actual[-1, :3] = torch.tensor([56., 0.25, 3.5])
+    result = petit_layer.check_reference(actual, *args, combine)
+    assert result["reference_pass"] and result["max_abs_err"] == 0
+    assert not result["bf16_diagnostic"]["reference_pass"]
+    assert result["bf16_diagnostic"] == petit_layer.check_reference(actual, *args)
+    wrong = x.clone()
+    wrong[-1, :3] = torch.tensor([56., 0., 3.75])
+    bad = petit_layer.check_reference(wrong, *args, combine)
+    assert bad["bf16_diagnostic"]["reference_pass"] and not bad["reference_pass"]
+    assert bad["reference_error"] and bad["max_abs_err"] == 0.25
+    actual[-1, 0] = 56.25  # one BF16 step, within the original relative tolerance
+    assert not petit_layer.check_reference(actual, *args, combine)["reference_pass"]
+
+
+def test_route_i8_reference_sparse_refresh(petit_cpu):
+    import torch
+    mod, tol, config = petit_cpu
+    profile = mod._PROFILES["dsv41_flash_r32"]
+    x = torch.empty((4, profile.hidden), dtype=torch.bfloat16)
+    ids, weights = mod._routing(4, 0, profile, 8, "cpu")
+    refresh, _ = mod._closures(x, ids, weights, profile, 0, 8, "cpu", 4, [4] * 8, None, None)
+    refresh(0)
+    codec = mod._route_output_module()
+    weighted = (mod._route_reference(x, ids, profile) * weights[..., None]).bfloat16()
+    values, scales = codec.RouteI8QuantizeReference(weighted)
+    decoded = codec.RouteI8DequantizeReference(values, scales)
+    expected = decoded.double().sum(1).bfloat16()
+    result = petit_layer.check_reference(expected, mod, x, ids, weights, profile, tol,
+                                         petit_layer.route_i8_combine(mod, config, [26934]))
+    assert result["finite"] and result["reference_pass"]
+    bf16 = mod._reference(x, ids, weights, profile)
+    assert not result["bf16_diagnostic"]["reference_pass"]
+    assert (float(bf16[1, 175]), float(expected[1, 175])) == (-4.21875, -4.28125)
+    print("weighted", weighted[1, :, 175].tolist(), "decoded", decoded[1, :, 175].tolist())
+    print("rank 0 refresh 0 [1, 175]", "BF16", float(bf16[1, 175]), "route-i8", float(expected[1, 175]))
+
+
 def test_compare_exact_checks_all_ranks_separately_from_reference(tmp_path, capsys):
     import copy
     key = "TOKENSPEED_PETIT_SHARE_INPUT"
@@ -283,6 +377,10 @@ def test_compare_exact_checks_all_ranks_separately_from_reference(tmp_path, caps
         (tmp_path / record["args"]["out"]).write_text(json.dumps(record))
     assert petit_layer.main(["--compare-exact", str(tmp_path / "off"), str(tmp_path / "on")]) == 0
     assert "exact_io=True off_pass=False on_pass=False" in capsys.readouterr().out
+    changed = copy.deepcopy(on)
+    changed["args"]["reference"] = "route-i8"
+    with pytest.raises(ValueError, match="different args"):
+        petit_layer.compare_exact(off, changed)
     for field in ("input_sha256", "routed_sha256", "out_sha256", "finite", "graph_equals_eager", "equals_one_stream"):
         changed = copy.deepcopy(on)
         changed["results"][0]["per_rank"][7]["shared_expert_check"][field] = "changed" if "sha" in field else False

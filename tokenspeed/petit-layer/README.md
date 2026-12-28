@@ -386,3 +386,32 @@ done
 ```
 
 `--exact-io` hashes each rank's BF16 input, physical int32 IDs and FP32 route weights together in that order. It checks eager against graph for all layers' routed outputs and their sums with the shared expert, outside timing. `--compare-exact` requires matching inputs, both outputs, replay checks and recorded settings except for the switch and output path. It cannot prove that the kernel used the switch. Confirm that with the target tree's own tests. The distributed test's original reference, tolerances, pass flags and failure exit remain in force. A prompt path using 8-bit returns can fail the generic BF16 reference on both sides. Equal bytes across those runs establish parity only. Keep the failures visible and require the separate 8-bit reference and protocol checks before interpreting a timing difference.
+
+### Declaring 8-bit prompt returns
+
+The default `--reference bf16` keeps the distributed test's BF16 check and tolerance. For a new EP8 prompt check, add `--reference route-i8` to the layer command or its `--petit-args` string on **both** sides. For example, the argument string for the six-destination prompt pair above is
+
+```bash
+set -euo pipefail
+args="--profile dsv41_flash_r32 --active-ranks 8 --capacity 32768 --layers 4 --weights random --seed 0"
+args+=" --shared-expert fork --router-standin --exact-io --warmup 10 --iters 50 --reps 3"
+args+=" --mode eager --routing dest6 --reference route-i8"
+```
+
+Use the runner's `--petit-tokens 26934,32768` for that example. Keep the 468-row control separate on the default reference. The choice never changes dispatch. It requires eight active ranks, `dsv41_flash` or `dsv41_flash_r32`, Petit's own tiles, and a layer run without `--post` or a plan switch. Before timing, every requested count must pass both the workspace's round capability check and the launch module's local 8-bit selection, including any environment overrides.
+
+The sparse check calls TokenSpeed's `_route_reference` before reduction, multiplies by the actual FP32 route weights, rounds each route to BF16, then calls Petit's `RouteI8CombineReference`. This checks the returned BF16 output with zero absolute and relative tolerance. The JSON records `args.reference`, the codec source and tolerance under `tokenspeed.test.route_i8`, and the original BF16 errors under `bf16_diagnostic` in each sparse check. The selected reference, finiteness, replay and fork checks still decide success. Exact I/O remains an independent comparison.
+
+All three refreshes use sparse weights, including runs with `--weights random`. Only `--weights test` and `--weights same` also have a numerical reference for the timed inputs. With random weights, `timed_inputs_check` stays null. Keep the separate protocol tests and exact I/O checks. Historical JSON retains its original verdict.
+
+For a CPU check, use a compatible TokenSpeed tree with the distributed test and 8-bit helpers, the toolkit checkout and a private writable cache. No rendezvous or layer launch is needed.
+
+```bash
+set -euo pipefail
+: "${TK:?}" "${T:?}" "${XDG_CACHE_HOME:?}"
+export TS_SRC="$T" TS_KERNEL_TEST="$T/tokenspeed-kernel/test" CPU_TESTS_PLATFORM_STANDIN=1
+export PYTHONPATH="$TK/tokenspeed/cpu-tests:$T/tokenspeed-kernel/python:$T/tokenspeed-kernel-amd/python:$T/python"
+export PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
+"$TK/board/no-gpu/no-gpu-run" -- python3 -m pytest -q -s -p no:cacheprovider \
+    "$TK/tokenspeed/petit-layer/test_petit_layer.py" -k 'route_i8_reference or compare_exact_checks_all_ranks'
+```
