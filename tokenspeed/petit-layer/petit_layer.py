@@ -16,7 +16,8 @@ timed and checked on the layer) are described in --help and in README.md.
 Analysis modes (no GPU):
   petit_layer.py --route-summary --profile dsv41_flash_r32 --tokens T,... --routing dest1|dest4|dest6|counts
                  EP8 physical route counts on CPU with the timed draw and optional placement (no --out)
-  petit_layer.py --compare-exact OFF.json ON.json    compare --exact-io records, separately from the reference
+  petit_layer.py --compare-exact OFF.json ON.json [--switch TOKENSPEED_PETIT_READY_TILES]
+                 compare --exact-io records (input sharing by default, ready tiles also requires passing references)
   petit_layer.py --rows ROWS.csv OUT.json [OUT.json ...]   one CSV row per repetition of each result
   petit_layer.py --summary OUT.json [OUT.json ...]         markdown table of each JSON
   petit_layer.py --fit ROWS.csv [...] --fit-layers N [--fit-chunks C,C,...] [--fit-cap 1024] [--where NAME=VALUE]
@@ -106,6 +107,9 @@ ROW_FIELDS = ("profile", "routing", "seed", "mode", "tokens_per_gpu", "active_ra
 # Environment switches of TokenSpeed's Petit path (TOKENSPEED_PETIT_*), recorded per run so one
 # commit's switch-off and switch-on runs stay apart in --rows / range_compare keys.
 SWITCH_PREFIX = "TOKENSPEED_PETIT_"
+SHARE_INPUT = SWITCH_PREFIX + "SHARE_INPUT"
+READY_TILES = SWITCH_PREFIX + "READY_TILES"
+EXACT_SWITCHES = (SHARE_INPUT, READY_TILES)
 
 
 def petit_switches(environ=None) -> dict:
@@ -201,20 +205,78 @@ def shared_out_digest(result: dict) -> str:
     return hashlib.sha256(" ".join(digests).encode()).hexdigest()
 
 
-def compare_exact(off: dict, on: dict) -> None:
-    """Check every rank's timed inputs and both outputs. Keep the separate reference verdict intact."""
-    key = "TOKENSPEED_PETIT_SHARE_INPUT"
+def check_ready_record(record: dict) -> dict:
+    """Require a successful placed run and return its plan without process-local function addresses."""
+    args, profile, ts = record["args"], record["profile"], record["tokenspeed"]
+    if record["petit_switches"].get(SHARE_INPUT) != "0":
+        raise ValueError(f"need {SHARE_INPUT}=0 for ready tiles")
+    if not (record["tool"]["petit_layer.py"] and record["tool"]["dist_timing.py"] and record["runtime"]
+            and ts["commit"] and ts["dirty_paths"] == 0 and ts["test"]["sha256"] and ts["test"]["tolerance"]
+            and record["petit_capacity"] == args["capacity"]):
+        raise ValueError("missing or invalid ready tiles provenance")
+    inputs = record["routing_inputs"]
+    if not (profile["name"] == args["profile"] == "dsv41_flash_r32" and profile["experts"] == inputs["slots"] == 416
+            and args["routing"] == "counts" and inputs["counts"] and inputs["placement"].get(args["placement"])
+            and args["shared_expert"] == "fork" and args["weights"] in ("test", "same")):
+        raise ValueError("need placed EP8 sparse weights and shared fork for ready tiles")
+    if args["mode"] == "eager":
+        codec = ts["test"].get("route_i8") or {}
+        if args["reference"] != "route-i8" or not codec.get("sha256") or codec.get("tolerance") != ROUTE_I8_TOLERANCE:
+            raise ValueError("need exact route-i8 prompt reference")
+    elif args["mode"] != "graph" or args["reference"] != "bf16" or "route_i8" in ts["test"]:
+        raise ValueError("need BF16 graph decode reference")
+    if record["all_pass"] is not True or [r["tokens_per_gpu"] for r in record["results"]] != args["tokens"]:
+        raise ValueError("failed or incomplete ready tiles run")
+    for r in record["results"]:
+        if (r["pass"] is not True or r["graph_equals_eager"] is not True or r["active_ranks"] != 8
+                or r["counts"] != [r["tokens_per_gpu"]] * 8):
+            raise ValueError(f"rows={r['tokens_per_gpu']}: failed or incomplete EP8 check")
+    return {k: re.sub(r" at 0x[0-9a-f]+>$", ">", v) if isinstance(v, str) and v.startswith("<function ") else v
+            for k, v in profile["plan"].items()}
+
+
+def check_exact_rank(verdict, args, rows, ready, where):
+    check = verdict["shared_expert_check"]
+    if not all(check.get(k) is True for k in ("finite", "equals_one_stream", "graph_equals_eager")):
+        raise ValueError(f"{where}: fork check failed")
+    steps = verdict["check_steps"]
+    if len(steps) != 3 or not all(s.get("out_sha256") for s in steps):
+        raise ValueError(f"{where}: missing reference replay")
+    timed = verdict["timed_inputs_check"]
+    if ready and (not timed or [s.get("step") for s in steps] != [0, 1, 2]):
+        raise ValueError(f"{where}: missing reference check")
+    if timed:
+        steps = [*steps, timed]
+    if not all(s.get("finite") is True and s.get("graph_equals_eager") is True for s in steps):
+        raise ValueError(f"{where}: reference replay failed")
+    if ready:
+        i8 = args["reference"] == "route-i8"
+        if not all(s.get("reference_pass") is True and s["reference_error"] is None
+                   and bool(s.get("bf16_diagnostic")) == i8 and (not i8 or s["max_abs_err"] == 0) for s in steps):
+            raise ValueError(f"{where}: precision-matched reference failed")
+        if check["mode"] != "fork" or check["layers"] != args["layers"] or check["rows"] != rows:
+            raise ValueError(f"{where}: different fork geometry")
+
+
+def compare_exact(off: dict, on: dict, switch: str = SHARE_INPUT) -> None:
+    """Check each rank's timed inputs and both outputs. Sharing retains diagnostic reference failures."""
+    if switch not in EXACT_SWITCHES:
+        raise ValueError(f"unsupported exact switch: {switch}")
+    ready = switch == READY_TILES
     for record, value in ((off, "0"), (on, "1")):
-        if record["petit_switches"].get(key) != value or not record["args"].get("exact_io"):
-            raise ValueError(f"need --exact-io with {key}={value}")
+        if record.get("petit_switches", {}).get(switch) != value or record["args"].get("exact_io") is not True:
+            raise ValueError(f"need --exact-io with {switch}={value}")
         rows = {r["tokens_per_gpu"] for r in record["results"]}
         if record["world_size"] != 8 or not rows or rows != set(record["args"]["tokens"]):
             raise ValueError("expected EP8 results for every token count")
-    for field, ignore in (("args", "out"), ("petit_switches", key), ("profile", "plan")):
+    if ready and check_ready_record(off) != check_ready_record(on):
+        raise ValueError("different profile plan")
+    for field, ignore in (("args", "out"), ("petit_switches", switch), ("profile", "plan")):
         left, right = ({k: v for k, v in r[field].items() if k != ignore} for r in (off, on))
         if left != right:
             raise ValueError(f"different {field}")
-    for field in ("tool", "tokenspeed", "routing_inputs"):
+    fields = ("tool", "tokenspeed", "routing_inputs")
+    for field in fields + (("runtime", "petit_capacity") if ready else ()):
         if off.get(field) != on.get(field):
             raise ValueError(f"different {field}")
     for left, right in zip(off["results"], on["results"], strict=True):
@@ -225,17 +287,10 @@ def compare_exact(off: dict, on: dict) -> None:
             raise ValueError("missing rank")
         for rank, (a, b) in enumerate(zip(left["per_rank"], right["per_rank"])):
             where = f"rows={left['tokens_per_gpu']} rank={rank}"
+            if ready and a["launched"] != b["launched"]:
+                raise ValueError(f"{where}: different launch")
             for v in (a, b):
-                check = v["shared_expert_check"]
-                if not (check["finite"] and check["equals_one_stream"] and check["graph_equals_eager"]):
-                    raise ValueError(f"{where}: fork check failed")
-                steps = v["check_steps"]
-                if len(steps) != 3 or not all(s.get("out_sha256") for s in steps):
-                    raise ValueError(f"{where}: missing reference replay")
-                if v["timed_inputs_check"]:
-                    steps = [*steps, v["timed_inputs_check"]]
-                if not all(s["finite"] and s["graph_equals_eager"] for s in steps):
-                    raise ValueError(f"{where}: reference replay failed")
+                check_exact_rank(v, off["args"], left["tokens_per_gpu"], ready, where)
             for field in ("input_sha256", "routed_sha256", "out_sha256", "preshuffle_mode"):
                 x, y = (v["shared_expert_check"].get(field) for v in (a, b))
                 if not x or x != y:
@@ -632,6 +687,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--exact-io", action="store_true",
                     help="check the fork's timed inputs, routed and added output bytes outside timing, "
                          "for --compare-exact (EP8 dsv41_flash_r32, --shared-expert fork)")
+    ap.add_argument("--check-only", action="store_true",
+                    help="run --exact-io checks including capture and replay without timing repetitions "
+                         "or stage marks (even when the runner adds --stages)")
+    ap.add_argument("--unmarked-only", action="store_true",
+                    help="time only the original whole call even when the runner adds --stages")
     ap.add_argument("--skew", type=float, default=0.5, help="exponent S of --routing skew")
     ap.add_argument("--counts", nargs="+", default=None,
                     help="with --routing counts: TokenSpeed expert load records (*.expert-load.pt of the "
@@ -736,6 +796,10 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "the interpreter's teardown is still skipped")
     ap.add_argument("--out", help="output JSON (written by rank 0)")
     a = ap.parse_args(argv)
+    if a.check_only and (not a.exact_io or a.hops or a.weights == "random"):
+        ap.error("--check-only needs --exact-io with a timed-input reference and no --hops")
+    if a.check_only or a.unmarked_only:
+        a.stages = False
     if a.hops and (a.mode != "graph" or a.candidates is not None):
         ap.error("--hops needs --mode graph and no --candidates")
     if a.capacity < 1 or a.capacity % 32:
@@ -1143,6 +1207,40 @@ def route_i8_combine(mod, config, tokens):
         if not config.round_capable(count) or not launch.MegaMoEPromptRouteI8(solution, count):
             raise ValueError(f"--reference route-i8: Petit does not return 8-bit routes at {count} rows")
     return mod._route_output_module().RouteI8CombineReference
+
+
+def check_ready_dispatch(mod, config, args, switches):
+    """Verify the EP8 screen uses the served return path before either checks or timing."""
+    if switches[READY_TILES] not in ("0", "1") or switches.get(SHARE_INPUT) != "0":
+        raise ValueError(f"need {READY_TILES}=0 or 1 with {SHARE_INPUT}=0")
+    if (args.weights == "random" or not args.placement or args.candidates or args.stage2_tile != "petit"
+            or (args.mode, args.reference) not in (("eager", "route-i8"), ("graph", "bf16"))):
+        raise ValueError("ready tiles require placed sparse eager route-i8 or graph bf16 with native tiles")
+    launch = mod._petit_launch_module()
+    for count in args.tokens:
+        solution = config._solution_id_for_tokens(count)
+        if launch.MegaMoEShareInput(solution):
+            raise ValueError(f"input sharing active at {count} rows")
+        # route_i8_combine checks the prompt selector and round capability.
+        if args.mode == "graph" and (launch.MegaMoEStage2Tile(solution, count) != "fused"
+                                    or launch.MegaMoEPromptRouteI8(solution, count)):
+            raise ValueError(f"need fused BF16 decode at {count} rows")
+
+
+def timing_modes(args):
+    if args.check_only:
+        return ()
+    return ("eager", "graph") if args.mode == "both" else (args.mode,)
+
+
+def layer_checks(verdicts):
+    """Return all sparse checks and the combined verdict across ranks and forked outputs."""
+    checks = [s for v in verdicts for s in v["check_steps"] + ([v["timed_inputs_check"]]
+                                                              if v["timed_inputs_check"] else [])]
+    ok = all(s["reference_pass"] and s["graph_equals_eager"] and s["finite"] for s in checks)
+    ok = ok and all(c["equals_one_stream"] and c["finite"] and c.get("graph_equals_eager", True)
+                    for v in verdicts if (c := v.get("shared_expert_check")))
+    return checks, ok
 
 
 def reference_errors(actual, expected, tol):
@@ -2543,12 +2641,14 @@ def read_rows(paths: list[str], where: list[str]) -> list[dict]:
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if argv and argv[0] == "--compare-exact":
-        if len(argv) != 3:
-            raise SystemExit("usage: petit_layer.py --compare-exact OFF.json ON.json")
-        off, on = (json.loads(Path(path).read_text()) for path in argv[1:])
+        ap = argparse.ArgumentParser(allow_abbrev=False)
+        ap.add_argument("--compare-exact", nargs=2, metavar=("OFF.json", "ON.json"), required=True)
+        ap.add_argument("--switch", choices=EXACT_SWITCHES, default=SHARE_INPUT)
+        args = ap.parse_args(argv)
         try:
-            compare_exact(off, on)
-        except ValueError as error:
+            off, on = (json.loads(Path(path).read_text()) for path in args.compare_exact)
+            compare_exact(off, on, args.switch)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             raise SystemExit(f"--compare-exact: {error}")
         for r in off["results"]:
             print(f"rows={r['tokens_per_gpu']} exact_io=True off_pass={r['pass']} on_pass={r['pass']} "
@@ -2698,8 +2798,8 @@ def main(argv=None) -> int:
     profile = mod._PROFILES[a.profile]
     if ws not in profile.world_sizes:
         raise SystemExit(f"{a.profile} is registered for EP{profile.world_sizes}, not {ws}")
-    if a.reference == "route-i8" and ws != 8:
-        raise SystemExit("--reference route-i8 needs EP8")
+    if (a.reference == "route-i8" or a.exact_io) and ws != 8:
+        raise SystemExit("--reference route-i8 and --exact-io need EP8")
     tol = test_info["tolerance"]
     layer = mod._TestMoeLayer(profile, ws, device)
     mod._weights(layer, profile, rank, ws)
@@ -2734,14 +2834,18 @@ def main(argv=None) -> int:
                          "TokenSpeed reads neither plan['persistent_max_num_tokens_per_gpu'] nor "
                          "plan['gluon_petit_max_tokens_per_rank']")
     combine = None
-    if a.reference == "route-i8":
+    ready = a.exact_io and READY_TILES in os.environ
+    if a.reference == "route-i8" or ready:
         config = mod.petit._get_workspace(device, layer._moe_backend_state.profile).config
+        if ready:
+            check_ready_dispatch(mod, config, a, petit_switches())
+    if a.reference == "route-i8":
         combine = route_i8_combine(mod, config, a.tokens)
         codec = Path(inspect.getfile(combine)).resolve()
         test_info["route_i8"] = {"path": str(codec.relative_to(ts_src)), "sha256": dist_timing.file_sha256(codec),
                                  "tolerance": ROUTE_I8_TOLERANCE}
     cache_dir = os.environ.get("TRITON_CACHE_DIR")
-    modes = ("eager", "graph") if a.mode == "both" else (a.mode,)
+    modes = timing_modes(a)
     results = []
 
     active = ws if a.active_ranks is None else min(a.active_ranks, ws)
@@ -2972,6 +3076,22 @@ def main(argv=None) -> int:
         timing = {name: {} for name in names}
         stage_timing = {name: {} for name in names}
 
+        def gather_checks(mine):
+            verdicts = [None] * ws
+            dist.all_gather_object(verdicts, {"check_steps": mine["steps"], "timed_inputs_check": mine["timed_check"],
+                                              "first_call": mine["first"], "launched": mine["launched"],
+                                              **({"shared_expert_check": mine["shared_check"]}
+                                                 if mine["shared_check"] else {})})
+            checks, ok = layer_checks(verdicts)
+            return verdicts, checks, ok
+
+        # Every rank must make the same decision before the first timed collective.
+        preflight = None
+        if ready and modes:
+            preflight = gather_checks(per[names[0]])
+            if not preflight[2]:
+                raise RuntimeError(f"rows={tokens}: ready tiles check failed before timing")
+
         def stage_block(name, mode):
             """iters calls with timing points: per call (mean over layers) this rank's STAGES in ms."""
             out = []
@@ -3068,17 +3188,7 @@ def main(argv=None) -> int:
         Forcing.candidate = None
         for name in names:
             mine = per[name]
-            verdicts = [None] * ws
-            dist.all_gather_object(verdicts, {"check_steps": mine["steps"], "timed_inputs_check": mine["timed_check"],
-                                              "first_call": mine["first"], "launched": mine["launched"],
-                                              **({"shared_expert_check": mine["shared_check"]}
-                                                 if mine["shared_check"] else {})})
-            checks = [s for v in verdicts for s in v["check_steps"] + ([v["timed_inputs_check"]]
-                                                                      if v["timed_inputs_check"] else [])]
-            ok = all(s["reference_pass"] and s["graph_equals_eager"] and s["finite"] for s in checks)
-            # --shared-expert: every rank's routed + shared rows equal one stream's, and are finite
-            ok = ok and all(c["equals_one_stream"] and c["finite"] and c.get("graph_equals_eager", True)
-                            for v in verdicts if (c := v.get("shared_expert_check")))
+            verdicts, checks, ok = preflight or gather_checks(mine)
             results.append({
                 "tokens_per_gpu": tokens, "active_ranks": active, "counts": counts,
                 "num_tokens_global": sum(counts), "candidate": name or "petit",

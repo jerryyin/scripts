@@ -413,5 +413,32 @@ export TS_SRC="$T" TS_KERNEL_TEST="$T/tokenspeed-kernel/test" CPU_TESTS_PLATFORM
 export PYTHONPATH="$TK/tokenspeed/cpu-tests:$T/tokenspeed-kernel/python:$T/tokenspeed-kernel-amd/python:$T/python"
 export PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 "$TK/board/no-gpu/no-gpu-run" -- python3 -m pytest -q -s -p no:cacheprovider \
-    "$TK/tokenspeed/petit-layer/test_petit_layer.py" -k 'route_i8_reference or compare_exact_checks_all_ranks'
+    "$TK/tokenspeed/petit-layer/test_petit_layer.py" -k 'route_i8_reference or compare_exact or test_ready'
 ```
+
+## Check ready tiles before timing
+
+The two-file `--compare-exact OFF.json ON.json` still compares input sharing, including matching failures of the independent reference. Add `--switch TOKENSPEED_PETIT_READY_TILES` for the stricter scheduling comparison. Force `TOKENSPEED_PETIT_READY_TILES=0` on the first side and `=1` on the second, with `TOKENSPEED_PETIT_SHARE_INPUT=0` explicitly set on both. Confirm the switch actually runs with the target tree's distributed prompt, decode and movement tests first. A digest match cannot show that a scheduler ran.
+
+Use the same placed EP8 runner and eight input records as above. Run the following cases in order, each with its own check and timing directories. Use the same settings for each pair and both phases.
+
+| Rows per rank | Mode | Count kind | Reference |
+|---|---|---|---|
+| 32768 | eager | all | route-i8 |
+| 26934 | eager | all | route-i8 |
+| 426,468,486,510,522,558,594,636 | graph | decode | bf16 |
+
+For example, for the first case use `--petit-tokens 32768`, `--petit-layers 9`, `--petit-placement "$PLAN"` and the following `--petit-args` value. Keep the runner's other settings and admission checks. Pass both switch assignments together as each config's ENV argument.
+
+```bash
+set -euo pipefail
+args="--profile dsv41_flash_r32 --active-ranks 8 --capacity 32768 --layers 4 --weights same --seed 0"
+args+=" --shared-expert fork --router-standin --exact-io --warmup 10 --iters 50 --reps 3"
+args+=" --routing counts --replica-dispatch hash --unmarked-only --mode eager --count-kind all --reference route-i8"
+off="TOKENSPEED_PETIT_READY_TILES=0 TOKENSPEED_PETIT_SHARE_INPUT=0"
+on="TOKENSPEED_PETIT_READY_TILES=1 TOKENSPEED_PETIT_SHARE_INPUT=0"
+```
+
+1. Run the pair with `--petit off "$T" "$off" --petit on "$T" "$on"` and `--petit-args "$args --check-only"`. This runs the usual eager, capture, replay, one-stream and numerical checks. It skips repetition warmups, timings and stage marks even if the runner adds `--stages`. The first-call compilation diagnostic remains. Each result has empty `timing_ms` and contributes no CSV rows.
+2. Require both commands and windows to pass. With `D` set to that pair's output directory, run `python3 "$PL" --compare-exact "$D"/petit-rep1/L9-{off,on}.json --switch TOKENSPEED_PETIT_READY_TILES`. Stop on failure. This checks the clean source, tool, runtime, placement and routing records, every requested size, every rank's three refreshes and timed-input reference, replay, input, routed output and sum through the fork's final add. A failing BF16 diagnostic is allowed only under the exact weighted 8-bit reference.
+3. Run the pair in a fresh directory with `--petit-args "$args"`. Each side checks the actual return selectors and gathers all ranks' verdicts before timing. `--unmarked-only` suppresses the runner's extra marked passes. Repeat the window and exact comparisons on this pair before reading `--rows`. The comparator compares the two files of one phase. The caller controls the sequence and must keep the two phases' settings identical except for `--check-only` and output paths.
