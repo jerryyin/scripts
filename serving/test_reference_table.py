@@ -1391,19 +1391,18 @@ NEEDS_TOOLKIT_REJUDGE = unittest.skipUnless(
 @NEEDS_REJUDGE
 @NEEDS_TOOLKIT_REJUDGE
 class ToolkitAdmissionFrom(unittest.TestCase):
-    """--admission-from a toolkit tree re-judges through its serving/gpu_admission.py port: on kept fixtures
-    without an importing own process (the port's drm-vram-importer pass does not apply) every verdict equals
-    amd-tracking's, and the record names the toolkit tool and commit."""
+    """The toolkit and amd-tracking agree on these sampled windows. Without samples only the toolkit
+    treats the server's process set and memory across a gap as optional records (SAMPLER_GAP_RULE)."""
 
     position = PositionEndToEnd.position
-    SAME = ("admissible", "source", "stored_verdict_sha256", "window_stored_admissible", "window_admissible",
+    SAME = ("source", "stored_verdict_sha256", "window_stored_admissible", "window_admissible",
             "gaps", "gaps_tolerated", "gap_rule_failed", "point_admissible", "point_basis")
 
-    def test_port_verdicts_equal_amd_tracking_and_record_the_toolkit(self):
+    def test_port_verdicts_with_and_without_samples_record_the_toolkit(self):
         with scratch() as root:
             points = []
             for name, gaps, keep in (("clean", {}, True), ("kept-samples", {1000: 4.189}, True),
-                                     ("no-samples", {1000: 4.189}, False)):
+                                     ("long-gap", {1000: 30.5}, True), ("no-samples", {1000: 4.189}, False)):
                 points.append(kept_point(root, 3600, name=name))
                 admission_files(points[-1], gaps, keep_samples=keep)
             amd, amd_md = self.position(root, points, "--min-repetitions", "1", "--admission-from", str(AMD_TREE))
@@ -1416,23 +1415,36 @@ class ToolkitAdmissionFrom(unittest.TestCase):
                               "sha256": hashlib.sha256(tool.read_bytes()).hexdigest(), "owner": "toolkit",
                               "relative": "serving/gpu_admission.py"})
             self.assertNotIn("owner", amd["rule"]["admission_from"])
-            verdicts = {}
-            for doc in (amd, port):
-                verdicts[id(doc)] = {Path(r["dir"]).name: (r["admissible"], {k: r["admission_rejudged"].get(k)
-                                                                              for k in self.SAME if k != "admissible"})
-                                     for r in doc["repetitions"]}
-            self.assertEqual(verdicts[id(port)], verdicts[id(amd)])
-            self.assertEqual({k: v[0] for k, v in verdicts[id(port)].items()},
-                             {"clean": True, "kept-samples": True, "no-samples": False})
-            for a, t in zip(amd["repetitions"], port["repetitions"]):
-                self.assertEqual(a["admission_rejudged"]["amd_tracking_commit"], amd_commit)
-                self.assertEqual(t["admission_rejudged"]["toolkit_commit"], commit)
-                self.assertNotIn("amd_tracking_commit", t["admission_rejudged"])
-                self.assertEqual([x.replace(f"gpu_admission.py at {amd_commit}", "JUDGE") for x in a["reasons"]],
-                                 [x.replace(f"toolkit serving/gpu_admission.py at {commit}", "JUDGE")
-                                  for x in t["reasons"]])
-            (reason,) = port["repetitions"][2]["reasons"]
+
+            def repetitions(doc):
+                return {Path(r["dir"]).name: r for r in doc["repetitions"]}
+
+            original, toolkit = repetitions(amd), repetitions(port)
+            self.assertEqual({k: v["admissible"] for k, v in original.items()},
+                             {"clean": True, "kept-samples": True, "long-gap": False, "no-samples": False})
+            self.assertEqual({k: v["admissible"] for k, v in toolkit.items()},
+                             {"clean": True, "kept-samples": True, "long-gap": False, "no-samples": True})
+            for name, t in toolkit.items():
+                a = original[name]
+                old, new = a["admission_rejudged"], t["admission_rejudged"]
+                self.assertEqual(old["amd_tracking_commit"], amd_commit)
+                self.assertEqual(new["toolkit_commit"], commit)
+                self.assertNotIn("amd_tracking_commit", new)
+                expected = {k: old.get(k) for k in self.SAME}
+                if name == "no-samples":
+                    self.assertEqual(old["gap_rule_failed"], ["process_set_across_gaps", "own_memory_across_gaps"])
+                    self.assertEqual((old["window_admissible"], old["gaps_tolerated"], old["point_admissible"]),
+                                     (False, False, False))
+                    expected.update(window_admissible=True, gaps_tolerated=True, gap_rule_failed=[], point_admissible=True)
+                    self.assertEqual(t["reasons"], [])
+                else:
+                    self.assertEqual([x.replace(f"gpu_admission.py at {amd_commit}", "JUDGE") for x in a["reasons"]],
+                                     [x.replace(f"toolkit serving/gpu_admission.py at {commit}", "JUDGE")
+                                      for x in t["reasons"]])
+                self.assertEqual({k: new.get(k) for k in expected}, expected)
+            (reason,) = toolkit["long-gap"]["reasons"]
             self.assertIn(f"toolkit serving/gpu_admission.py at {commit})", reason)
+            self.assertIn("| t1000 4.189 s (tolerated) |", port_md)
             self.assertIn(f"by {tool} at toolkit {commit} (sha256 ", port_md)
             self.assertIn("| 2025-11-28T08:08:23.689000Z 4.189 s (tolerated) |", port_md)
             self.assertIn(f"at amd-tracking {amd_commit}", amd_md)
