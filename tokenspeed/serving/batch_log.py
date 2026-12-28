@@ -5920,12 +5920,17 @@ def _solve_lin(a, b):
     return [m[i][n] / m[i][i] for i in range(n)]
 
 
+def _normal_equations(cols, ys):
+    """Return XᵀX and Xᵀy for the columns of X, including the intercept."""
+    return ([[sum(u * v for u, v in zip(left, right)) for right in cols] for left in cols],
+            [sum(u * y for u, y in zip(col, ys)) for col in cols])
+
+
 def nnls3(xs, ys):
     """min sum (y - F - a x1 - b x2)^2 with F, a, b >= 0, exact over the 7 subsets of (1, x1, x2) (the active sets of
     vLLM's _Cost3D); returns {F, a, b, n, rms}."""
     cols = [[1.0] * len(xs), [x[0] for x in xs], [x[1] for x in xs]]
-    g = [[sum(u * v for u, v in zip(cols[i], cols[j])) for j in range(3)] for i in range(3)]
-    gy = [sum(u * y for u, y in zip(cols[i], ys)) for i in range(3)]
+    g, gy = _normal_equations(cols, ys)
     best = None
     for mask in range(1, 8):
         idx = [i for i in range(3) if mask >> i & 1]
@@ -5951,8 +5956,7 @@ def fit2(x1s, x2s, ys):
     if n < 3:
         return {"a": None, "b1": None, "b2": None, "n": n, "rms": None, "r2": None}
     cols = [[1.0] * n, [float(x) for x in x1s], [float(x) for x in x2s]]
-    sol = _solve_lin([[sum(u * v for u, v in zip(cols[i], cols[j])) for j in range(3)] for i in range(3)],
-                     [sum(u * y for u, y in zip(cols[i], ys)) for i in range(3)])
+    sol = _solve_lin(*_normal_equations(cols, ys))
     if sol is None:
         return {"a": None, "b1": None, "b2": None, "n": n, "rms": None, "r2": None}
     res = [y - sol[0] - sol[1] * u - sol[2] * v for u, v, y in zip(cols[1], cols[2], ys)]
@@ -5971,8 +5975,7 @@ def fit3(x1s, x2s, x3s, ys):
     if n < 4:
         return none
     cols = [[1.0] * n] + [[float(x) for x in xs] for xs in (x1s, x2s, x3s)]
-    sol = _solve_lin([[sum(u * v for u, v in zip(cols[i], cols[j])) for j in range(4)] for i in range(4)],
-                     [sum(u * y for u, y in zip(cols[i], ys)) for i in range(4)])
+    sol = _solve_lin(*_normal_equations(cols, ys))
     if sol is None:
         return none
     res = [y - sum(sol[j] * cols[j][i] for j in range(4)) for i, y in enumerate(ys)]
