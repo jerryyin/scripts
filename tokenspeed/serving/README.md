@@ -26,6 +26,8 @@ recipes in `apps/inference_engine_benchmark/recipes/`, `skills/inference_engine/
 
 ### `batch_log.py`
 
+`batch_log.py pool-audit LOG --steps JSON --aiperf PROFILE_EXPORT --window START,END --forced K --counter A [--peer-tol-ms 20]` writes a JSON check of a step book. Give the scheduled profile before drain, configured synthetic length and measured counter length. Use the same log and export as `itl-budget --timeline --carried-view` (TokenSpeed, scheduled window) or `vllm-steps --dp-steps --window-from-aiperf --acceptance` (vLLM, client span). Both kinds need a busiest-rank fit. It compares both windows at fixed rates, separates the fit cut from covariance with rows, and replays consecutive passes from the boundary nearest first token, for ceil((output − 1) / K) passes or the received chunk count after first. The replay assumes one stream chunk per step and skips incomplete spans. It does not read decode duration to choose the number of passes.
+
 Parses `Prefill`/`Mix`/`Decode batch.` lines and `Finish!` lines: `Finish! RequestStats(...)`, or, in
 builds that log only the request's mean accepted tokens per verify step (TokenSpeed
 `1be88db0a7b020d1cc45241eb02935c03d692335`), `Finish! Accept_num_tokens_avg: X`, read as a Finish
