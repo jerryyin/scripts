@@ -1926,6 +1926,61 @@ def test_rope_site_query_rope_is_attention_in_every_state_machine_map(name):
         "sparse MLA", "q proj + rope"] + ["aux: compressor + indexer chain"] * 3
 
 
+# The same kept rank trace as ROPE_SITE_FIXTURE (r2-trace-c1024-a1-ts-ktrace's 2768466_kernel_trace.csv.gz, SHA-256
+# 02edb6b741fd696b7ea8ca46f73d77d1efafb071aa92d72fe15eff7a5a5ead83), cut to its header and data lines (1-based after the
+# header, the file's dispatch order) 665839-665917 and 667024, verbatim: one decode-only round of trace window 2 (the
+# first whose router GEMM is main's Gluon a16w16 GEMM) from its opening (fused_decode_input_prep_kernel) through the
+# prep, target layer 0 and layer 1's MoE to layer 2's pre-attention seam, and the next round's opening launch. Each kept
+# launch has the component, layer and part it has in the uncut round, with either map.
+ROUTER_GEMM_RECORDER_FIXTURE = os.path.join(HERE, "fixtures", "router-gemm-recorder", "2768466_kernel_trace.csv")
+
+
+def test_ts_dp8ep8_router_gluon_gemm_and_expert_load_recorder_are_router():
+    """parts-ts-dp8ep8.json on a traced decode-only round of main (r3-dk): main's Gluon router GEMM
+    (gluon_mm_a16w16_medium_gfx950, dsv4_linear_fp32 at the rows where it does not take hipBLASLt) between the pre-FFN
+    seam (gluon_mega_mhc_gfx950, with _iris_mxfp8_row_gather_kernel between in layer 0) and the router's top-k, and live
+    placement's expert-load recorder (_record_expert_load_kernel, after the replica choice), are router, where the layer
+    state machine alone booked them by position to the indexer chain (indexer+topk); vLLM's one launch for both,
+    _eplb_place_experts_kernel, is router in parts-vllm-dep8-ee51a202.json. Only those four launches (two layers) change
+    part, and no kernel is "other". The a16w16 GEMM elsewhere (an attention output projection's, the DSpark draft's)
+    keeps its part: the rule needs the seam-to-top-k stretch and a component other than the draft's."""
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    new = [r for r in spec["parts"]
+           if r.get("kernel") in ("^gluon_mm_a16w16_medium_gfx950$", "^_record_expert_load_kernel$")]
+    assert [(r["part"], r["kernel"], bool(r.get("between"))) for r in new] == [
+        ("router", "^gluon_mm_a16w16_medium_gfx950$", True), ("router", "^_record_expert_load_kernel$", False)]
+    before = dict(spec, parts=[r for r in spec["parts"] if r not in new])
+    rows, old = (_fixture_step(ROUTER_GEMM_RECORDER_FIXTURE, s, "decode-only") for s in (spec, before))
+    assert [r["kernel"] for r in rows] == [r["kernel"] for r in old] and len(rows) == 79
+    moved = [i for i, (r, o) in enumerate(zip(rows, old)) if r["part"] != o["part"]]
+    assert [rows[i]["kernel"] for i in moved] == ["gluon_mm_a16w16_medium_gfx950", "_record_expert_load_kernel"] * 2
+    assert {old[i]["part"] for i in moved} == {"indexer+topk"} and {rows[i]["part"] for i in moved} == {"router"}
+    assert {rows[i]["component"] for i in moved} == {"aux: compressor + indexer chain"}
+    assert [rows[i]["layer"] for i in moved] == [0, 0, 1, 1]
+    for i in moved[0::2]:  # the GEMM: right before the top-k, after the pre-FFN seam
+        seam = max(j for j in range(i) if rows[j]["kernel"].startswith("gluon_mega_mhc"))
+        assert "sqrt_softplus_topk" in rows[i + 1]["kernel"] and rows[seam]["component"] == "mHC seam pre-FFN"
+        assert set(rows[j]["kernel"] for j in range(seam + 1, i)) <= {"_iris_mxfp8_row_gather_kernel"}
+    for i in moved[1::2]:  # the recorder: after the replica choice, before Petit's dispatch
+        assert (rows[i - 1]["kernel"], rows[i + 1]["kernel"]) == ("_dispatch_topk_ids_hashed_kernel",
+                                                                 "_zero_padded_moe_rows_kernel")
+    assert "other" not in {r["part"] for r in rows}
+    gain = {p: sum(r["dur_us"] for r in rows if r["part"] == p) - sum(r["dur_us"] for r in old if r["part"] == p)
+            for p in ("router", "indexer+topk")}
+    assert gain["router"] == pytest.approx(17.24 + 5.2 + 14.241 + 5.52) and gain["router"] == pytest.approx(-gain["indexer+topk"])
+    # the GEMM outside the seam-to-top-k stretch or in the draft keeps its part
+    rules, default, _ = kc.load_parts(spec)
+    layer = [{"kernel": k, "component": c} for k, c in (
+        ("gluon_mega_mhc_gfx950", "mHC seam pre-FFN"), ("gluon_mm_a16w16_medium_gfx950", "aux: compressor + indexer chain"),
+        ("gluon_sqrt_softplus_topk_gfx950", "router / top-k"),
+        ("gluon_mm_a16w16_medium_gfx950", "aux: compressor + indexer chain"),
+        ("gluon_mega_mhc_gfx950", "DSpark draft (+tail)"), ("gluon_mm_a16w16_medium_gfx950", "DSpark draft (+tail)"),
+        ("gluon_sqrt_softplus_topk_gfx950", "DSpark draft (+tail)"),
+        ("_record_expert_load_kernel", "qkv_a (+q/kv norm)"))]
+    got = [r["part"] for r in kc.assign_parts([dict(r) for r in layer], rules, default)]
+    assert got == ["norms+elementwise", "router", "router", "indexer+topk"] + ["DSpark draft"] * 3 + ["router"]
+
+
 # r9-trace3's traced start (TokenSpeed b1c4ec8a with TOKENSPEED_DSV41_ROUTER_FUSED_REMAP=1 on set ALL: the router
 # top-k writes Petit's slots and the shared expert forks before the router, DP8EP8 Gluon Petit with
 # TOKENSPEED_PETIT_FUSED_COMBINE=2, AgentX C=1024): its kept rank trace 462922_kernel_trace.csv.gz (SHA-256
