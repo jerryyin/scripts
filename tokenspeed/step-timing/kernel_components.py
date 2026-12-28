@@ -7150,11 +7150,13 @@ def _merge_prep(records, prep_ms):
 
 def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=None, slack_ms=50.0, max_lag_ms=600.0,
                 groups=None, windows=None, rebook=(), sums=(), prep_ms=0.0, min_tokens=1.0, basis="kernel",
-                sum_part=None):
+                sum_part=None, decode_rows=False):
     """--step-bins: one side's data-parallel passes from its --step-records records (STEP_BINS_RULE). Returns
     (passes, info): each pass {window, start_ns, start_utc_epoch, ranks, tokens {rank: T}, rows {rank: decode rows},
     T, Tmax, tmax_rank, setter_rank, wall_ms, wall_spread_ms, log_ms, log_lag_ms, views {setter|mean|tmax: {row:
     ms}}}; info counts the passes dropped (too few ranks, no log round)."""
+    if decode_rows and (rounds is not None or prep_ms or any(r["joint_type"] != "decode-only" for r in records)):
+        raise ValueError("--bins-decode-rows needs decode-only records without a prompt log or prep merge")
     member = {p: g for g, ps in (groups or {}).items() for p in ps}
     agents = sorted({r["agent"] for r in records})
     amap = agent_ranks or {a: i for i, a in enumerate(agents)}
@@ -7199,6 +7201,11 @@ def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=Non
             else:
                 p["tokens"] = {amap[x["agent"]]: float((x["shape"] or {}).get("prefill_tokens") or 0.0) for x in c}
                 p["rows"] = {amap[x["agent"]]: float((x["shape"] or {}).get("decode_requests") or 0.0) for x in c}
+            if decode_rows:
+                if any((x["shape"] or {}).get("decode_requests") is None for x in c):
+                    info["missing_rows"] = info.get("missing_rows", 0) + 1
+                    continue
+                p["tokens"] = dict(p["rows"])
             per = {}
             for x in c:
                 g = defaultdict(float)
@@ -7348,6 +7355,11 @@ def step_bins_markdown(sb, top=40):
             for q, x in sorted(rows.items(), key=lambda kv: -(kv[1]["binned"] or 0.0)):
                 L.append(f"| {q} | {f(x['binned'])} | {f(x['binned_share'], 4)} | {f(x['fitted'])} | "
                          f"{f(x['fitted_share'], 4)} |")
+    if sb.get("decode_rows"):
+        missing = {lab: s.get("missing_rows", 0) for lab, s in sb["sides"].items()}
+        L = [f"Decode-only passes dropped for missing rows: {missing}", ""] + [
+            line.replace("token", "row").replace("Mix pass", "decode pass") if line.startswith(("##", "| side |")) else line
+            for line in L]
     return L
 
 
@@ -7739,6 +7751,9 @@ def main():
                     help="instead of a trace: two or more --step-records files (the first A) as data-parallel passes "
                          "binned by summed and largest-rank prompt tokens, A - B per part, fits and the served "
                          "distribution's excess (STEP_BINS_RULE)")
+    ap.add_argument("--bins-decode-rows", action="store_true",
+                    help="bin --step-records-types decode-only by decode_requests instead of prompt tokens, "
+                         "dropping passes with missing rank shapes. Give --bins-sum-edges and --bins-max-edges in rows")
     ap.add_argument("--bins-log", action="append", default=[], metavar="LABEL=SERVER_LOG",
                     help="--step-bins: the side's prompt tokens from this TokenSpeed server log's rounds")
     ap.add_argument("--bins-windows", action="append", default=[], metavar="LABEL=I,J,...",
@@ -7843,7 +7858,7 @@ def main():
             ps, info = step_passes(recs["records"], a.bins_tol_us, a.bins_ranks, rounds,
                                    parse_agent_ranks(a.agent_ranks) if lab in logs else None, a.bins_slack_ms,
                                    a.bins_max_lag_ms, groups, wins.get(lab), rb, sums, a.bins_merge_prep_ms,
-                                   a.bins_min_tokens, a.bins_basis, a.symbol_sum_part)
+                                   a.bins_min_tokens, a.bins_basis, a.symbol_sum_part, a.bins_decode_rows)
             sides.append((lab, ps, info))
         try:
             sum_edges, max_edges = parse_edges(a.bins_sum_edges, STEP_BINS_SUM_EDGES), parse_edges(a.bins_max_edges,
@@ -7852,6 +7867,9 @@ def main():
             ap.error(f"--bins-sum-edges / --bins-max-edges: {error}")
         sb = step_bins(sides, sum_edges, max_edges,
                        a.bins_fit_from, kv(a.bins_weights, float), kv(a.bins_at, float))
+        if a.bins_decode_rows:
+            sb["rule"] += ". Decode-only: T and all token fields count decode requests from the trace shape."
+            sb["decode_rows"] = True
         if a.bins_json:
             with open(a.bins_json, "w") as f:
                 json.dump(dict(sb, passes={lab: ps for lab, ps, _ in sides}), f, indent=1)
