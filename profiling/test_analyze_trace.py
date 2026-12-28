@@ -653,6 +653,44 @@ def test_pass_busy_per_kind_launch_mode_and_gaps(tmp_path):
     assert int(alone[("all ranks", "mix")]["passes"]) == 1 and int(alone[("all ranks", "decode-only")]["passes"]) == 5
 
 
+def test_pass_segments_key_each_segment_start_by_its_neighbours(tmp_path):
+    """--pass-segments (with --pass-busy): a decode pass of _write_pass_trace replays two graph segments, the first
+    (g1, correlation 10) right after the host-launched Atape with no idle, the second (MegaX, correlation 11) after g2
+    with 5 us of idle; the prompt pass is launched kernel by kernel, so it has none. Without --pass-busy it is refused."""
+    trace = tmp_path / "t_kernel_trace.csv"
+    _write_pass_trace(trace)
+    cats = tmp_path / "cats.json"
+    cats.write_text(json.dumps({"categories": [], "default": "other"}))
+    base = [sys.executable, os.path.join(HERE, "analyze_trace.py"), "--categories", str(cats), "--step-mode", "anchor",
+            "--anchor", "^A$|^Atape$", "--anchor-merge-us", "5", "--trace-windows", "all", "--pass-kind",
+            "mix=^compute_pos$", "--pass-kind-default", "decode-only", "--pass-kind-joint-us", "3"]
+    out = tmp_path / "seg"
+    r = subprocess.run(base + ["--out", str(out), "--pass-busy", "--pass-segments", str(trace)], capture_output=True,
+                       text=True)
+    assert r.returncode == 0, r.stderr
+    rows = list(csv.DictReader(open(out / "pass_segments.csv")))
+    assert {row["kind"] for row in rows} == {"decode-only"}
+    got = {(row["previous_kernel"], row["first_kernel"]): row for row in rows}
+    assert set(got) == {("Atape", "g1"), ("g2", "MegaX")}
+    for row in rows:
+        assert float(row["starts_per_pass"]) == pytest.approx(1.0) and int(row["starts"]) == 4
+        assert (row["previous_queue"], row["first_queue"], row["queue_change"]) == ("1", "1", "0")
+    assert float(got[("g2", "MegaX")]["idle_ms_per_pass"]) == pytest.approx(0.005)
+    assert float(got[("Atape", "g1")]["idle_ms_per_pass"]) == pytest.approx(0.0)
+    grouped = tmp_path / "grouped"
+    r = subprocess.run(base + ["--out", str(grouped), "--pass-busy", "--pass-segments", "--segment-group",
+                               "exchange=>MegaX$", "--segment-group", "never=^nothing>", str(trace)],
+                       capture_output=True, text=True)
+    assert r.returncode == 0, r.stderr
+    groups = {(row["kind"], row["group"]): row for row in csv.DictReader(open(grouped / "pass_segment_groups.csv"))}
+    assert set(groups) == {("decode-only", "exchange"), ("decode-only", "other")}
+    assert float(groups[("decode-only", "exchange")]["idle_ms_per_pass"]) == pytest.approx(0.005)
+    assert float(groups[("decode-only", "other")]["starts_per_pass"]) == pytest.approx(1.0)
+    bad = subprocess.run(base + ["--out", str(tmp_path / "bad"), "--pass-segments", str(trace)], capture_output=True,
+                         text=True)
+    assert bad.returncode != 0 and "--pass-segments needs --pass-busy" in bad.stderr
+
+
 def test_step_excess_splits_the_marked_steps_excess(tmp_path):
     """r3-e1: --step-excess. Five anchor steps of A (1 ms) + g (4 ms) then 1 ms idle (6 ms a step); steps 1 and 3 also
     carry a transfer kernel n (2 ms) and a copy c (0.5 ms) after g and 1.5 ms more idle (10 ms a step). The others'

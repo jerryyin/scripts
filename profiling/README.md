@@ -113,6 +113,10 @@ profiling/
   wall (to the next pass's first kernel), GPU span, busy union, idle inside the span and before the next pass, idle
   by gap size, exchange time, and the launch mode from rocprofv3's `Correlation_Id` (dispatches of one host call share
   it: a graph replay's segments; one ID a dispatch: kernel by kernel), with each idle gap booked to what ends it;
+  `--pass-segments` (r3-dk) adds `pass_segments.csv`, every graph segment start keyed by the dispatch issued just
+  before it and its queue and the segment's first dispatch and its queue, with starts and idle ms a pass (what sets a
+  replay's segment count), and `--segment-group NAME=REGEX` (repeatable, first match on `PREVIOUS>FIRST`) groups them
+  into `pass_segment_groups.csv`;
   `--trace-windows all|0-23,...` splits steps inside rocprofv3 collection windows (a step's wall runs to the next
   step of its window) and `--anchor-merge-us` keeps one step a preparation that matches `--anchor` twice (test
   `test_pass_busy_per_kind_launch_mode_and_gaps`). `--detail-steps all|match:REGEX|I,J,...` writes one

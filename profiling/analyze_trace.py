@@ -567,6 +567,15 @@ def main():
                          "kind of pass, wall, GPU span, busy (kernel union), idle inside the span and before the next "
                          "pass, idle by gap size (--gap-classes), exchange time (--pass-collective) and launch mode "
                          "(dispatches sharing a correlation ID: a graph replay's), and the idle gap sites")
+    ap.add_argument("--pass-segments", action="store_true",
+                    help="with --pass-busy: also write pass_segments.csv, every graph segment start (the first "
+                         "dispatch of a correlation ID shared by several dispatches) keyed by the dispatch issued just "
+                         "before it and its queue and the segment's first dispatch and its queue, with starts and idle "
+                         "ms a pass: what sets a replay's segment count")
+    ap.add_argument("--segment-group", action="append", metavar="NAME=REGEX",
+                    help="with --pass-segments (repeatable, in order): also write pass_segment_groups.csv, each segment "
+                         "start's 'PREVIOUS>FIRST' kernel pair booked to the first group whose REGEX searches it (else "
+                         "'other'), with starts and idle ms a pass per kind of pass and group")
     ap.add_argument("--gap-classes", default="10,100,1000",
                     help="us edges of the idle-gap size classes of --pass-busy (default 10,100,1000)")
     ap.add_argument("--pass-collective", metavar="REGEX",
@@ -578,6 +587,13 @@ def main():
     a.lds = kernel_lds(a.kernel_lds)
     if a.step_mode == "anchor" and not a.anchor:
         ap.error("--step-mode anchor needs --anchor")
+    if a.pass_segments and not a.pass_busy:
+        ap.error("--pass-segments needs --pass-busy")
+    if a.segment_group and not a.pass_segments:
+        ap.error("--segment-group needs --pass-segments")
+    for g in a.segment_group or []:
+        if "=" not in g or not g.split("=", 1)[0]:
+            ap.error(f"--segment-group {g!r}: give NAME=REGEX")
     if a.pass_busy and not a.pass_kind:
         ap.error("--pass-busy splits by kind of pass: give --pass-kind")
     if a.pass_kind_joint_us is not None and not a.pass_kind:
@@ -951,7 +967,8 @@ def pass_profile(ks, t0, t_next, next_kernel, coll_rx, edges):
     busy_iv, coll_iv = [], []
     last_end, last_k = None, None
     gaps = []
-    r = dict(wall=wall, graph_n=0, host_n=0, graph_us=0.0, host_us=0.0, segments=0, n=len(ks))
+    r = dict(wall=wall, graph_n=0, host_n=0, graph_us=0.0, host_us=0.0, segments=0, n=len(ks), seg_starts=[])
+    prev_k = None
     for k in ks:
         s, e = k[0], min(k[0] + k[1], t_next)
         c = corr(k)
@@ -961,6 +978,11 @@ def pass_profile(ks, t0, t_next, next_kernel, coll_rx, edges):
             how = "inside graph segment" if c in seen else "graph segment start"
             if c not in seen:
                 r["segments"] += 1
+                # (the dispatch issued just before it in GPU start order and its queue, this one and its queue, the
+                # idle before it): what each segment boundary sits between (--pass-segments)
+                r["seg_starts"].append((prev_k[2] if prev_k is not None else "-",
+                                        str(prev_k[3]) if prev_k is not None else "-", k[2], str(k[3]),
+                                        max(0.0, s - last_end) if last_end is not None else 0.0))
             seen.add(c)
             r["graph_n"] += 1
             r["graph_us"] += k[1]
@@ -975,6 +997,7 @@ def pass_profile(ks, t0, t_next, next_kernel, coll_rx, edges):
             coll_iv.append((s, e))
         if last_end is None or k[0] + k[1] > last_end:
             last_end, last_k = k[0] + k[1], k
+        prev_k = k
     busy = busy_union(busy_iv)
     if coll_iv:
         coll = busy_union(coll_iv)
@@ -1009,6 +1032,7 @@ def write_pass_busy(a, per_rank, ranks):
     sites = defaultdict(lambda: [0, 0.0, 0.0])     # (kind, position, prev, next, end) -> n, us, max
     npass = Counter()
     top = defaultdict(list)                        # kind -> heap of (us, ...)
+    segs = defaultdict(lambda: [0, 0.0])           # (kind, prev kernel, prev queue, first kernel, queue) -> n, idle us
     utc = a.clock_offset is not None
     for rk in ranks:
         for s in per_rank[rk]:
@@ -1027,6 +1051,10 @@ def write_pass_busy(a, per_rank, ranks):
                     d[f"cls_n{i}"].append(r["cls_n"][i])
                 for e in GAP_ENDS:
                     d[f"end:{e}"].append(r["by_end"].get(e, 0.0))
+            for pk, pq, fk, fq, idle in r["seg_starts"]:
+                x = segs[(kind, pk, pq, fk, fq)]
+                x[0] += 1
+                x[1] += idle
             for g in r["gaps"]:
                 x = sites[(kind, g[1], g[2], g[3], g[4])]
                 x[0] += 1
@@ -1077,6 +1105,31 @@ def write_pass_busy(a, per_rank, ranks):
         for (kind, pos, pk, nk, end), (n, us, mx) in srt:
             w.writerow([kind, pos, pk, nk, end, n, f"{n / npass[kind]:.4f}", f"{us / npass[kind] / 1e3:.5f}",
                         f"{us / n:.2f}", f"{mx:.2f}"])
+    if a.pass_segments:
+        # PASS_SEGMENTS_RULE: every graph segment start of every pass, keyed by the dispatch issued just before it (GPU
+        # start order) and its queue, and the segment's first dispatch and its queue; starts per pass and the idle
+        # before them (the gap from the latest kernel end to the segment's start, 0 when another queue was busy)
+        with open(os.path.join(a.out, "pass_segments.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["kind", "previous_kernel", "previous_queue", "first_kernel", "first_queue", "queue_change",
+                        "starts", "starts_per_pass", "idle_ms_per_pass", "idle_us_mean"])
+            for (kind, pk, pq, fk, fq), (n, us) in sorted(segs.items(), key=lambda x: (x[0][0], -x[1][0], x[0])):
+                w.writerow([kind, pk, pq, fk, fq, int(pk != "-" and pq != fq), n, f"{n / npass[kind]:.4f}",
+                            f"{us / npass[kind] / 1e3:.5f}", f"{us / n:.2f}"])
+        # --segment-group NAME=REGEX: each start's "PREVIOUS>FIRST" kernel pair goes to the first group whose REGEX
+        # searches it, else "other"; starts and idle a pass per kind and group (pass_segment_groups.csv)
+        groups = [(g.split("=", 1)[0], re.compile(g.split("=", 1)[1])) for g in (a.segment_group or [])]
+        grouped = defaultdict(lambda: [0, 0.0])
+        for (kind, pk, pq, fk, fq), (n, us) in segs.items():
+            name = next((g for g, rx in groups if rx.search(f"{pk}>{fk}")), "other")
+            grouped[(kind, name)][0] += n
+            grouped[(kind, name)][1] += us
+        order = {g: i for i, (g, _rx) in enumerate(groups + [("other", None)])}
+        with open(os.path.join(a.out, "pass_segment_groups.csv"), "w", newline="") as f:
+            w = csv.writer(f)
+            w.writerow(["kind", "group", "starts", "starts_per_pass", "idle_ms_per_pass"])
+            for (kind, name), (n, us) in sorted(grouped.items(), key=lambda x: (x[0][0], order[x[0][1]])):
+                w.writerow([kind, name, n, f"{n / npass[kind]:.4f}", f"{us / npass[kind] / 1e3:.5f}"])
     with open(os.path.join(a.out, "pass_top_gaps.csv"), "w", newline="") as f:
         w = csv.writer(f)
         w.writerow(["kind", "gap_us", "rank", "step", "window", "start_utc", "position", "previous_kernel",
