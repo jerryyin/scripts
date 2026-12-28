@@ -4138,9 +4138,8 @@ def test_rank_main_spacing_from_a_replay(tmp_path) -> None:
     assert row["cost"] == 3.6 and row["ranked_on"] == "Bcr" and "spacing candidates" in out.stdout
     assert r["sums"][0]["by_served"]["full"]["spec"]["spacing"] == spec["spacing"]
     # the same candidate from the file prices the same
-    (tmp_path / "c2.json").write_text(json.dumps([row["candidate"]]))
-    two = subprocess.run(cli[:-1] + [str(tmp_path / "c2.json"), "--no-solve", "--out-json", str(tmp_path / "r2.json")],
-                         capture_output=True, text=True)
+    (tmp_path / "c.json").write_text(json.dumps([row["candidate"]]))
+    two = subprocess.run(cli + ["--no-solve", "--out-json", str(tmp_path / "r2.json")], capture_output=True, text=True)
     assert two.returncode == 0, two.stderr
     r2 = json.loads((tmp_path / "r2.json").read_text())["rows"][0]["predictions"]["full"]["Bcr"]
     assert r2 == row["predictions"]["full"]["Bcr"]
