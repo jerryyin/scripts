@@ -3511,12 +3511,7 @@ def test_even_bars_take_the_named_spread_group_and_reference_hour(tmp_path) -> N
         batch_log.rank_even(books, None, "h9")
     # the rank CLI
     itl, _ = _rank_inputs()
-    (tmp_path / "itl.json").write_text(json.dumps(itl))
-    (tmp_path / "books.json").write_text(json.dumps(books))
-    (tmp_path / "c.json").write_text(json.dumps([{"id": "x", "name": "x", "spec": {"d": -2.0}, "discount": False,
-                                                  "node_h": 1, "eng_d": 1}]))
-    cli = [sys.executable, str(Path(batch_log.__file__)), "rank", "--itl", str(tmp_path / "itl.json"), "--books",
-           str(tmp_path / "books.json"), "--candidates", str(tmp_path / "c.json"), "--no-solve"]
+    cli = _rank_cli(tmp_path, itl, books) + ["--no-solve"]
     out = subprocess.run(cli + ["--even-spread", "vllm=vllm-c1024-3h-h1-void", "--even-ref", "vh2", "--out-json",
                                 str(tmp_path / "r.json")], capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
@@ -3707,12 +3702,13 @@ def _books_cli_files(d: Path, label="H", slower=0.0):
     return files
 
 
-def _books_cli(files, label, *extra):
+def _books_cli(files, label, *extra, rungs="0.75,0.80,0.85,0.90,0.95,1.0"):
+    ratios = ["--rungs", rungs] if rungs is not None else []
     return subprocess.run([sys.executable, str(HERE / "batch_log.py"), "books", "--ts", f"{label}={files['itl-ts']}",
                            "--ref", f"v={files['steps-v']}", "--ref-itl", str(files["itl-v"]),
                            "--request-times", str(files["rt"]), "--steer-fit", "h1,h2,s1",
                            "--side-hour", "B=s1,s2:h1,h2", "--spread", "ts-hours=ts:h1,h2",
-                           "--spread", "v-hours=vllm:v,v2", *extra], capture_output=True, text=True)
+                           "--spread", "v-hours=vllm:v,v2", *ratios, *extra], capture_output=True, text=True)
 
 
 def test_books_cli_end_to_end_from_small_inputs(tmp_path) -> None:
@@ -3755,8 +3751,8 @@ def test_books_cli_end_to_end_from_small_inputs(tmp_path) -> None:
     assert abs(bars["p90"]["bar"] - 75.0 * (1 - 2 * 0.02)) < 1e-9
     assert [r["label"] for r in got["reads"]] == ["H", "v"] and got["steer_fit"]["runs"] == ["h1", "h2", "s1"]
     # --hour: the run is an hour (one basis, hour against hour); --read picks the reads' rows; --rungs the rungs
-    hour = _books_cli(files, "H", "--hour", "--read", "h1", "--read", "v2", "--rungs", "0.8,0.82",
-                      "--out-json", str(tmp_path / "hour.json"))
+    hour = _books_cli(files, "H", "--hour", "--read", "h1", "--read", "v2",
+                      "--out-json", str(tmp_path / "hour.json"), rungs="0.8,0.82")
     assert hour.returncode == 0, hour.stderr
     h = json.loads((tmp_path / "hour.json").read_text())
     assert [x["basis"] for x in h["scores"]["total"]] == ["hour against hour"] and h["scores"]["rungs"] == [0.8, 0.82]
@@ -3774,6 +3770,8 @@ def test_books_cli_end_to_end_from_small_inputs(tmp_path) -> None:
     assert abs(m["pooled_pieces_sum"] - m["pooled_ms"]) < 1e-12 and m["pooled_ms"] < 0  # H is the faster
     assert abs(m["pooled_ms"] + (1 - 0.06) * 2.0 / 3.5) < 1e-12
     assert abs(a["by_kind"]["decode-only"]["pooled_difference"] + (1 - 0.06) * 2.0 / 3.5) < 1e-12
+    bad = _books_cli(files, "H", rungs=None)
+    assert bad.returncode == 2 and "required: --rungs" in bad.stderr and not bad.stdout
     bad = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "books", "--ref", f"v={files['steps-v']}"],
                          capture_output=True, text=True)
     assert bad.returncode == 2 and "--ts" in bad.stderr
@@ -3898,18 +3896,18 @@ def _rank_inputs():
 
 def test_rank_predict_baseline_and_directions() -> None:
     itl, books = _rank_inputs()
-    z = batch_log.rank_predict(itl, books, {})
+    z = batch_log.rank_predict(itl, books, {}, budget=32768)
     for k in ("A", "B", "Bc", "Ar", "Bcr"):
         assert abs(z[k]["pooled_change_ms"]) < 1e-9 and abs(z[k]["total"] - 496000.0) < 1e-6
         assert abs(z[k]["p90_interactivity"] - 1e3 / 20.3) < 1e-9
-    r = batch_log.rank_predict(itl, books, {"d": -2.0})
+    r = batch_log.rank_predict(itl, books, {"d": -2.0}, budget=32768)
     cp = batch_log.closed_loop_predict(itl["timeline"], {"d": -2.0}, itl["itl_band"])
     assert abs(r["A"]["pooled_ms"] - cp["predictions"]["A"]["pooled_itl_ms"]) < 1e-12
     # a faster decode round: the closed loop brings more prompt tokens (Bc above B) and frees decode rows (Ar below A)
     assert r["Bc"]["rho_x"] > 1 and r["Bc"]["pooled_ms"] > r["B"]["pooled_ms"]
     assert r["Ar"]["rows_d_ms"] < 0 and r["Ar"]["pooled_ms"] < r["A"]["pooled_ms"]
     assert r["A"]["total"] > 496000.0 and r["A"]["lower_ratio"] == min(r["A"]["p90_ratio"], r["A"]["total_ratio"])
-    t = batch_log.rank_predict(itl, books, {"ttft_s": 0.3})
+    t = batch_log.rank_predict(itl, books, {"ttft_s": 0.3}, budget=32768)
     assert abs(t["A"]["pooled_change_ms"]) < 1e-12 and t["A"]["total"] < 496000.0
 
 
@@ -3967,13 +3965,14 @@ def test_closed_loop_tail_band_prices_s1_on_h2_near_h3() -> None:
     assert "| A |" in batch_log.render_closed_loop_predict(cp, "H2")
     # rank prices P90 interactivity by the tail band and reports the mean band beside it
     _, books = _rank_inputs()
-    r = batch_log.rank_predict({"timeline": tl, "itl_band": H2_BAND}, books, {"phi": 1.2587})
+    r = batch_log.rank_predict({"timeline": tl, "itl_band": H2_BAND}, books, {"phi": 1.2587}, budget=32768)
     for k in ("A", "Ar", "B", "Bcr"):
         assert r[k]["p90_interactivity"] < r[k]["p90_interactivity_mean_band"] and r[k]["tail_basis"] == "p90"
     assert abs(r["A"]["p90_interactivity"] - A["p90_interactivity"]) < 1e-9
     assert abs(r["Ar"]["p90_interactivity"] / h3_p90 - 1) < 0.01
     res = batch_log.rank({"timeline": tl, "itl_band": H2_BAND}, books, [
-        {"id": "S1", "name": "S1", "spec": {"phi": 1.2587}, "discount": False, "node_h": 1.6, "eng_d": 4}], solve=False)
+        {"id": "S1", "name": "S1", "spec": {"phi": 1.2587}, "discount": False, "node_h": 1.6, "eng_d": 4}],
+        served=(0.42, 0.78), budget=32768, solve=False)
     assert "P90 interactivity by the tail band" in batch_log.render_rank(res)
 
 
@@ -3990,44 +3989,78 @@ def test_rank_scale_even_and_sums() -> None:
              {"id": "z", "name": "z", "spec": {"d": 1.0}, "discount": False, "node_h": 1.0, "eng_d": 0.0},
              {"id": "p", "name": "p", "spec": {"phi": 1.1}, "discount": False, "node_h": 1.0, "eng_d": 0.0},
              {"id": "q", "name": "q", "spec": {"phi": 1.2}, "discount": False, "node_h": 1.0, "eng_d": 0.0}]
-    res = batch_log.rank(itl, books, cands, (0.4, 0.8), [("xy", ["x", "y"])], solve=False)
+    res = batch_log.rank(itl, books, cands, (0.4, 0.8), [("xy", ["x", "y"])], budget=32768, solve=False)
     rows = {r["candidate"]["id"]: r for r in res["rows"]}
     assert rows["z"]["rank"] == len(cands) and rows["z"]["gain_lower_ratio"] < 0
     assert set(rows["x"]["predictions"]) == {"mid", "lo", "hi"} and set(rows["y"]["predictions"]) == {"full"}
     sm = res["sums"][0]["by_served"]
     assert sm["lo"]["spec"] == {"d": -0.8, "a": -50.0} and sm["full"]["spec"] == {"d": -2.0, "a": -50.0}
     try:
-        batch_log.rank(itl, books, cands, (0.4, 0.8), [("pq", ["p", "q"])], solve=False)
+        batch_log.rank(itl, books, cands, (0.4, 0.8), [("pq", ["p", "q"])], budget=32768, solve=False)
         raise AssertionError("two phi in one sum must be refused")
     except ValueError:
         pass
-    one = batch_log.rank(itl, books, cands[:2], (0.4, 0.8), [("xy", ["x", "y"])])["sums"][0]["by_served"]["full"]
+    solved = batch_log.rank(itl, books, cands[:2], (0.4, 0.8), [("xy", ["x", "y"])], budget=32768)
+    one = solved["sums"][0]["by_served"]["full"]
     x = one["predictions"]["Ar"]
     if x["extra_d_for_p90"] not in (None, 0.0):
         spec = dict(one["spec"]) | {"d": one["spec"]["d"] + x["extra_d_for_p90"]}
-        assert batch_log.rank_predict(itl, books, spec)["Ar"]["p90_interactivity"] >= batch_log.rank_even(books)["p90"]["bar"] - 1e-6
+        pred = batch_log.rank_predict(itl, books, spec, budget=32768)
+        assert pred["Ar"]["p90_interactivity"] >= batch_log.rank_even(books)["p90"]["bar"] - 1e-6
+
+
+def _rank_cli(tmp_path, itl, books, discount=False):
+    (tmp_path / "itl.json").write_text(json.dumps(itl))
+    (tmp_path / "books.json").write_text(json.dumps(books))
+    (tmp_path / "c.json").write_text(json.dumps([{"id": "x", "name": "x", "spec": {"d": -2.0}, "discount": discount,
+                                                  "node_h": 1, "eng_d": 1}]))
+    return [sys.executable, str(HERE / "batch_log.py"), "rank", "--itl", str(tmp_path / "itl.json"), "--books",
+            str(tmp_path / "books.json"), "--candidates", str(tmp_path / "c.json"), "--served", "0.42,0.78",
+            "--budget", "32768"]
 
 
 def test_rank_main_writes_json(tmp_path) -> None:
     itl, books = _rank_inputs()
-    (tmp_path / "itl.json").write_text(json.dumps(itl))
-    (tmp_path / "books.json").write_text(json.dumps(books))
-    (tmp_path / "c.json").write_text(json.dumps([{"id": "x", "name": "x", "spec": {"d": -2.0}, "discount": True,
-                                                  "node_h": 1, "eng_d": 1}]))
-    out = subprocess.run([sys.executable, str(Path(batch_log.__file__)), "rank", "--itl", str(tmp_path / "itl.json"),
-                          "--books", str(tmp_path / "books.json"), "--candidates", str(tmp_path / "c.json"),
-                          "--sum", "s=x", "--out-json", str(tmp_path / "r.json")], capture_output=True, text=True)
+    cli = _rank_cli(tmp_path, itl, books, discount=True)
+    out = subprocess.run(cli + ["--sum", "s=x", "--out-json", str(tmp_path / "r.json")], capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
     r = json.loads((tmp_path / "r.json").read_text())
     assert r["rows"][0]["rank"] == 1 and "RANK_RULE" in out.stdout and r["sums"][0]["label"] == "s"
+    assert r["served"] == [0.42, 0.78] and not r["baseline"]["over_budget"]
     # books made without --steer-fit or without both engines' spreads: refused with the reason, no traceback
     for drop, why in (("steer_fit", "--steer-fit"), ("spread_by_engine", "no --spread for ts, vllm")):
-        (tmp_path / "b2.json").write_text(json.dumps({k: v for k, v in books.items() if k != drop}))
-        bad = subprocess.run([sys.executable, str(Path(batch_log.__file__)), "rank", "--itl", str(tmp_path / "itl.json"),
-                              "--books", str(tmp_path / "b2.json"), "--candidates", str(tmp_path / "c.json")],
-                             capture_output=True, text=True)
+        (tmp_path / "books.json").write_text(json.dumps({k: v for k, v in books.items() if k != drop}))
+        bad = subprocess.run(cli, capture_output=True, text=True)
         assert bad.returncode == 2 and why in bad.stderr and "Traceback" not in bad.stderr
 
+
+def test_analysis_helpers_require_the_same_inputs_as_the_cli() -> None:
+    import pytest
+    itl, books = _rank_inputs()
+    with pytest.raises(TypeError, match="served"):
+        batch_log.rank(itl, books, [], budget=32768)
+    with pytest.raises(ValueError, match="budget"):
+        batch_log.rank(itl, books, [], (0.42, 0.78))
+    with pytest.raises(ValueError, match="rungs"):
+        batch_log.books({}, {}, {}, {}, "H", "v")
+    with pytest.raises(ValueError, match="hold-cost-max-wait"):
+        batch_log.hold_replay([], [("c", "cost", 1)], mix_slope_ms=0.001, acceptance=3.5, cost={"weight": 0.16})
+
+
+def test_rank_cli_requires_and_applies_served_ratios_and_budget(tmp_path) -> None:
+    cli = _rank_cli(tmp_path, *_rank_inputs(), discount=True)
+    for flag in ("--served", "--budget"):
+        i = cli.index(flag)
+        bad = subprocess.run(cli[:i] + cli[i + 2:], capture_output=True, text=True)
+        assert bad.returncode == 2 and f"required: {flag}" in bad.stderr and not bad.stdout
+    cli[cli.index("--served") + 1] = "0.85,0.92"
+    cli[cli.index("--budget") + 1] = "8192"
+    path = tmp_path / "rank.json"
+    subprocess.run(cli + ["--out-json", str(path)], capture_output=True, check=True)
+    result = json.loads(path.read_text())
+    assert result["baseline"]["over_budget"]
+    ratios = result["rows"][0]["served_ratios"]
+    assert (ratios["lo"], ratios["hi"]) == (0.85, 0.92)
 
 
 def _spacing_rows():
@@ -4046,7 +4079,7 @@ def test_rank_spacing_reproduces_the_replay_and_adds_the_closed_loop() -> None:
     band = itl["itl_band"]
     c, h = _spacing_rows()
     sp = {"count": {k: c[k] for k in batch_log.RANK_SPACING_KEYS}, "hold": {k: h[k] for k in batch_log.RANK_SPACING_KEYS}}
-    r = batch_log.rank_predict(itl, books, {"spacing": sp})
+    r = batch_log.rank_predict(itl, books, {"spacing": sp}, budget=32768)
     # (A) with nothing else: the replay's own pooled ratio and its tail-band (and mean-band) ITL p90 on this band,
     # exactly hold_replay_band's
     hr = batch_log.hold_replay_band({"count": dict(c), "holds": [dict(h)]}, band)
@@ -4063,12 +4096,12 @@ def test_rank_spacing_reproduces_the_replay_and_adds_the_closed_loop() -> None:
     # the hold sets the interval: at this run's own spacing B follows the load at it (N = (I - M) / d), and the
     # closed loop's extra prompt tokens lengthen the extend pass and take decode-only passes away
     base = batch_log._rank_base(itl["timeline"])
-    ri = batch_log.rank_predict(itl, books, {"spacing": sp, "interval_s": base["interval_s"]})
+    ri = batch_log.rank_predict(itl, books, {"spacing": sp, "interval_s": base["interval_s"]}, budget=32768)
     assert ri["Bcr"]["M_ms"] > ri["B"]["M_ms"] and ri["Bcr"]["N"] < ri["B"]["N"]
     assert ri["Bcr"]["pooled_ms"] > ri["A"]["pooled_ms"] * 0.99
     # r = 0 (a discount's scale) is no change; a half moves every factor half way
-    z = batch_log.rank_predict(itl, books, batch_log._rank_scale({"spacing": sp}, base, 0.0))
-    n = batch_log.rank_predict(itl, books, {})
+    z = batch_log.rank_predict(itl, books, batch_log._rank_scale({"spacing": sp}, base, 0.0), budget=32768)
+    n = batch_log.rank_predict(itl, books, {}, budget=32768)
     for k in ("A", "Ar", "B", "Bc", "Bcr"):
         assert abs(z[k]["pooled_ms"] - n[k]["pooled_ms"]) < 1e-9
         assert abs(z[k]["p90_interactivity"] - n[k]["p90_interactivity"]) < 1e-9
@@ -4076,12 +4109,12 @@ def test_rank_spacing_reproduces_the_replay_and_adds_the_closed_loop() -> None:
     assert abs(half["pooled_x"] - (1 + 0.5 * (18.155 / 18.47 - 1))) < 1e-12
     # ranked on Bcr like any cadence change; a row without a key is refused
     cands = [{"id": "s", "name": "s", "spec": {"spacing": sp}, "discount": False, "node_h": 1.0, "eng_d": 1.0}]
-    res = batch_log.rank(itl, books, cands, (0.4, 0.8), solve=False)
+    res = batch_log.rank(itl, books, cands, (0.4, 0.8), budget=32768, solve=False)
     assert res["rows"][0]["ranked_on"] == "Bcr"
     assert "spacing candidates (RANK_SPACING_RULE)" in batch_log.render_rank(res)
     bad = {"count": sp["count"], "hold": {k: v for k, v in sp["hold"].items() if k != "extend_ms_p90"}}
     try:
-        batch_log.rank_predict(itl, books, {"spacing": bad})
+        batch_log.rank_predict(itl, books, {"spacing": bad}, budget=32768)
         raise AssertionError("a hold row without extend_ms_p90 must be refused")
     except ValueError as e:
         assert "extend_ms_p90" in str(e)
@@ -4090,14 +4123,9 @@ def test_rank_spacing_reproduces_the_replay_and_adds_the_closed_loop() -> None:
 def test_rank_main_spacing_from_a_replay(tmp_path) -> None:
     itl, books = _rank_inputs()
     c, h = _spacing_rows()
-    (tmp_path / "itl.json").write_text(json.dumps(itl))
-    (tmp_path / "books.json").write_text(json.dumps(books))
-    (tmp_path / "c.json").write_text(json.dumps([{"id": "x", "name": "x", "spec": {"d": -2.0}, "discount": False,
-                                                  "node_h": 1, "eng_d": 1}]))
+    cli = _rank_cli(tmp_path, itl, books)
     replay = {"timeline": {"summary": {"carried_view": {"hold_replay": [{"count": c, "holds": [h]}]}}}}
     (tmp_path / "rp.json").write_text(json.dumps(replay))
-    cli = [sys.executable, str(Path(batch_log.__file__)), "rank", "--itl", str(tmp_path / "itl.json"), "--books",
-           str(tmp_path / "books.json"), "--candidates", str(tmp_path / "c.json")]
     out = subprocess.run(cli + ["--spacing", f"S5={tmp_path / 'rp.json'}:m:1.6:2", "--sum", "both=x,S5",
                                 "--no-solve", "--out-json", str(tmp_path / "r.json")], capture_output=True, text=True)
     assert out.returncode == 0, out.stderr
@@ -4240,12 +4268,15 @@ def test_itl_budget_hold_replay_per_rank_on_the_cli() -> None:
         log, _, t = _itl_budget_fixture(Path(d))
         cmd = [sys.executable, str(HERE / "batch_log.py"), "itl-budget", str(log), "--window", f"{T},{t[18]}",
                "--acceptance", "3.5", "--timeline", "--carried-view", "--hold-floor", "4", "--hold-mix-slope", "0",
-               "--hold-max-slope", "100", "--hold-replay", "c=cost@1", "--hold-replay", "b=count/1.0:1"]
+               "--hold-max-slope", "100", "--hold-replay", "c=cost@1", "--hold-replay", "b=count/1.0:1",
+               "--hold-cost-weight", "0.16", "--hold-cost-max-wait", "3.0"]
         out = json.loads(subprocess.run(cmd + ["--json"], capture_output=True, text=True, check=True).stdout)
         (hr,) = out["timeline"]["summary"]["carried_view"]["hold_replay"]
         assert hr["queue_rule"] == batch_log.QUEUE_REPLAY_RULE and hr["cost"]["model"]["source"] == "window fit"
         assert hr["count"]["carry_end"] == 0 and hr["count"]["decode_only_between"] == 4.0
         c, b = hr["holds"]
+        assert (hr["cost"]["weight"], hr["cost"]["max_wait_s"]) == (0.16, 3.0)
+        assert c["releases"] == {"cost": 1, "deadline": 1}
         assert c["hold_ms"] == "cost" and b["alpha"] == 1.0 and b["keep"] == 1
         assert "extend_fit_sum_and_max" in out["timeline"]["summary"] and "extend_fit_sum_max_rows" in out["timeline"]["summary"]
         text = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
@@ -4254,6 +4285,16 @@ def test_itl_budget_hold_replay_per_rank_on_the_cli() -> None:
                                        text=True, check=True).stdout)["timeline"]["summary"]["carried_view"]["hold_replay"][0]
         assert lt["holds"][2]["light"] == 100000000 and lt["holds"][2]["alpha"] == 1.0
         base = cmd[:cmd.index("--hold-replay")]
+        count = base + ["--hold-replay", "b=count/1.0:1"]
+        plain = subprocess.run(count + ["--json"], capture_output=True, text=True, check=True)
+        assert "cost" not in json.loads(plain.stdout)["timeline"]["summary"]["carried_view"]["hold_replay"][0]
+        for extra in ([], ["--hold-cost-weight", "0.16"], ["--hold-cost-max-wait", "3.0"]):
+            bad = subprocess.run(count + ["--hold-replay", "c=cost@1", *extra], capture_output=True, text=True)
+            assert bad.returncode == 2 and "cost replay needs --hold-cost-weight and --hold-cost-max-wait" in bad.stderr
+        for flag in ("--hold-cost-weight", "--hold-cost-max-wait"):
+            i = cmd.index(flag)
+            bad = subprocess.run(cmd[:i + 1] + ["0"] + cmd[i + 2:], capture_output=True, text=True)
+            assert bad.returncode == 2 and "above 0" in bad.stderr
         for bad_args, why in ((["--hold-replay", "x=count:1"], "LABEL=MS"), (["--hold-replay", "x=count/0.5"], "ALPHA >= 1"),
                               (["--hold-replay", "x=count@4:2"], "LABEL=MS"), (["--hold-replay", "x=count<5"], "LABEL=MS"),
                               (["--hold-replay", "x=count/1.2<0"], "TOKENS >= 1")):
