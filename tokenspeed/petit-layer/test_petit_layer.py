@@ -1883,3 +1883,73 @@ def test_switch_to_refuses_a_tree_without_the_mover_or_the_slot_accessor(tmp_pat
                 ["--ts-src", str(full), *base, "--replica-dispatch", "row", "--mode", "graph", "--stages"]):
         with pytest.raises(SystemExit):
             petit_layer.parse_args(bad)
+
+
+def _install_fake_petit(monkeypatch, kernels):
+    """install_forcing over a fake Petit whose MegaMoESolutionAdapter.Kernels is ``kernels`` (no GPU, no TokenSpeed)."""
+    petit = types.SimpleNamespace(_select_mega_moe_producer_geometry=lambda *a: "cta64",
+                                  _MegaMoeProducerGeometry={})
+    adapter = type("MegaMoESolutionAdapter", (), {"Kernels": kernels,
+                                                  "Config": types.SimpleNamespace(kProducerBlocks=64)})
+    mega_moe = types.ModuleType("lib.moe.rocm.mega_moe")
+    mega_moe.MegaMoESolutionAdapter = adapter
+    loader = types.ModuleType("tokenspeed_kernel.thirdparty.gluon_petit")
+    loader.load_petit_kernel = lambda: petit
+    for name, mod in {"tokenspeed_kernel": types.ModuleType("tokenspeed_kernel"),
+                      "tokenspeed_kernel.thirdparty": types.ModuleType("tokenspeed_kernel.thirdparty"),
+                      "tokenspeed_kernel.thirdparty.gluon_petit": loader,
+                      "lib": types.ModuleType("lib"), "lib.moe": types.ModuleType("lib.moe"),
+                      "lib.moe.rocm": types.ModuleType("lib.moe.rocm"), "lib.moe.rocm.mega_moe": mega_moe}.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    monkeypatch.setattr(petit_layer.Forcing, "candidate", None)
+    monkeypatch.setattr(petit_layer.Forcing, "stage2", None)
+    monkeypatch.setattr(petit_layer.Forcing, "launched", set())
+    monkeypatch.setattr(petit_layer.Forcing, "modes", set())
+    monkeypatch.setattr(petit_layer.Forcing, "kernel_args", [])
+    petit_layer.install_forcing()
+    return adapter()
+
+
+def test_decode_modes_record_what_kernels_received(monkeypatch) -> None:
+    """DECODE_MODES_RULE: the wrapper records the truthy mode arguments Petit's Kernels received, bound by its own
+    signature: positional on the branch (ed1e16ac), keywords on the rebuild branch (42a01f71), none on main."""
+    calls = []
+
+    def branch(self, external, m64, w8, reduce_routes, fuse_stage2, split_hot_experts, pipelined_dispatch,
+               compute_inter):
+        calls.append((fuse_stage2, split_hot_experts, pipelined_dispatch, compute_inter))
+        return "kernels"
+
+    a = _install_fake_petit(monkeypatch, branch)
+    assert petit_layer.Forcing.kernel_args[:5] == ["self", "external", "m64", "w8", "reduce_routes"]
+    # EP8 default (every mode on, 2,304 logical columns), then the old path (every switch 0)
+    assert a.Kernels(False, True, True, True, True, True, True, 2304) == "kernels"
+    a.Kernels(False, True, True, True, False, False, False, 0)
+    assert calls == [(True, True, True, 2304), (False, False, False, 0)]  # passed through unchanged
+    assert petit_layer.Forcing.modes == {
+        ("fuse_stage2", "split_hot_experts", "pipelined_dispatch", "compute_inter=2304"), ()}
+    assert petit_layer.Forcing.launched == {(64, True, True)}
+    assert (petit_layer.decode_modes_label(petit_layer.Forcing.modes)
+            == "none fuse_stage2+split_hot_experts+pipelined_dispatch+compute_inter=2304")
+
+    def rebuild(self, external, m64, w8, reduce_routes, input_bf16=False, fuse_stage2=False,
+                pipelined_dispatch=False, compute_inter=0, share_w2=False, weight_policy=False):
+        return "old"
+
+    a = _install_fake_petit(monkeypatch, rebuild)
+    assert a.Kernels(True, False, False, True, fuse_stage2=True) == "old"  # TOKENSPEED_PETIT_FUSED_STAGE2 only
+    assert petit_layer.decode_modes_label(petit_layer.Forcing.modes) == "fuse_stage2"
+
+    a = _install_fake_petit(monkeypatch, lambda self, external, m64, w8, reduce_routes: "main")
+    a.Kernels(True, False, False, True)  # main (5bee7b92): no mode arguments
+    assert petit_layer.decode_modes_label(petit_layer.Forcing.modes) == "none"
+    assert petit_layer.decode_modes_label([]) == ""
+
+
+def test_rows_carry_the_launched_decode_modes() -> None:
+    record = _record()
+    record["results"][0]["decode_modes"] = "fuse_stage2+pipelined_dispatch"
+    rows = petit_layer.record_rows(record, "x.json")
+    assert "decode_modes" in petit_layer.ROW_FIELDS
+    assert {r["decode_modes"] for r in rows} == {"fuse_stage2+pipelined_dispatch"}
+    assert {r["decode_modes"] for r in petit_layer.record_rows(_record(), "y.json")} == {""}  # older JSON

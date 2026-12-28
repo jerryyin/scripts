@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time TokenSpeed's Gluon Petit MoE layer alone on 4 GPUs (EP4, token exchange included).
+"""Time TokenSpeed's Gluon Petit MoE layer alone at EP4 or EP8 (one rank per GPU, token exchange included).
 
 Run one rank per GPU under torchrun; rank 0 writes one JSON per run:
 
@@ -8,7 +8,8 @@ Run one rank per GPU under torchrun; rank 0 writes one JSON per run:
 
 The layer, its reference and its tolerance come from TokenSpeed's distributed test
 (tokenspeed-kernel/test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py in --ts-src), imported by
-path, never copied. Every token count passes the test's check before it is timed. --candidates,
+path, never copied. Every token count passes the test's check before it is timed, and records the decode
+modes its launches took (decode_modes: the truthy mode arguments Petit's Kernels received). --candidates,
 --stage2-tile, --post, --stages, --hops, --placement (a permutation, or redundant experts with
 --replica-dispatch hash|static|row) and --switch-to PLAN2 (main's live rebalancing move between two placements,
 timed and checked on the layer) are described in --help and in README.md.
@@ -95,7 +96,8 @@ ROW_FIELDS = ("profile", "routing", "seed", "mode", "tokens_per_gpu", "active_ra
               "prep_ms", "s1_ms", "s2_ms", "comb_ms", "post_ms", "marked_call_ms", "marker_cost_ms",
               "prep_net_ms", "s1_net_ms", "s2_net_ms", "comb_net_ms", "post_net_ms", "stage_sum_net_ms",
               "closure_ratio", "petit_switches", "post", "stage2_tile", "shared_expert",
-              "count_layer", "count_kind", "placement_sha256", "per_rank_spread", "shared_out_sha256")
+              "count_layer", "count_kind", "placement_sha256", "per_rank_spread", "shared_out_sha256",
+              "decode_modes")
 # Environment switches of TokenSpeed's Petit path (TOKENSPEED_PETIT_*), recorded per run so one
 # commit's switch-off and switch-on runs stay apart in --rows / range_compare keys.
 SWITCH_PREFIX = "TOKENSPEED_PETIT_"
@@ -180,7 +182,7 @@ def record_rows(record: dict, source: str = "") -> list[dict]:
                     "shared_expert": args.get("shared_expert") or "none",
                     "post": (args.get("post") or "none").removeprefix("fused-"),
                     **counts_columns(record), "per_rank_spread": rank_spread(rep["per_rank_median_ms"]),
-                    "shared_out_sha256": shared_out_digest(r)})
+                    "shared_out_sha256": shared_out_digest(r), "decode_modes": r.get("decode_modes", "")})
     return rows
 
 
@@ -513,11 +515,44 @@ def stage2_kwargs(kwargs: dict, stage2: str | None, accepts: bool) -> dict:
     return out
 
 
+# Arguments of MegaMoESolutionAdapter.Kernels that choose a tile or the combine, not a decode mode; every other
+# argument a call passes truthy is a decode mode the launch took (DECODE_MODES_RULE): fuse_stage2 (MegaMoEStage12
+# instead of MegaMoEStage1 + MegaMoEStage2), split_hot_experts, pipelined_dispatch, compute_inter=<columns>
+# (TokenSpeed users/jerryyin/petit-decode-modes ed1e16ac), and on the rebuild branch's 42a01f71 also share_w2,
+# weight_policy and input_bf16 (TOKENSPEED_PETIT_FUSED_QUANT). TOKENSPEED_PETIT_DIRECT_ROUTES (42a01f71) is
+# decided before Kernels and is not seen here.
+KERNEL_BASE_ARGS = ("self", "external", "m64", "w8", "reduce_routes", "n128", "stage2_n128")
+
+
+def decode_modes(signature: inspect.Signature, args: tuple, kwargs: dict) -> tuple:
+    """The decode modes one Kernels call took: its truthy arguments outside KERNEL_BASE_ARGS, bound by Kernels'
+    own signature (positional on ed1e16ac, keywords on 42a01f71), in signature order; ``name`` for True, else
+    ``name=value``. () for an older Petit whose Kernels has no mode arguments."""
+    bound = signature.bind(*args, **kwargs)
+    bound.apply_defaults()
+    items = []
+    for name, value in bound.arguments.items():
+        kind = signature.parameters[name].kind
+        if kind is inspect.Parameter.VAR_POSITIONAL:
+            continue
+        items += list(value.items()) if kind is inspect.Parameter.VAR_KEYWORD else [(name, value)]
+    return tuple(n if v is True else f"{n}={v}" for n, v in items if n not in KERNEL_BASE_ARGS and v)
+
+
+def decode_modes_label(sets) -> str:
+    """The distinct mode sets of a token count's launches, ' ' between sets and '+' within one; a set without
+    modes is 'none' (the old kernels); '' when nothing was recorded (a JSON from before decode_modes)."""
+    return " ".join("+".join(t) or "none" for t in sorted({tuple(t) for t in sets}))
+
+
 class Forcing:
-    """The forced candidate (None: Petit's own choice) and the (producer blocks, m64, w8) launched."""
+    """The forced candidate (None: Petit's own choice), the (producer blocks, m64, w8) launched and the decode
+    modes the launches took (decode_modes per Kernels call)."""
     candidate: str | None = None
     stage2: str | None = None  # --stage2-tile: None (Petit's choice), 'n256' or 'n128'
     launched: set = set()
+    modes: set = set()
+    kernel_args: list = []  # the Kernels parameters of this TokenSpeed (recorded in the JSON)
 
 
 def install_forcing() -> None:
@@ -527,7 +562,9 @@ def install_forcing() -> None:
     import lib.moe.rocm.mega_moe as mega_moe  # importable once load_petit_kernel() set up Petit's root
 
     select, kernels = petit._select_mega_moe_producer_geometry, mega_moe.MegaMoESolutionAdapter.Kernels
-    accepts_stage2 = "stage2_n128" in inspect.signature(kernels).parameters
+    signature = inspect.signature(kernels)
+    accepts_stage2 = "stage2_n128" in signature.parameters
+    Forcing.kernel_args = list(signature.parameters)
 
     def forced_select(num_experts, activation_function, num_tokens):
         if Forcing.candidate is None:
@@ -542,6 +579,7 @@ def install_forcing() -> None:
         kwargs = stage2_kwargs(kwargs, Forcing.stage2, accepts_stage2)
         Forcing.launched.add((self.Config.kProducerBlocks, m64, w8) + (("n128",) if kwargs.get("n128") else ())
                              + (("s2n128",) if kwargs.get("stage2_n128") else ()))
+        Forcing.modes.add(decode_modes(signature, (self, external, m64, w8, *rest), kwargs))
         return kernels(self, external, m64, w8, *rest, **kwargs)
 
     petit._select_mega_moe_producer_geometry = forced_select
@@ -2549,7 +2587,7 @@ def main(argv=None) -> int:
                     for fn, mlp, o in zip(routed_runs, shared_mlps, shared_outs)]
         per = {}  # candidate -> its graphs, checks and launch
         for name in names:
-            Forcing.candidate, Forcing.launched = name, set()
+            Forcing.candidate, Forcing.launched, Forcing.modes = name, set(), set()
             # --- the test's check, unchanged in order: eager, capture, replay steps 0..2 ---
             refresh(0)
             eager_out, first = dist_timing.first_call(run, cache_dir)
@@ -2609,7 +2647,7 @@ def main(argv=None) -> int:
             if Forcing.stage2 is not None and any(("s2n128" in t) != (Forcing.stage2 == "n128") for t in launched):
                 raise RuntimeError(f"--stage2-tile {Forcing.stage2} launched {launched}")
             per[name] = {"graph": timed_graph, "steps": steps, "timed_check": timed_check, "first": first,
-                         "launched": launched, "shared_check": shared_check}
+                         "launched": launched, "decode_modes": sorted(Forcing.modes), "shared_check": shared_check}
             if a.stages and "graph" in modes:  # a second graph of the same calls with the timing points
                 torch.cuda.synchronize()
                 dist.barrier()
@@ -2733,6 +2771,7 @@ def main(argv=None) -> int:
             verdicts = [None] * ws
             dist.all_gather_object(verdicts, {"check_steps": mine["steps"], "timed_inputs_check": mine["timed_check"],
                                               "first_call": mine["first"], "launched": mine["launched"],
+                                              "decode_modes": mine["decode_modes"],
                                               **({"shared_expert_check": mine["shared_check"]}
                                                  if mine["shared_check"] else {})})
             checks = [s for v in verdicts for s in v["check_steps"] + ([v["timed_inputs_check"]]
@@ -2745,6 +2784,8 @@ def main(argv=None) -> int:
                 "tokens_per_gpu": tokens, "active_ranks": active, "counts": counts,
                 "num_tokens_global": sum(counts), "candidate": name or "petit",
                 "launched": " ".join("/".join(str(x) for x in t) for t in mine["launched"]),
+                # every rank's Kernels calls of this count (check, capture, timed graph), as one label
+                "decode_modes": decode_modes_label(t for v in verdicts for t in v["decode_modes"]),
                 "pass": ok,
                 "max_abs_err": max(s["max_abs_err"] for s in checks),
                 "max_rel_err": max(s["max_rel_err"] for s in checks),
@@ -2761,7 +2802,8 @@ def main(argv=None) -> int:
             if rank == 0:
                 t = {m: round(timing[name][m]["max_over_ranks_ms"]["median"], 4) for m in timing[name]}
                 print(f"[petit_layer] {a.profile} tokens/gpu={tokens} active_ranks={active} "
-                      f"candidate={name or 'petit'} launched={mine['launched']} pass={ok} "
+                      f"candidate={name or 'petit'} launched={mine['launched']} "
+                      f"decode_modes={results[-1]['decode_modes']} pass={ok} "
                       f"max_abs={results[-1]['max_abs_err']:.3g} graph==eager={results[-1]['graph_equals_eager']} "
                       f"first_call_compiled={mine['first']['compiled']} max-over-ranks median ms={t}", flush=True)
         del per
@@ -2781,6 +2823,7 @@ def main(argv=None) -> int:
             **({"routing_inputs": routing_inputs} if routing_inputs else {}),
             "petit_capacity": state_capacity,
             "petit_switches": petit_switches(),
+            "petit_kernels_args": Forcing.kernel_args,
             "world_size": ws,
             "profile": {"name": profile.name, "hidden": profile.hidden, "experts": profile.experts,
                         "top_k": profile.top_k, "experts_per_rank": profile.experts // ws,

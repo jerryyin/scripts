@@ -1,7 +1,7 @@
-# tokenspeed/petit-layer/ — the Gluon Petit MoE layer alone on 4 GPUs
+# tokenspeed/petit-layer/ — the Gluon Petit MoE layer alone at EP4 or EP8
 
-`petit_layer.py` runs TokenSpeed's Gluon Petit MoE layer for DeepSeek V4.1 Flash with EP4 (one rank
-per GPU, Petit's token exchange included) at given tokens per GPU, checks every token count against
+`petit_layer.py` runs TokenSpeed's Gluon Petit MoE layer for DeepSeek V4.1 Flash with EP4 or EP8
+(`--nproc-per-node=4` or `8`, one rank per GPU, Petit's token exchange included) at given tokens per GPU, checks every token count against
 the reference of TokenSpeed's distributed test, and times each call in eager mode and as CUDA-graph
 replay. TokenSpeed's kernel benchmark harness runs one GPU with `a2a_backend="none"` (no exchange),
 and the distributed test checks correctness only; this tool is the timing of the layer with its
@@ -9,10 +9,10 @@ exchange.
 
 | File | Role |
 | --- | --- |
-| `petit_layer.py` | The tool (run under `torchrun --nproc-per-node=4`); writes one JSON per run from rank 0 |
+| `petit_layer.py` | The tool (run under `torchrun --nproc-per-node=4` or `8`); writes one JSON per run from rank 0 |
 | `petit_hops.py` | `--hops` / `--hop-table`: decodes TokenSpeed's `TOKENSPEED_PETIT_TRACE=1` trace region (8-call ring of `s_memrealtime` stamps per kernel, CTA and site, plus `MegaMoETracePing` stamps), aligns ranks' clocks (X = ping RTT/2, offsets interpolated between the pings) and derives the hop chain (`CHAIN`: hop1..hop5, owner and producer local work, tile, epilogue, node gaps) per rank and max over ranks ; `combine_ctas` / `combine_table` (printed by `--hop-table`): per rank, the fused combine's CTAs that left after adding their stage-two tickets (combine site 2 without site 5, `TOKENSPEED_PETIT_COMBINE_REDUCERS`) and the reducers (site 4 peers seen, site 5 reduce done), counts per call and times from the call's start |
 | `petit_capacity_table.py` | No GPU (`board/no-gpu/no-gpu-run`, the `cpu-tests` stand-in): from a TokenSpeed tree's own workspace layout code (upstream `_megamoe_config`, #4071 on), per Petit profile and EP size the largest per-rank capacity (`_largest_max_tokens_per_rank`), what refuses one 32-token block above it (the workspace area, or the solution id's 11-bit block count at 65504), and the exchange's physical bytes per GPU (what `VmmSymmetricHeap.Allocate` backs: own control record and receive slot, padding, private area); `--capacity PROFILE:EP:TOKENS` adds a row with the parts, or `refused [...]` where the tree does not fit it. Test: `test_petit_capacity_table.py` |
-| `test_petit_layer.py` | Non-GPU tests: arguments, default token lists, Petit's 1024-token limit, test-source extraction, `--rows` read by `range_compare.py summarize`, `--fit` line and split-chunk arithmetic, `--stages` arithmetic (stage split, marker cost, closure, CSV columns), the launch wrapper, the step-timing writer taken from its diff, `--stages graph` harvesting every sampled replay with its own timing points (fake device events), `distinct_local_experts`, `--stage-table`, `--project` and its required model counts, `--post` geometry and ops, `--stage2-tile` forcing and labels, `--post fused-*`, `--shared-expert` arguments, labels and the fork's orders (fake stream fork; `fork-join-main` under a faked capture, `fork-before-router`), the `--router-standin` stand-in and `--traced-exit` (fake libc) |
+| `test_petit_layer.py` | Non-GPU tests: arguments, default token lists, Petit's 1024-token limit, test-source extraction, `--rows` read by `range_compare.py summarize`, `--fit` line and split-chunk arithmetic, `--stages` arithmetic (stage split, marker cost, closure, CSV columns), the launch wrapper, the step-timing writer taken from its diff, `--stages graph` harvesting every sampled replay with its own timing points (fake device events), `distinct_local_experts`, `--stage-table`, `--project` and its required model counts, `--post` geometry and ops, `--stage2-tile` forcing and labels, the decode modes recorded from `Kernels`' arguments (fake Petit), `--post fused-*`, `--shared-expert` arguments, labels and the fork's orders (fake stream fork; `fork-join-main` under a faked capture, `fork-before-router`), the `--router-standin` stand-in and `--traced-exit` (fake libc) |
 
 The layer is the test's, never a copy: `petit_layer.py` imports
 `tokenspeed-kernel/test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py` from `--ts-src` by path
@@ -53,6 +53,17 @@ so `--tokens 1024,2048,3072,4096 --capacity 4096` times calls above 1024 rows. F
 `_make_plan` sets it to the largest capacity that fits, or `PETIT_MAX_TOKENS_PER_RANK`); on such a plan
 `--capacity N` sets that field instead and asserts the workspace's `MegaMoeConfig.max_tokens_per_rank` is N, and
 the default leaves the test's value (recorded with the plan in the JSON).
+
+**Decode modes launched.** The `petit_switches` label names the `TOKENSPEED_PETIT_*` variables set, not what ran
+(on TokenSpeed `users/jerryyin/petit-decode-modes` at ed1e16ac an unset mode switch is on at EP8 for DeepSeek V4.1
+Flash and off at EP4), so every result also records `decode_modes`, read from what Petit's launch path received: the
+truthy arguments of each `MegaMoESolutionAdapter.Kernels` call of that token count, bound by the tree's own signature
+(`fuse_stage2`, the `MegaMoEStage12` launch; `split_hot_experts`; `pipelined_dispatch`; `compute_inter=<columns>`;
+on the rebuild branch's 42a01f71 also `share_w2`, `weight_policy`, `input_bf16`), every rank's calls as one label
+(`+` within a launch's set, a space between distinct sets, `none` for the old kernels), per rank in `per_rank`, the
+tree's `Kernels` parameters as `petit_kernels_args`, and the `--rows` column `decode_modes` (empty for older JSONs;
+add it to `range_compare.py --key`). `TOKENSPEED_PETIT_DIRECT_ROUTES` (42a01f71) is decided before `Kernels` and is
+not seen.
 
 **Petit's launch choices.** Per call Petit picks a producer geometry (`cta56`, `cta64`, `cta128`,
 `cta192`: the dispatch's producer blocks, `_select_mega_moe_producer_geometry`) and a stage-1 tile
