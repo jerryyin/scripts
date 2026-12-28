@@ -192,6 +192,52 @@ def test_petit_launch_needs_rows_and_takes_input_bf16_alone(tmp_path):
     assert stages.index("MegaMoEStage1Early") < stages.index("MegaMoEStage2")
 
 
+@pytest.mark.parametrize("bf16,first,group,warps,prompt,expected", [
+    (True, "MegaMoEStage1", 64, 8, False, "m64_w8"),
+    (False, "MegaMoEStage12Combine", 64, 8, True, "m128_w8_fused_prompt"),
+    (False, "MegaMoEStage12Combine", 64, 8, False, "m64_w8"),
+    (False, "MegaMoEStage1", 128, 8, False, "m128_w8"),
+    (False, "MegaMoEStage1Early", 64, 8, False, "m64_w8"),
+    (False, "MegaMoEStage12", 64, 4, False, "m64_w4"),
+    (True, "MegaMoEStage1", 32, 4, False, "m32"),
+    (False, "MegaMoEStage1", None, 8, False, "unknown"),
+])
+def test_petit_launch_reports_first_warmup_tile(monkeypatch, bf16, first, group, warps, prompt, expected):
+    """The packed tile query predicts fusion even for BF16. Decode can use the same launch name as fused prompt."""
+    pytest.importorskip("torch")
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    streams = SimpleNamespace(native_stream=None)
+    monkeypatch.setitem(sys.modules, "lib", SimpleNamespace(streams=streams))
+    monkeypatch.setitem(sys.modules, "lib.streams", streams)
+
+    @dataclass(init=False)
+    class Params(SimpleNamespace):
+        input_bf16: bool = False
+
+    stage1 = SimpleNamespace(Config=SimpleNamespace(kGroupM=group))
+    if prompt:
+        stage1.PromptInput = SimpleNamespace(kGroupM=128)
+
+    def invoke(params, compile_only):
+        assert compile_only and params.input_bf16 == bf16
+        getattr(mod, first).warmup(params.input_tokens, stage1, num_warps=warps)
+        if first != "MegaMoEStage12Combine":
+            mod.MegaMoECombine.warmup(object(), num_warps=8)
+        return 0
+
+    adapter = SimpleNamespace(Config=SimpleNamespace(kHiddenSize=8, kComputeHiddenSize=8, kInterDim=16), Invoke=invoke)
+    jit = SimpleNamespace(warmup=lambda *args, **kw: SimpleNamespace(asm={"amdgcn": ASM_A}))
+    mod = SimpleNamespace(_MegaMoESolution=lambda sid: adapter, MegaMoEParams=Params, MegaMoELiveRows=None,
+                          MegaMoEStage1Tile=lambda sid, rows: "m128_w8_fused_prompt", MegaMoECombine=jit)
+    setattr(mod, first, jit)
+    config = SimpleNamespace(_solution_id_for_tokens=lambda rows: 1)
+    asm, info = pcc._compile_petit_launch(mod, config, 8, 32768, 32768, input_bf16=bf16)
+    assert asm == ASM_A and info["launches"].startswith(first + ":")
+    assert info["stage1_tile"] == expected
+
+
 def test_asm_field_reads_amdhsa_metadata():
     asm = "\t.sgpr_count:     40\n\t.vgpr_count:     104\n\t.vgpr_spill_count: 0\n"
     assert pcc._asm_field(asm, ".vgpr_count:") == "104"
