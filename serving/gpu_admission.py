@@ -4132,20 +4132,14 @@ def point_served_env(point: Path) -> tuple[dict[str, str] | None, str]:
     import shlex
 
     point = Path(point)
-    for emit in sorted(point.glob("*.emit.json")) + [point / "emit.json"]:
-        if not emit.is_file():
-            continue
-        try:
-            record = json.loads(emit.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(record, dict) or not isinstance(record.get("server_env"), dict):
+    for emit_name, record in _emit_records(point):
+        if not isinstance(record.get("server_env"), dict):
             continue
         env = {name: str(value) for name, value in record["server_env"].items()}
         job_name = Path(str(record.get("emitted_job") or "")).name
         job = point / job_name if job_name else None
         if job is None or not job.is_file():
-            return None, f"{emit.name}: its emitted job {job_name or '(none named)'} is not kept in the point"
+            return None, f"{emit_name}: its emitted job {job_name or '(none named)'} is not kept in the point"
         files: list[str] = []
         for line in job.read_text(encoding="utf-8").splitlines():
             match = _JOB_ENV_FILES.match(line.strip())
@@ -4164,7 +4158,7 @@ def point_served_env(point: Path) -> tuple[dict[str, str] | None, str]:
                 env.pop(name, None)
             else:
                 env[name] = str(value)
-        return env, (f"{emit.name} server_env, then {', '.join(used) or 'no env file'} ({job_name}'s --env-file), "
+        return env, (f"{emit_name} server_env, then {', '.join(used) or 'no env file'} ({job_name}'s --env-file), "
                      "then its recipe_argv env")
     return None, "no emit record (*.emit.json or emit.json) with a server_env"
 

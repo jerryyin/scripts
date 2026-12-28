@@ -212,6 +212,8 @@ class RecipeLayoutTest(unittest.TestCase):
             fallback.write_text(json.dumps({"engine": "vllm", "config": "/cfg/other.json"}))
             self.assertEqual(self.g.point_engine(point), "vllm")
             self.assertEqual(self.g.point_layout_source(point), ("agentic-vllm-dep8-c1024", "a.job.emit.json"))
+            self.assertEqual(self.g.point_served_env(point),
+                             (None, "a.job.emit.json: its emitted job (none named) is not kept in the point"))
             self.assertEqual(self.g.point_layout_source(point, fallback), ("other", f"--emit {fallback}"))
             self.assertIsNone(self.g.point_engine(point, point / "a.job.emit.json"))
             self.assertEqual(self.g.point_layout_source(point, point / "0.emit.json"), (None, None))
