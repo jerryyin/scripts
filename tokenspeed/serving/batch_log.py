@@ -407,7 +407,7 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            snapshot and interpolated over a window. Definition: serving/README.md.
        batch_log.py books --ts LABEL=ITL_JSON --ref LABEL=STEPS_JSON --ref-itl ITL_JSON --request-times RT_JSON
                     [--steer-fit A,B,...] [--side-hour NAME=SIDES:HOURS]... [--hour] [--spread NAME=ENGINE:A,B]...
-                    [--even-spread ENGINE=NAME]... [--even-ref LABEL] [--read LABEL]... [--rungs R,...]
+                    [--even-spread ENGINE=NAME]... [--even-ref LABEL] [--read LABEL]... --rungs R,...
                     [--min-passes 30] [--out-json PATH]
            both engines' rounds side by side (BOOKS_RULE): the per-round table (count, rate, length, work summed, a
            rank and on the busiest rank, time outside rounds, acceptance), each kind at equal work by fits (with SE)
@@ -415,8 +415,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            busiest-GPU imbalance, host gaps, the rest) in pooled ms per output token and ITL p90 ms, priced in total
            tok/s/GPU (request_times.py STEER_RULE) and P90 interactivity, the reference's model from its rounds, the
            P90 model, the spreads and the gap in each score against the rungs.
-       batch_log.py rank --itl ITL_JSON --books BOOKS_JSON --candidates JSON [--served LO,HI] [--sum LABEL=ID,...]...
-                    [--spacing ID=REPLAY_JSON:LABEL:NODE_H:ENG_D]... [--budget 32768] [--hour] [--no-solve]
+       batch_log.py rank --itl ITL_JSON --books BOOKS_JSON --candidates JSON --served LO,HI --budget N [--sum LABEL=ID,...]...
+                    [--spacing ID=REPLAY_JSON:LABEL:NODE_H:ENG_D]... [--hour] [--no-solve]
                     [--even-spread ENGINE=NAME]... [--even-ref LABEL] [--out-json PATH]
            candidate changes as closed-loop predictions (RANK_RULE): each predicted with the prompt-carrying round
            held fixed (A), following its load (B) and following the closed loop's prompt arrival (Bc), in pooled ms,
@@ -4935,10 +4935,10 @@ def itl_budget_main(argv):
                     help="--hold-replay: the extend pass's us a busiest-rank prompt token (e.g. the by-max Mix fit's "
                          "slope), added to --hold-mix-slope's term (QUEUE_REPLAY_RULE; turns on the per-rank queue); "
                          "with it --hold-mix-slope may be 0")
-    ap.add_argument("--hold-cost-weight", type=float, default=0.16,
-                    help="--hold-replay cost: vLLM's --prefill-hold-ttft-weight (default 0.16, the reference recipe's)")
-    ap.add_argument("--hold-cost-max-wait", type=float, default=3.0,
-                    help="--hold-replay cost: vLLM's --prefill-hold-max-wait s (default 3.0, the reference recipe's)")
+    ap.add_argument("--hold-cost-weight", type=float,
+                    help="required for a cost replay: vLLM's --prefill-hold-ttft-weight")
+    ap.add_argument("--hold-cost-max-wait", type=float,
+                    help="required for a cost replay: vLLM's --prefill-hold-max-wait in seconds")
     ap.add_argument("--hold-cost-model", metavar="F,A,B",
                     help="--hold-replay cost: the extend pass's extra ms over a decode-only pass, F + A x busiest-rank "
                          "ktok + B x summed ktok (default: the window's non-negative least-squares fit)")
@@ -5086,12 +5086,17 @@ def itl_budget_main(argv):
                     raise ValueError
             except ValueError:
                 ap.error("--hold-cost-model F,A,B: three numbers >= 0")
-        if a.hold_cost_weight <= 0 or a.hold_cost_max_wait <= 0:
+        cost = {"weight": a.hold_cost_weight, "max_wait_s": a.hold_cost_max_wait, "model": cmodel}
+        if any(h[1] == "cost" for h in holds):
+            try:
+                _require_hold_cost(cost)
+            except ValueError as e:
+                ap.error(str(e))
+        if any(v is not None and v <= 0 for v in (a.hold_cost_weight, a.hold_cost_max_wait)):
             ap.error("--hold-cost-weight and --hold-cost-max-wait: above 0")
         hold = [{"holds": holds, "floor": a.hold_floor, "mix_slope_ms": x / 1e3, "acceptance": a.acceptance,
                  "cap": a.hold_cap, "max_slope_ms": a.hold_max_slope / 1e3, "verify_rows": a.verify_rows,
-                 "cost": {"weight": a.hold_cost_weight, "max_wait_s": a.hold_cost_max_wait, "model": cmodel}}
-                for x in slopes]
+                 "cost": cost} for x in slopes]
     records = aiperf_chunk_records(a.aiperf) if a.aiperf else None
     if a.log is None:
         if records is None:
@@ -6017,6 +6022,11 @@ def hold_replay_band(hr, band):
     return hr
 
 
+def _require_hold_cost(cost):
+    if not cost or cost.get("weight") is None or cost.get("max_wait_s") is None:
+        raise ValueError("cost replay needs --hold-cost-weight and --hold-cost-max-wait")
+
+
 def hold_replay(passes, holds, floor=14, mix_slope_ms=None, acceptance=None, cap=262144, fit_max_ms=None,
                 max_slope_ms=0.0, cost=None, verify_rows=0):
     """HOLD_REPLAY_RULE over carried_view's passes. holds: [(label, hold, floor or None for the default floor[,
@@ -6045,9 +6055,7 @@ def hold_replay(passes, holds, floor=14, mix_slope_ms=None, acceptance=None, cap
                          "Qw and Qc (pass_timeline's carried view)")
     model = None
     if any(h[1] == "cost" for h in holds):
-        cost = dict(cost or {})
-        cost.setdefault("weight", 0.16)
-        cost.setdefault("max_wait_s", 3.0)
+        _require_hold_cost(cost)
         dms = [p["ms"] for p in seq if p["kind"] == "decode-only" and (fit_max_ms is None or p["ms"] < fit_max_ms)]
         dmean = sum(dms) / len(dms) if dms else 0.0
         if cost.get("model"):
@@ -10670,10 +10678,11 @@ def _load_request_times_module():
 
 
 def books(it, st, ref_itl, rt, this_label, ref_label, steer_fit_labels=(), side_hours=(), this_is_side=True,
-          rungs=(0.75, 0.80, 0.85, 0.90, 0.95, 1.0), spreads=(), min_passes=30, reads=(), even_spread=None,
-          even_ref=None):
+          rungs=None, spreads=(), min_passes=30, reads=(), even_spread=None, even_ref=None):
     """BOOKS_RULE over one TokenSpeed run against the reference; even_spread {engine: --spread group name} and
     even_ref (a request_times label) as BOOKS_EVEN_RULE takes them."""
+    if rungs is None:
+        raise ValueError("books needs rungs")
     recs = {r["label"]: r for r in rt["inputs"]}
     read_rows = []
     for lab in reads or (this_label, ref_label):
@@ -11145,7 +11154,7 @@ def books_main(argv):
                     "(BOOKS_EVEN_RULE; default: the largest of the groups tagged ENGINE); repeatable")
     ap.add_argument("--even-ref", metavar="LABEL", help="the request_times label whose total and P90 the even bars "
                     "scale (BOOKS_EVEN_RULE; default: the --ref run)")
-    ap.add_argument("--rungs", default="0.75,0.80,0.85,0.90,0.95,1.0")
+    ap.add_argument("--rungs", required=True, metavar="R,...", help="score ratios to compare against the reference")
     ap.add_argument("--min-passes", type=int, default=30)
     ap.add_argument("--read", action="append", default=[], metavar="LABEL",
                     help="a request_times label to tabulate in the reads table (default: both runs; repeatable)")
@@ -11338,8 +11347,10 @@ def _rank_base(tl):
             "interval_s": summ["window_s"] / (km["n"] + kp["n"]) if (km["n"] + kp["n"]) else None}
 
 
-def rank_predict(itl, books, spec, rtm=None, budget=32768, hour=False):
+def rank_predict(itl, books, spec, rtm=None, budget=None, hour=False):
     """RANK_RULE: one spec's A, B and Bc predictions in pooled ms, P90 interactivity and total tok/s/GPU."""
+    if budget is None:
+        raise ValueError("rank needs a per-rank prompt-token budget")
     rtm = rtm or _load_request_times_module()
     tl, band = itl["timeline"], itl.get("itl_band")
     fit = books["steer_fit"]
@@ -11476,8 +11487,7 @@ def _rank_solve(itl, books, spec, key, score, bar, rtm, budget, hour, pred="A", 
     return lo
 
 
-def rank(itl, books, cands, served=(0.42, 0.78), sums=(), budget=32768, hour=False, solve=True, even_spread=None,
-         even_ref=None):
+def rank(itl, books, cands, served, sums=(), budget=None, hour=False, solve=True, even_spread=None, even_ref=None):
     """RANK_RULE over a candidate list [{id, name, spec, discount, node_h, eng_d, ...}]; even_spread and even_ref as
     rank_even takes them."""
     rtm = _load_request_times_module()
@@ -11537,12 +11547,10 @@ def rank(itl, books, cands, served=(0.42, 0.78), sums=(), budget=32768, hour=Fal
                 x["shortfall_p90"] = max(0.0, ev["p90"]["bar"] - x["p90_interactivity"])
                 x["shortfall_total"] = max(0.0, ev["total"]["bar"] - x["total"])
                 if solve and pk in ("Ar", "Bcr"):
-                    x["extra_d_for_p90"] = _rank_solve(itl, books, spec, "d", "p90", ev["p90"]["bar"], rtm, budget, hour, pk)
-                    x["extra_d_for_total"] = _rank_solve(itl, books, spec, "d", "total", ev["total"]["bar"], rtm, budget,
-                                                         hour, pk)
-                    x["extra_a_for_p90"] = _rank_solve(itl, books, spec, "a", "p90", ev["p90"]["bar"], rtm, budget, hour, pk)
-                    x["extra_a_for_total"] = _rank_solve(itl, books, spec, "a", "total", ev["total"]["bar"], rtm, budget,
-                                                         hour, pk)
+                    for key in ("d", "a"):
+                        for score in ("p90", "total"):
+                            x[f"extra_{key}_for_{score}"] = _rank_solve(
+                                itl, books, spec, key, score, ev[score]["bar"], rtm, budget, hour, pk)
             res["by_served"][rl] = one
         sums_out.append(res)
     return {"rule": RANK_RULE, "served": list(served), "baseline": now, "baseline_lower_ratio": now_lower,
@@ -11617,7 +11625,7 @@ def render_rank(res):
 
 
 def rank_main(argv):
-    """batch_log.py rank --itl ITL_JSON --books BOOKS_JSON --candidates JSON [--served LO,HI] [--sum LABEL=ID,...]..."""
+    """batch_log.py rank --itl ITL_JSON --books BOOKS_JSON --candidates JSON --served LO,HI --budget N [--sum LABEL=ID,...]..."""
     import argparse, json
     ap = argparse.ArgumentParser(prog="batch_log.py rank", description="candidate changes predicted in both scores, "
                                  "ranked by gain on the lower score ratio per cost, and sums judged against even (RANK_RULE)")
@@ -11631,10 +11639,10 @@ def rank_main(argv):
     ap.add_argument("--spacing", action="append", default=[], metavar="ID=REPLAY_JSON:LABEL:NODE_H:ENG_D",
                     help="add a candidate ID priced from an itl-budget --hold-replay --out-json's cadence LABEL against "
                     "its count row (RANK_SPACING_RULE), at cost NODE_H + ENG_D; repeatable")
-    ap.add_argument("--served", default="0.42,0.78", help="served-to-benchmark ratio range LO,HI for discounted "
-                    "candidates (default 0.42,0.78)")
+    ap.add_argument("--served", required=True, metavar="LO,HI",
+                    help="served-to-benchmark ratio range for discounted candidates")
     ap.add_argument("--sum", action="append", default=[], metavar="LABEL=ID,ID,...")
-    ap.add_argument("--budget", type=int, default=32768)
+    ap.add_argument("--budget", type=int, required=True, help="prompt-token budget per rank per pass")
     ap.add_argument("--hour", action="store_true", help="the run is an hour (default: a side, moved to an hour by the "
                     "books' first side-to-hour basis)")
     ap.add_argument("--no-solve", action="store_true", help="skip the extra-d / extra-a bisection of each --sum")
