@@ -455,7 +455,7 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   --b JSON... [--fit-from LO] [--show]` sets two engines' hours side by side per bin with the run-to-run sd, the
   excess at either side's distribution and a line of the difference (`CARRIED_COMPARE_RULE`). The view also bins the
   decode-only passes by summed and by the busiest rank's rows (`decode_bins`). `batch_log.py books --ts LABEL=ITL_JSON
-  --ref LABEL=STEPS_JSON --ref-itl ITL_JSON --request-times RT_JSON [--steer-fit ...] [--side-hour NAME=SIDES:HOURS]
+  --ref LABEL=STEPS_JSON --ref-itl ITL_JSON --request-times RT_JSON --rungs R,... [--steer-fit ...] [--side-hour NAME=SIDES:HOURS]
   [--spread NAME=ENGINE:A,B] [--read LABEL] [--hour] [--out-json F]` (`BOOKS_RULE`) sets a TokenSpeed run (`itl-budget
   --timeline --carried-view --aiperf --band --chunk-split --step-split --step-split-model both`) beside vLLM's
   (`vllm-steps --dp-steps --carried-view --acceptance`): the per-round table of both engines, each kind of round at
@@ -467,11 +467,11 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   with the even bars (`BOOKS_EVEN_RULE`: the reference less twice the larger of the two engines' spreads, a `context`
   group's bar beside it; `--even-spread ENGINE=NAME` makes the `--spread` group NAME, whatever its tag, that engine's
   spread instead of the largest of its tagged groups, and `--even-ref LABEL` scales the bars from that hour's scores
-  instead of the `--ref` run's: the campaign passes the reference's three admitted hours and its hour h2; test
-  `test_even_bars_take_the_named_spread_group_and_reference_hour`); `--against EARLIER_BOOKS_JSON` adds what changed since an earlier run's books on the same
+  instead of the `--ref` run's). See `test_even_bars_take_the_named_spread_group_and_reference_hour`.
+  `--against EARLIER_BOOKS_JSON` adds what changed since an earlier run's books on the same
   reference, row by row and piece by piece, each piece booked to its kind of round and priced in both scores
-  (`BOOKS_AGAINST_RULE`); tests in `test_batch_log.py`. `batch_log.py rank --itl ITL_JSON --books BOOKS_JSON --candidates JSON [--served
-  LO,HI] [--sum LABEL=ID,...] [--budget N] [--hour] [--out-json F]` (`RANK_RULE`) predicts each candidate change (a
+  (`BOOKS_AGAINST_RULE`); tests in `test_batch_log.py`. `batch_log.py rank --itl ITL_JSON --books BOOKS_JSON --candidates JSON --served
+  LO,HI --budget N [--sum LABEL=ID,...] [--hour] [--out-json F]` (`RANK_RULE`) predicts each candidate change (a
   `closed_loop_predict` spec, plus `ttft_s`) on the run the books priced, with the prompt-carrying round held (A),
   following its load (B), following the closed loop's prompt arrival (Bc) and with the decode rows the closed loop
   frees (Ar, Bcr), in pooled ms, P90 interactivity and total tok/s/GPU (`STEER_RULE` closed loop over the books'
@@ -496,10 +496,12 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   rows, the decode-only and the Mix pass, and against the count gate at the same mean interval (the counts F to F + 6
   interpolated); `MS` `match` replays the hold whose mean interval is the count gate's. The per-rank queue
   (`QUEUE_REPLAY_RULE`; `--hold-replay LABEL=MS[@FLOOR][/ALPHA[:KEEP][<TOKENS]]` with `MS` also `count` or `cost`,
-  `--hold-max-slope US`, `--hold-cost-weight 0.16`, `--hold-cost-max-wait 3.0`, `--hold-cost-model F,A,B`) keeps each
-  rank's prompt tokens across the intervals: `/ALPHA` caps each rank's chunk at ALPHA x the round's mean chunk and
+  `--hold-max-slope US`) keeps each rank's prompt tokens across the intervals.
+  `/ALPHA` caps each rank's chunk at ALPHA x the round's mean chunk and
   carries the rest (`:KEEP` never holds a token back more than KEEP extend passes; `<TOKENS` caps only a pass whose
-  summed tokens the ranks would run are below TOKENS, a cap in light rounds only), `cost` releases by vLLM's
+  summed tokens the ranks would run are below TOKENS, a cap in light rounds only). A `cost` replay requires
+  `--hold-cost-weight W` and `--hold-cost-max-wait SECONDS`. It uses the window fit unless given
+  `--hold-cost-model F,A,B` and releases by vLLM's
   cost-based prefill hold (`PrefillHoldPolicy`: TTFT rent against the stall cost of an unfilled or unbalanced round,
   the max wait, every rank together); per cadence the busiest over mean prompt tokens, the carried tokens and their
   wait, the releases by reason, the extend passes' p90 ms and, with `--band`, the ITL p90 by the band identity
