@@ -413,7 +413,7 @@ export TS_SRC="$T" TS_KERNEL_TEST="$T/tokenspeed-kernel/test" CPU_TESTS_PLATFORM
 export PYTHONPATH="$TK/tokenspeed/cpu-tests:$T/tokenspeed-kernel/python:$T/tokenspeed-kernel-amd/python:$T/python"
 export PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 "$TK/board/no-gpu/no-gpu-run" -- python3 -m pytest -q -s -p no:cacheprovider \
-    "$TK/tokenspeed/petit-layer/test_petit_layer.py" -k 'route_i8_reference or compare_exact or test_ready'
+    "$TK/tokenspeed/petit-layer/test_petit_layer.py" -k 'route_i8_reference or compare_exact or test_ready or fused_prompt'
 ```
 
 ## Check ready tiles before timing
@@ -442,3 +442,24 @@ on="TOKENSPEED_PETIT_READY_TILES=1 TOKENSPEED_PETIT_SHARE_INPUT=0"
 1. Run the pair with `--petit off "$T" "$off" --petit on "$T" "$on"` and `--petit-args "$args --check-only"`. This runs the usual eager, capture, replay, one-stream and numerical checks. It skips repetition warmups, timings and stage marks even if the runner adds `--stages`. The first-call compilation diagnostic remains. Each result has empty `timing_ms` and contributes no CSV rows.
 2. Require both commands and windows to pass. With `D` set to that pair's output directory, run `python3 "$PL" --compare-exact "$D"/petit-rep1/L9-{off,on}.json --switch TOKENSPEED_PETIT_READY_TILES`. Stop on failure. This checks the clean source, tool, runtime, placement and routing records, every requested size, every rank's three refreshes and timed-input reference, replay, input, routed output and sum through the fork's final add. A failing BF16 diagnostic is allowed only under the exact weighted 8-bit reference.
 3. Run the pair in a fresh directory with `--petit-args "$args"`. Each side checks the actual return selectors and gathers all ranks' verdicts before timing. `--unmarked-only` suppresses the runner's extra marked passes. Repeat the window and exact comparisons on this pair before reading `--rows`. The comparator compares the two files of one phase. The caller controls the sequence and must keep the two phases' settings identical except for `--check-only` and output paths.
+
+## Fused prompt experiment
+
+Use the placed eager prompt settings above with `--petit-tokens 32768,26934`, the all-step counts for layer 9, hash dispatch and `--petit-unmarked`. Leave `TOKENSPEED_PETIT_READY_TILES` unset, including on the control. Use the following ENV strings with the existing runner.
+
+```bash
+set -euo pipefail
+off="TOKENSPEED_PETIT_FUSED_PROMPT=0 TOKENSPEED_PETIT_SHARE_INPUT=0"
+on="TOKENSPEED_PETIT_FUSED_PROMPT=1 TOKENSPEED_PETIT_SHARE_INPUT=0"
+```
+
+First require the target tree's distributed `fused_prompt_ep8` selection test on all eight ranks. The layer queries `MegaMoEFusedPrompt(solution_id, num_tokens)` in the distributed test's Petit launch module at each size. This must return the actual Boolean dispatch decision. A missing selector, a fallback, active ready tiles or active input sharing stops the run. The existing launch wrapper also checks the actual `Kernels` request for `fused_prompt`, `route_i8`, `ready_tiles` and `share_input`. This catches a selector bypass due to input layout. Use the distributed test to verify execution.
+
+The caller runs the off/on pair with `--check-only` first and requires both admitted windows and a successful comparison before launching the timed pair in a new directory. Compare again after timing. For each pair set `D` to its directory and run
+
+```bash
+set -euo pipefail
+python3 "$TK/tokenspeed/petit-layer/petit_layer.py" --compare-exact "$D"/petit-rep1/L9-{off,on}.json --switch TOKENSPEED_PETIT_FUSED_PROMPT
+```
+
+The JSON adds `"experiment": "fused_prompt"` and `results[].per_rank[].fused_prompt` (false off, true on). Both phases retain launch geometry, input, routed and final output digests and the three refreshes plus the timed-input reference. The weighted route-i8 check must pass exactly. BF16 remains diagnostic. Each precheck result has `timing_ms={}`, while a timed result has only `timing_ms.eager`. The CSV switch label includes `experiment=fused_prompt`. The campaign reader can keep calling `check_ready_record(record)` to validate each placed record and normalize its plan before comparing a timed side to its own precheck.

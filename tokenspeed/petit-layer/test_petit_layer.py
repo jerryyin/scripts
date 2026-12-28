@@ -566,6 +566,156 @@ def test_compare_exact_ready_requires_all_verdicts_and_replays():
         petit_layer.compare_exact(off, on, petit_layer.READY_TILES)
 
 
+def test_fused_prompt_dispatch(petit_cpu, monkeypatch):
+    mod, _, config = petit_cpu
+    launch = mod._petit_launch_module()
+    args = ready_args("eager", "32768,26934", "--unmarked-only")
+    switches = {petit_layer.FUSED_PROMPT: "1", petit_layer.SHARE_INPUT: "0"}
+    monkeypatch.setattr(launch, "kShareInputForced", False)
+    monkeypatch.setattr(launch, "kReadyTilesForced", False)
+    monkeypatch.delattr(launch, "MegaMoEFusedPrompt", raising=False)
+    with pytest.raises(ValueError, match="requires MegaMoEFusedPrompt"):
+        petit_layer.check_ready_dispatch(mod, config, args, switches)
+    monkeypatch.setattr(launch, "MegaMoEFusedPrompt", lambda solution, n: n == 32768, raising=False)
+    with pytest.raises(ValueError, match="selection at 26934"):
+        petit_layer.check_ready_dispatch(mod, config, args, switches)
+    for selected in (False, True):
+        switches[petit_layer.FUSED_PROMPT] = str(int(selected))
+        monkeypatch.setattr(launch, "MegaMoEFusedPrompt", lambda solution, n: selected)
+        assert petit_layer.check_ready_dispatch(mod, config, args, switches) == {32768: selected, 26934: selected}
+    monkeypatch.setattr(launch, "kReadyTilesForced", True)
+    with pytest.raises(ValueError, match="selection at 32768"):
+        petit_layer.check_ready_dispatch(mod, config, args, switches)
+    args.weights = "random"
+    with pytest.raises(ValueError, match="placed sparse"):
+        petit_layer.check_ready_dispatch(mod, config, args, switches)
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_fused_prompt_kernel_request(petit_cpu, monkeypatch, selected):
+    from tokenspeed_kernel.thirdparty.gluon_petit import load_petit_kernel
+
+    petit = load_petit_kernel()
+    adapter = petit_cpu[0]._petit_launch_module().MegaMoESolutionAdapter
+    monkeypatch.setattr(petit, "_select_mega_moe_producer_geometry", lambda *args: None)
+    monkeypatch.setattr(adapter, "Kernels", lambda *args, **kwargs: kwargs)
+    monkeypatch.setattr(petit_layer.Forcing, "launched", set())
+    petit_layer.install_forcing(fused_prompt=selected)
+    obj = types.SimpleNamespace(Config=types.SimpleNamespace(kProducerBlocks=56))
+    good = {"route_i8": True}
+    if selected:
+        good["fused_prompt"] = True
+    assert adapter.Kernels(obj, True, True, True, **good) == good
+    assert petit_layer.Forcing.launched == {(56, True, True)}
+    for bad in ({"fused_prompt": not selected}, {"route_i8": False}, {"ready_tiles": True}, {"share_input": True}):
+        with pytest.raises(ValueError, match="kernel request"):
+            adapter.Kernels(obj, True, True, True, **(good | bad))
+    if selected:
+        with pytest.raises(ValueError, match="kernel request"):
+            adapter.Kernels(obj, True, True, True, route_i8=True)
+
+
+def fused_pair(check_only=True):
+    pair = ready_pair()
+    for selected, record in zip((False, True), pair):
+        record["experiment"] = "fused_prompt"
+        switches = record["petit_switches"]
+        switches[petit_layer.FUSED_PROMPT] = switches.pop(petit_layer.READY_TILES)
+        record["args"]["check_only"] = check_only
+        result = record["results"][0]
+        result["routing"] = {"experts_hit": 384}
+        for rank in result["per_rank"]:
+            rank["fused_prompt"] = selected
+        if not check_only:
+            dt = petit_layer.dist_timing
+            reps = [dt.reduce_repetition([[v]] * 8) for v in (1, 2, 3)]
+            result["timing_ms"]["eager"] = dict(dt.aggregate(reps), per_repetition=reps)
+    return pair
+
+
+@pytest.mark.parametrize("check_only", [True, False])
+def test_compare_exact_fused_prompt_cli(tmp_path, capsys, check_only):
+    off, on = fused_pair(check_only)
+    for record in (off, on):
+        rows = petit_layer.record_rows(record)
+        assert len(rows) == (0 if check_only else 3)
+        assert all("experiment=fused_prompt" in row["petit_switches"] for row in rows)
+        (tmp_path / record["args"]["out"]).write_text(json.dumps(record))
+    cmd = ["--compare-exact", str(tmp_path / "off"), str(tmp_path / "on")]
+    assert petit_layer.main([*cmd, "--switch", "TOKENSPEED_PETIT_FUSED_PROMPT"]) == 0
+    out = capsys.readouterr().out
+    assert "experiment=fused_prompt selection=off,on" in out
+    assert "rows=32768 exact_io=True off_pass=True on_pass=True" in out
+    for extra in ([], ["--switch", petit_layer.READY_TILES]):
+        with pytest.raises(SystemExit):
+            petit_layer.main([*cmd, *extra])
+    for pair in ((on, off), (off, off), (off, fused_pair(not check_only)[1]), ready_pair()):
+        with pytest.raises(ValueError):
+            petit_layer.compare_exact(*pair, petit_layer.FUSED_PROMPT)
+
+
+def test_compare_exact_fused_prompt_rejects_matching_failures():
+    for field, value in (("mode", "graph"), ("reference", "bf16"), ("weights", "random"),
+                         ("router_standin", False), ("stage2_tile", "n128"), ("stages", True)):
+        pair = fused_pair()
+        for record in pair:
+            record["args"][field] = value
+        with pytest.raises(ValueError, match="placed sparse"):
+            petit_layer.compare_exact(*pair, petit_layer.FUSED_PROMPT)
+    for key, value in ((petit_layer.READY_TILES, "0"), (petit_layer.READY_TILES, "1"),
+                       (petit_layer.SHARE_INPUT, "1"), (petit_layer.SHARE_INPUT, None)):
+        pair = fused_pair()
+        for record in pair:
+            record["petit_switches"][key] = value
+        with pytest.raises(ValueError, match="SHARE_INPUT"):
+            petit_layer.compare_exact(*pair, petit_layer.FUSED_PROMPT)
+
+
+def test_compare_exact_fused_prompt_rejects_drift_and_fallback():
+    last = ("results", 0, "per_rank", 7)
+    invalid = [
+        ((), "experiment", None), (last, "timed_inputs_check", None),
+        ((*last, "check_steps", 2), "graph_equals_eager", False),
+        ((*last, "timed_inputs_check"), "finite", False),
+        ((*last, "timed_inputs_check"), "reference_pass", False),
+        ((*last, "shared_expert_check"), "equals_one_stream", False),
+        (("tokenspeed", "test", "route_i8", "tolerance"), "atol", 1), (("tokenspeed",), "dirty_paths", 1),
+        (("results", 0), "timing_ms", {"eager": {}}), (("results", 0), "per_rank", []),
+    ]
+    drift = [
+        (("profile", "plan"), "pre", "<function g at 0x123>"),
+        (("tool",), "dist_timing.py", "other"), (("runtime",), "torch", "other"),
+        (("routing_inputs", "counts"), "rec", "other"), (("routing_inputs", "placement"), "plan", "other"),
+        (last, "fused_prompt", False), (last, "fused_prompt", None),
+    ]
+    for cases, both in ((invalid, True), (drift, False)):
+        for path, key, value in cases:
+            off, on = fused_pair()
+            for record in (off, on) if both else (on,):
+                parent = record
+                for part in path:
+                    parent = parent[part]
+                parent[key] = value
+            with pytest.raises(ValueError):
+                petit_layer.compare_exact(off, on, petit_layer.FUSED_PROMPT)
+    for key in ("input_sha256", "routed_sha256", "out_sha256"):
+        off, on = fused_pair()
+        on["results"][0]["per_rank"][7]["shared_expert_check"][key] = "changed"
+        with pytest.raises(ValueError, match=f"rank=7: missing or different {key}"):
+            petit_layer.compare_exact(off, on, petit_layer.FUSED_PROMPT)
+
+
+def test_compare_exact_fused_prompt_rejects_bad_timing():
+    off, on = fused_pair(False)
+    timing = on["results"][0]["timing_ms"]
+    timing["eager"]["per_repetition"].pop()
+    with pytest.raises(ValueError, match="eager"):
+        petit_layer.compare_exact(off, on, petit_layer.FUSED_PROMPT)
+    timing.clear()
+    with pytest.raises(ValueError, match="eager"):
+        petit_layer.compare_exact(off, on, petit_layer.FUSED_PROMPT)
+
+
 def test_counts_routing_reads_records_and_a_permutation(tmp_path) -> None:
     torch = pytest.importorskip("torch")
     base = ["--ts-src", "/ts", "--out", "o.json", "--profile", "x", "--tokens", "256"]
