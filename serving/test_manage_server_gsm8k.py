@@ -171,6 +171,46 @@ class Gsm8kRevisionTest(unittest.TestCase):
             self.assertEqual(client["dataset_pin"], str(out / "gsm8k-1.dataset.json"))
             self.assertEqual(client["dataset_revision"], REV)
 
+    def test_the_client_eval_batch_size_replaces_the_eval_configs(self) -> None:
+        """GSM8K_BATCH_RULE: --client-eval-batch-size gsm8k-1=N gives gsm8k-1 EvalScope's --eval-batch-size N in place
+        of the eval configuration's 32 (gsm8k-2 keeps 32); the emitted record and the job header name it; a client that
+        is not a gsm8k client, or N not a positive integer, is refused."""
+        config = (Path(AMD) / "apps/inference_engine_benchmark/config/serving/deepseek-v4.1-flash/tp4-fp8.json")
+        relative = next(c["eval_config"] for c in json.loads(config.read_text())["clients"] if c["name"] == "gsm8k-1")
+        env = {**os.environ, "AMD_TRACKING_ROOT": str(AMD), "PYTHONDONTWRITEBYTECODE": "1"}
+        with tempfile.TemporaryDirectory(dir=short_tmpdir()) as name:
+            tmp = Path(name)
+            (tmp / "ts" / relative).parent.mkdir(parents=True)
+            (tmp / "ts" / relative).write_text(EVAL_CONFIG)
+            git = ["git", "-C", str(tmp / "ts"), "-c", "user.name=t", "-c", "user.email=t@t"]
+            for words in (["init", "-q"], ["add", "-A"], ["commit", "-q", "-m", "eval config"]):
+                subprocess.run(git + words, check=True, capture_output=True)
+            argv = [sys.executable, str(HERE / "manage_server.py"), "run", "--config", str(config), "--model-path",
+                    "/m", "--tokenspeed-source", str(tmp / "ts"), "--inferencex", str(tmp / "infx"), "--run-dir",
+                    str(tmp / "run"), "--emit-job", str(tmp / "job.sh"), "--server-port", "32300", "--client-venv",
+                    str(tmp / "venv"), "--client", "gsm8k-1", "--client", "gsm8k-2"]
+            done = subprocess.run(argv + ["--client-eval-batch-size", "gsm8k-1=1024"], env=env, text=True,
+                                  capture_output=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            job = (tmp / "job.sh").read_text()
+            record = json.loads(done.stdout)
+            clients = {c["name"]: c for c in record["clients"]}
+            self.assertEqual(clients["gsm8k-1"]["eval_batch_size"], 1024)
+            self.assertNotIn("eval_batch_size", clients["gsm8k-2"])
+            self.assertEqual(record["client_eval_batch_size_overrides"], {"gsm8k-1": 1024})
+            self.assertIn("gsm8k-1 EvalScope --eval-batch-size 1024 (--client-eval-batch-size)", job)
+            self.assertEqual(job.count("--eval-batch-size 1024"), 2)  # the header's clients line and the command
+            self.assertEqual(job.count("--eval-batch-size 32"), 1)
+            for bad in ("smoke=64", "gsm8k-1=0", "gsm8k-1=x"):
+                with self.subTest(bad=bad):
+                    done = subprocess.run(argv + ["--client-eval-batch-size", bad], env=env, text=True,
+                                          capture_output=True)
+                    self.assertNotEqual(done.returncode, 0)
+                    self.assertIn("--client-eval-batch-size", done.stderr)
+        words = ["evalscope", "eval", "--datasets", "gsm8k"]
+        self.assertEqual(self.m.gsm8k_batch_words(words, 8), words + ["--eval-batch-size", "8"])
+        self.assertEqual(self.m.gsm8k_batch_words(words + ["--eval-batch-size", "32"], 8), words + ["--eval-batch-size", "8"])
+
     def test_an_eval_command_not_reading_the_hub_is_not_pinned(self) -> None:
         """Without --dataset-hub huggingface (EvalScope's default is ModelScope) or with another dataset beside
         gsm8k the command is the one before GSM8K_PIN_RULE; without a pin path it is unchanged too."""
