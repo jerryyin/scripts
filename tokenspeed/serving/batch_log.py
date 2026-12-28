@@ -11553,7 +11553,8 @@ def spacing_candidate(itl, replay, label, cid, node_h, eng_d, source=""):
             "ttft_s": h[wait] - c[wait] + (h["extend_ms_mean"] - c["extend_ms_mean"]) / 1e3,
             "spacing": {"count": {k: c[k] for k in RANK_SPACING_KEYS}, "hold": {k: h[k] for k in RANK_SPACING_KEYS}}}
     hold = h.get("hold_ms")
-    return {"id": cid, "name": f"time hold {label} ({'count' if hold is None else f'{hold:.2f} ms'} @ {h.get('floor')})"
+    what = "count" if hold is None else "cost" if hold == "cost" else f"{hold:.2f} ms"
+    return {"id": cid, "name": f"time hold {label} ({what} @ {h.get('floor')})"
             " replayed (spacing)", "layer": "scheduler", "round_kind": "prompt-carrying cadence", "spec": spec,
             "discount": False, "node_h": node_h, "eng_d": eng_d,
             "basis": f"hold_replay {label} of {source}: cadence {h['decode_only_between']:.2f} against "

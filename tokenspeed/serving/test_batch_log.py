@@ -4120,6 +4120,18 @@ def test_rank_spacing_reproduces_the_replay_and_adds_the_closed_loop() -> None:
         assert "extend_ms_p90" in str(e)
 
 
+def test_spacing_candidate_names_cost_count_and_timed_holds() -> None:
+    itl, _ = _rank_inputs()
+    c, h = _spacing_rows()
+    replay = {"timeline": {"summary": {"carried_view": {"hold_replay": [{"count": c, "holds": [h]}]}}}}
+    timed = batch_log.spacing_candidate(itl, replay, "m", "S5", 1.6, 2)
+    assert timed["name"] == "time hold m (1013.93 ms @ 1) replayed (spacing)"
+    for hold, name in ((None, "count"), ("cost", "cost")):
+        h["hold_ms"] = hold
+        candidate = batch_log.spacing_candidate(itl, replay, "m", "S5", 1.6, 2)
+        assert candidate == dict(timed, name=f"time hold m ({name} @ 1) replayed (spacing)")
+
+
 def test_rank_main_spacing_from_a_replay(tmp_path) -> None:
     itl, books = _rank_inputs()
     c, h = _spacing_rows()
