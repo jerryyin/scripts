@@ -263,12 +263,12 @@ wait_child() { wrc=0; wait "$child" || wrc=$?; while kill -0 "$child" 2>/dev/nul
 last_line() { tr '\r' '\n' | grep -av '^[[:space:]]*$' | tail -1; }
 # every pytest summary in a log, one per line, even when two ranks' summaries share a line. A summary starts a line or
 # follows a blank, "=", ")", "]", "%" or a duration's "<digit>s" (another rank's summary or progress glued before it),
-# never a ", " inside a summary;
-# a count glued to other text (one rank's "plugin.py:104" and another's "2 passed" read "plugin.py:1042 passed") is
+# never a ", " inside a summary. Accept torchrun --tee's "[defaultN]:" only at line start and drop it with \K.
+# A count glued to other text (one rank's "plugin.py:104" and another's "2 passed" read "plugin.py:1042 passed") is
 # not a summary: the digits cannot be split, so it is counted by unreadable() instead of misread.
 outcome='[0-9]+ (subtests? )?(passed|failed|errors?|skipped|deselected|xfailed|xpassed|warnings?|rerun)'
 summary_re="($outcome(, $outcome)*|no tests ran)( in [0-9]+(\.[0-9]+)?s( \([0-9]+:[0-9]{2}:[0-9]{2}\))?)?"
-summaries() { grep -aoP "(?<!, )(?:(?<![^\s=)\]%])|(?<=[0-9]s))$summary_re" "$1"; }
+summaries() { grep -aoP "(?<!, )(?:(?<![^\s=)\]%])|(?<=[0-9]s)|^\[default[0-9]+\]:\K)$summary_re" "$1"; }
 # timed summary-like matches glued to other text (any match minus the anchored ones)
 unreadable() { echo $(( $(grep -aoE "$summary_re" "$1" | grep -ac ' in ') - $(summaries "$1" | grep -ac ' in ') )); }
 trap 'on_signal TERM' TERM

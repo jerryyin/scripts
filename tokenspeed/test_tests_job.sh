@@ -51,6 +51,13 @@ case "${FAKE_TORCHRUN:-}" in  # glue: two ranks' summaries on one line; disagree
         printf '12 passed, 3 skipped, 46 deselected in 188.07s (0:03:08)12 passed, 3 skipped, 46 deselected in 188.10s (0:03:08)\n'
         echo "torchrun: all ranks exited"; exit 0;;
   disagree) echo "6 passed, 1 skipped in 5.00s"; printf 'FAILED test_x - assert 2 passed\n5 passed, 1 failed, 1 skipped in 5.20s\n'; exit 1;;
+  tee) echo "[default0]:1 passed, 1 warning in 452.72s (0:07:32)"
+       echo "[default7]:1 passed, 1 warning in 452.69s (0:07:32)"; exit 0;;
+  tee_skip) echo "[default0]:1 skipped in 0.02s"; echo "[default1]:1 passed in 0.10s"; exit 0;;
+  tee_fail) echo "[default0]:5 failed, 20 passed, 2 skipped, 4 deselected, 1 warning in 1204.31s (0:20:04)"
+            echo "[default1]:plugin.py:1042 passed in 0.20s"
+            echo "text[default2]:2 passed in 0.30s"
+            echo "[other3]:3 passed in 0.40s"; exit 1;;
   # r10-eplb-gpu's t2 log: one rank's warning location (plugin.py:104) and another rank's summary on one line
   interleave) cat <<'L'
 2 passed, 33 deselected, 1 warning in 41.20s
@@ -116,6 +123,15 @@ grep -Eq '^test/test_dist.py np=2 rc=1 [0-9]+s 5 passed, 1 failed, 1 skipped in 
 FAKE_TORCHRUN=interleave "$here/tests-job.sh" --torchrun 2 "$t/il" "$t/ts" test/test_dist.py >/dev/null
 grep -Eq '^test/test_dist.py np=2 rc=0 [0-9]+s 2 passed, 33 deselected, 1 warning in 41.20s \(1 rank summary unreadable: glued to other output\) \| imports: ' "$t/il/results.txt" || fail "interleaved summaries: $(cat "$t/il/results.txt")"
 ! grep -q '1042' "$t/il/results.txt" || fail "interleaved summary misread: $(cat "$t/il/results.txt")"
+
+# 2d. torchrun --tee puts the count right after [defaultN]:. A final pass must not hide another rank's skip.
+FAKE_TORCHRUN=tee "$here/tests-job.sh" --torchrun 8 "$t/tee" "$t/ts" test/test_dist.py >/dev/null
+grep -Eq '^test/test_dist.py np=8 rc=0 [0-9]+s 1 passed, 1 warning in 452.69s \(0:07:32\) \| imports: ' "$t/tee/results.txt" || fail "tee passes: $(cat "$t/tee/results.txt")"
+FAKE_TORCHRUN=tee_skip "$here/tests-job.sh" --torchrun 2 "$t/skip" "$t/ts" test/test_dist.py >/dev/null
+grep -Eq '^test/test_dist.py np=2 rc=0 [0-9]+s 1 passed in 0.10s \(rank summaries differ: 1 passed; 1 skipped\) \| imports: ' "$t/skip/results.txt" || fail "tee skip: $(cat "$t/skip/results.txt")"
+rc=0; FAKE_TORCHRUN=tee_fail "$here/tests-job.sh" --torchrun 4 "$t/tf" "$t/ts" test/test_dist.py >/dev/null || rc=$?
+[ "$rc" -eq 1 ] || fail "tee failure exit $rc, expected 1"
+grep -Eq '^test/test_dist.py np=4 rc=1 [0-9]+s 5 failed, 20 passed, 2 skipped, 4 deselected, 1 warning in 1204.31s \(0:20:04\) \(3 rank summary unreadable: glued to other output\) \| imports: ' "$t/tf/results.txt" || fail "tee failure: $(cat "$t/tf/results.txt")"
 
 # 3. a relative log dir is the caller's
 (cd "$t" && "$here/tests-job.sh" rel "$t/ts" test/test_one.py >/dev/null)
