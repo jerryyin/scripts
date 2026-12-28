@@ -4333,3 +4333,34 @@ def test_pool_audit_windows_rates_and_replay() -> None:
     assert batch_log._audit_replay(records[:1], passes, 2)["p90_ms"] == 32.5
     records[0]["osl"] = 101
     assert batch_log._audit_replay(records[:1], passes, 2)["skipped"] == 1
+
+
+def test_replay_prices_close_on_predicted_scores_without_measured_decode_times() -> None:
+    def side(d, m, answers):
+        passes = [(i, i % 3 == 2, 1, 1, m if i % 3 == 2 else d) for i in range(12)]
+        replay = batch_log._audit_replay([{"osl": n + 1, "start": 0, "ttft_s": 0} for n in answers],
+                                         passes, 1, band=(0, 1))
+        fit = {"covariance_ms": 0., "excluded_ms": 0., "retained_mean_ms": 0.}
+        return {"forced_replay": replay, "fits": {"prompt": fit, "decode": fit},
+                "profile": {"pooled_ms": {"book": d}}, "client": {"pooled_ms": {"book": d}}}
+
+    def workload(label, n, busy):
+        return {"label": label, "session_rule": {"busy_sessions": busy, "cycle_s": 0, "pause_per_request_s": 1},
+                "throughput_terms": {"pooled_ms_per_token": None, "ttft_part_s": 1, "input_tokens_mean": 10,
+                                     "output_tokens_mean": n + 1, "decode_tokens_per_request": n}}
+
+    book = {"this": "t", "ref": "r", "pieces": {"per_pass": {
+        "decode": {"equal_work": 1., "load": 0., "imbalance": 1.},
+        "prompt": {"equal_work": 5., "load": 5., "imbalance": 0.}}},
+        "rounds": {"t": {"seen": {"LD_ms": 4., "LM_ms": 30.}, "rebuilt_pooled_ms": 4.},
+                   "r": {"seen": {"LD_ms": 2., "LM_ms": 20.}, "rebuilt_pooled_ms": 2.}}}
+    prices = batch_log.replay_prices(book, {"t": side(4, 30, [3, 5]), "r": side(2, 20, [2, 4])},
+                                     {"inputs": [workload("t", 4, 12), workload("r", 3, 10)]})
+    assert prices["pooled_ms"]["decode_equal_work"] == 6 / 8
+    assert prices["pooled_ms"]["cadence"] == (2 / 8 - 1 / 6) * 18
+    # Two sequences cost 38 and 46 ms versus 4 and 26 ms.
+    assert abs(sum(prices["pooled_ms"].values()) - (84 / 8 - 30 / 6)) < 1e-10
+    assert abs(sum(prices["total"].values()) - (10 * 14 / 8 / 2.015 - 12 * 15 / 8 / 2.042)) < 1e-10
+    pt, pr = .9 * 38 / 3 + .1 * 46 / 5, .9 * 26 / 4 + .1 * 4 / 2
+    assert abs(sum(prices["p90_ms"].values()) - (pt - pr)) < 1e-10
+    assert abs(sum(prices["interactivity"].values()) - (1000 / pr - 1000 / pt)) < 1e-10

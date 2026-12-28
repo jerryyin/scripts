@@ -10438,7 +10438,7 @@ def _audit_fit(rows, fit, cutoff):
             "excluded_ms": sum(r * e for r, e in outside) / total}
 
 
-def _audit_replay(records, passes, forced, chunks=False):
+def _audit_replay(records, passes, forced, chunks=False, band=None):
     """Start at the server boundary nearest first token. No observed decode times enter the estimate."""
     ts = [p[0] for p in passes]
     sums = [0.]
@@ -10449,7 +10449,7 @@ def _audit_replay(records, passes, forced, chunks=False):
         prompt_ms.append(prompt_ms[-1] + (ms if prompt else 0))
         counts.append(counts[-1] + int(prompt))
     tok = ms_total = skipped = steps = interrupts = mixed_ms = 0
-    itls = []
+    itls, parts = [], []
     for r in records:
         count = r["osl"] - 1
         n = len(r["icl_ms"]) if chunks else math.ceil(count / forced)
@@ -10463,16 +10463,35 @@ def _audit_replay(records, passes, forced, chunks=False):
         ms = sums[i + n] - sums[i]
         ms_total += ms
         steps += n
-        interrupts += counts[i + n] - counts[i]
-        mixed_ms += prompt_ms[i + n] - prompt_ms[i]
+        m, mix = counts[i + n] - counts[i], prompt_ms[i + n] - prompt_ms[i]
+        interrupts += m
+        mixed_ms += mix
         tok += count
         itls.append(ms / count)
-    return {"skipped": skipped, "requests": len(itls), "tokens": tok, "ms": ms_total,
-            "passes": steps, "interruptions": interrupts, "prompt_ms": mixed_ms,
-            "pooled_ms": ms_total / tok if tok else None, "p90_ms": percentile(itls, .9)}
+        if band:
+            parts.append(((n - m) / count, (ms - mix) / count, m / count, mix / count))
+    out = {"skipped": skipped, "requests": len(itls), "tokens": tok, "ms": ms_total,
+           "passes": steps, "interruptions": interrupts, "prompt_ms": mixed_ms,
+           "pooled_ms": ms_total / tok if tok else None, "p90_ms": percentile(itls, .9)}
+    if band:
+        if not itls or not 0 <= band[0] < .9 < band[1] <= 1:
+            raise ValueError("replay band must bracket p90 on a nonempty sample")
+        lo, hi = (percentile(itls, q) for q in band)
+        selected = [p for p, itl in zip(parts, itls) if lo <= itl <= hi]
+        if not selected:
+            raise ValueError("empty replay band")
+        d, ld, m, lm = (statistics.mean(col) for col in zip(*selected))
+        out["band"] = band
+        out["tail"] = {"requests": len(selected), "decode": {"steps_per_token": d, "ms_per_token": ld},
+                       "prompt": {"steps_per_token": m, "ms_per_token": lm}, "offset_ms": out["p90_ms"] - ld - lm}
+        out["pooled"] = {"decode": {"steps_per_token": (steps - interrupts) / tok,
+                                    "ms_per_token": (ms_total - mixed_ms) / tok},
+                         "prompt": {"steps_per_token": interrupts / tok, "ms_per_token": mixed_ms / tok},
+                         "offset_ms": 0.}
+    return out
 
 
-def pool_audit(records, passes, window, client, fits, limits, acceptance, forced, counter, vllm=False):
+def pool_audit(records, passes, window, client, fits, limits, acceptance, forced, counter, vllm=False, band=None):
     """Audit a step book. Passes are (start, prompt, rows, busiest work, ms), sorted by start.
     window is the scheduled interval, client the successful requests' span. vLLM fits the client span,
     TokenSpeed the scheduled span."""
@@ -10506,7 +10525,7 @@ def pool_audit(records, passes, window, client, fits, limits, acceptance, forced
                                     fits[kind], limits[kind]) for kind, prompt in (("decode", False), ("prompt", True))}
     # TokenSpeed timestamps dispatch. Its timed interval starts at the next dispatch.
     replay = full if vllm else [(b[0], *a[1:]) for a, b in zip(full, full[ROUND_LAG:])]
-    out["forced_replay"] = _audit_replay(dec, replay, forced)
+    out["forced_replay"] = _audit_replay(dec, replay, forced, band=band)
     out["chunk_replay"] = _audit_replay(dec, replay, forced, chunks=True)
     return out
 
@@ -10522,6 +10541,8 @@ def pool_audit_main(argv):
     ap.add_argument("--window", required=True, help="scheduled profile START,END before drain")
     ap.add_argument("--forced", required=True, type=float, help="configured synthetic tokens per verification")
     ap.add_argument("--counter", required=True, type=float, help="server counter tokens per verification")
+    ap.add_argument("--band", type=float, nargs=2, metavar=("LO", "HI"),
+                    help="also the replayed per-kind exposures in a quantile band around p90 for books --pool-audits")
     ap.add_argument("--peer-tol-ms", type=float, default=20.)
     a = ap.parse_args(argv)
     _, start, end = closed_window(ap, "profile=" + a.window)
@@ -10561,7 +10582,7 @@ def pool_audit_main(argv):
                         {"decode": fits["decode_by_max_rows"],
                          "prompt": fits["prompt_by_max_tokens" if vllm else "extend_by_max_tokens"]},
                         {"decode": limits["decode_fit_max_ms"] or limits["fit_max_ms"], "prompt": limits["fit_max_ms"]},
-                        acceptance, a.forced, a.counter, vllm)
+                        acceptance, a.forced, a.counter, vllm, a.band)
     if result["client" if vllm else "profile"]["rows"] != expected:
         ap.error("log, window and step JSON disagree on rows")
     print(json.dumps(result, indent=2))
@@ -11283,6 +11304,65 @@ def render_books(b):
     return "\n".join(out)
 
 
+def replay_prices(book, audits, rt):
+    """Additive gap from forced replay. Per-pass terms use the tested run's exposure, workload the reference cycle."""
+    ts, ref = book["this"], book["ref"]
+    a, b = audits[ts], audits[ref]
+    if a["forced_replay"]["band"] != b["forced_replay"]["band"]:
+        raise ValueError("different replay bands")
+    rtm = _load_request_times_module()
+    terms = {x["label"]: rtm.steer_terms(x) for x in rt["inputs"] if x["label"] in audits}
+    scores = {}
+    for label, audit in audits.items():
+        t, r = terms[label], audit["forced_replay"]
+        if not math.isclose(audit["profile" if label == ts else "client"]["pooled_ms"]["book"],
+                            book["rounds"][label]["rebuilt_pooled_ms"]):
+            raise ValueError(f"step book does not match audit for {label}")
+        pred = rtm.steer_predict(r["pooled_ms"], t["ttft_s"], w=t, gpus=t["gpus"])
+        scores[label] = {"total": pred["total"], "cycle_s": pred["cycle_s"], "pooled_ms": r["pooled_ms"],
+                         "p90_ms": r["p90_ms"], "interactivity": 1000 / r["p90_ms"]}
+        if book.get("steer_fit"):
+            scores[label]["closed_total"] = rtm.steer_predict(
+                r["pooled_ms"], t["ttft_s"], fit=book["steer_fit"], gpus=t["gpus"])["total"]
+
+    def split(key):
+        x, y = a["forced_replay"][key], b["forced_replay"][key]
+        out = {}
+        for kind, field in (("decode", "LD_ms"), ("prompt", "LM_ms")):
+            u, v = x[kind], y[kind]
+            w = u["steps_per_token"]
+            for part in ("equal_work", "imbalance", "load"):
+                out[kind + "_" + part] = w * book["pieces"]["per_pass"][kind][part]
+            for part in ("covariance_ms", "excluded_ms", "retained_mean_ms"):
+                out[kind + "_" + part] = w * (a["fits"][kind][part] - b["fits"][kind][part])
+            ld, lr = (book["rounds"][lab]["seen"][field] for lab in (ts, ref))
+            out[kind + "_exposure"] = (u["ms_per_token"] - w * ld) - (v["ms_per_token"] - v["steps_per_token"] * lr)
+        base = book["rounds"][ref]["seen"]
+        f, g = (sum(z[k]["steps_per_token"] for k in ("prompt", "decode")) for z in (x, y))
+        sx, sy = x["prompt"]["steps_per_token"] / f, y["prompt"]["steps_per_token"] / g
+        out["cadence"] = f * (sx - sy) * (base["LM_ms"] - base["LD_ms"])
+        out["steps_per_token"] = (f - g) * ((1 - sy) * base["LD_ms"] + sy * base["LM_ms"])
+        out["quantile_offset"] = x["offset_ms"] - y["offset_ms"]
+        return out
+
+    # T = busy * tokens / (gpus * cycle). Change cycle first, then tokens, then busy sessions.
+    p, q = split("pooled"), split("tail")
+    t, r = terms[ts], terms[ref]
+    if t["gpus"] != r["gpus"]:
+        raise ValueError("replay pricing needs equal GPU counts")
+    scale = scores[ts]["total"] / scores[ref]["cycle_s"]
+    price = {k: scale * v * t["decode_tokens"] / 1000 for k, v in p.items()}
+    price["answer_length"] = scale * scores[ref]["pooled_ms"] * (t["decode_tokens"] - r["decode_tokens"]) / 1000
+    for k in ("ttft_s", "pause_s"):
+        price[k] = scale * (t[k] - r[k])
+    for k in ("prompt_tokens", "output_tokens"):
+        price[k] = t["busy_sessions"] * (r[k] - t[k]) / (t["gpus"] * scores[ref]["cycle_s"])
+    price["busy_sessions"] = (r["busy_sessions"] - t["busy_sessions"]) * scores[ref]["total"] / r["busy_sessions"]
+    factor = 1000 / (scores[ts]["p90_ms"] * scores[ref]["p90_ms"])
+    return {"scores": scores, "pooled_ms": p, "p90_ms": q, "total": price,
+            "interactivity": {k: v * factor for k, v in q.items()}}
+
+
 def books_main(argv):
     """batch_log.py books --ts LABEL=ITL_JSON --ref LABEL=STEPS_JSON --ref-itl ITL_JSON --request-times RT_JSON ..."""
     import argparse, json
@@ -11314,6 +11394,8 @@ def books_main(argv):
                     help="a request_times label to tabulate in the reads table (default: both runs; repeatable)")
     ap.add_argument("--against", metavar="BOOKS_JSON", help="an earlier run's books --out-json (same reference): what "
                     "changed, row by row and piece by piece, each piece booked to its kind of round (BOOKS_AGAINST_RULE)")
+    ap.add_argument("--pool-audits", nargs=2, metavar=("TS", "REF"),
+                    help="add replay_prices to --out-json from both pool-audit --band results")
     ap.add_argument("--out-json")
     a = ap.parse_args(argv)
     tl, tp = a.ts.split("=", 1)
@@ -11337,6 +11419,15 @@ def books_main(argv):
         if str(e).startswith(("even spread", "even_ref")):
             ap.error(str(e))
         raise
+    if a.pool_audits:
+        audits = {}
+        for label, path in zip((tl, rl), a.pool_audits):
+            with open(path) as fh:
+                audits[label] = json.load(fh)
+            if "band" not in audits[label]["forced_replay"]:
+                ap.error("--pool-audits needs pool-audit --band on each run")
+        with open(a.request_times) as fh:
+            res["replay_prices"] = replay_prices(res, audits, json.load(fh))
     if a.against:
         with open(a.against) as fh:
             res["against"] = books_against(res, json.load(fh))
