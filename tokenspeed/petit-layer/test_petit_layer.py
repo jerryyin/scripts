@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import copy
 import csv
 import json
 import os
@@ -359,7 +360,6 @@ def test_route_i8_reference_sparse_refresh(petit_cpu):
 
 
 def test_compare_exact_checks_all_ranks_separately_from_reference(tmp_path, capsys):
-    import copy
     key = "TOKENSPEED_PETIT_SHARE_INPUT"
     rank = {"shared_expert_check": {"input_sha256": "x", "routed_sha256": "y", "out_sha256": "z",
                                     "finite": True, "equals_one_stream": True, "graph_equals_eager": True,
@@ -391,6 +391,179 @@ def test_compare_exact_checks_all_ranks_separately_from_reference(tmp_path, caps
     on["results"][0]["per_rank"][1]["check_steps"][0]["out_sha256"] = "new"
     with pytest.raises(ValueError, match="different reference"):
         petit_layer.compare_exact(off, on)
+
+
+def ready_args(mode, tokens, *extra):
+    return petit_layer.parse_args([
+        "--ts-src", "/ts", "--profile", "dsv41_flash_r32", "--active-ranks", "8", "--tokens", tokens,
+        "--capacity", "32768", "--layers", "4", "--weights", "same", "--seed", "0", "--shared-expert", "fork",
+        "--router-standin", "--exact-io", "--routing", "counts", "--counts", "rec", "--count-layer", "9",
+        "--placement", "plan", "--mode", mode, "--reference", "route-i8" if mode == "eager" else "bf16",
+        "--count-kind", "all" if mode == "eager" else "decode", *extra, "--stages", "--out", "off"])
+
+
+def test_ready_check_only_skips_runner_stages_and_timing():
+    for mode, tokens in (("graph", "426,468,486,510,522,558,594,636"), ("eager", "32768,26934")):
+        args = ready_args(mode, tokens, "--check-only")
+        assert not args.stages and petit_layer.timing_modes(args) == ()
+        timed = ready_args(mode, tokens, "--unmarked-only")
+        assert not timed.stages and petit_layer.timing_modes(timed) == (mode,)
+        assert ready_args(mode, tokens).stages
+    for bad in (["--hops"], ["--weights", "random"]):
+        with pytest.raises(SystemExit):
+            ready_args("graph", "468", "--check-only", *bad)
+    with pytest.raises(SystemExit):
+        petit_layer.parse_args(["--profile", "x", "--tokens", "1", "--ts-src", "/ts", "--out", "o", "--check-only"])
+
+
+def test_ready_dispatch(petit_cpu, monkeypatch):
+    mod, _, config = petit_cpu
+    launch = mod._petit_launch_module()
+    monkeypatch.setattr(launch, "kShareInputForced", False)
+    switches = {"TOKENSPEED_PETIT_READY_TILES": "0", "TOKENSPEED_PETIT_SHARE_INPUT": "0"}
+    prompt = ready_args("eager", "32768,26934")
+    petit_layer.check_ready_dispatch(mod, config, prompt, switches)
+    petit_layer.route_i8_combine(mod, config, prompt.tokens)
+    decode = ready_args("graph", "426,468,486,510,522,558,594,636")
+    petit_layer.check_ready_dispatch(mod, config, decode, switches)
+    with pytest.raises(ValueError, match="fused BF16"):
+        petit_layer.check_ready_dispatch(mod, config, ready_args("graph", "468,26934"), switches)
+    with pytest.raises(ValueError, match="placed sparse"):
+        petit_layer.check_ready_dispatch(mod, config, ready_args("eager", "26934", "--reference", "bf16"), switches)
+    monkeypatch.setattr(launch, "kShareInputForced", True)
+    with pytest.raises(ValueError, match="sharing active"):
+        petit_layer.check_ready_dispatch(mod, config, decode, switches)
+
+
+def ready_pair(mode="eager"):
+    n = 32768 if mode == "eager" else 468
+    args = ready_args(mode, str(n), "--check-only")
+    check = {"reference_pass": True, "reference_error": None, "finite": True, "graph_equals_eager": True,
+             "max_abs_err": 0.0}
+    test = {"sha256": "test", "tolerance": {"atol": 2e-6, "rtol": 8e-3}}
+    if mode == "eager":
+        test["route_i8"] = {"sha256": "codec", "tolerance": {"atol": 0, "rtol": 0}}
+        check["bf16_diagnostic"] = {"reference_pass": False}
+    rank = {"check_steps": [dict(check, step=i, out_sha256=str(i)) for i in range(3)],
+            "timed_inputs_check": check, "launched": [[56, True, True]],
+            "shared_expert_check": {"mode": "fork", "rows": n, "layers": 4, "preshuffle_mode": "none",
+                                    "input_sha256": "in", "routed_sha256": "routed", "out_sha256": "added",
+                                    "finite": True, "equals_one_stream": True, "graph_equals_eager": True}}
+    result = {"tokens_per_gpu": n, "counts": [n] * 8, "active_ranks": 8, "routing": {}, "candidate": "petit",
+              "launched": "56/True/True", "pass": True, "graph_equals_eager": True, "timing_ms": {},
+              "per_rank": [copy.deepcopy(rank) for _ in range(8)]}
+    off = {"world_size": 8, "args": vars(args), "all_pass": True, "results": [result], "petit_capacity": 32768,
+           "profile": {"name": args.profile, "experts": 416, "plan": {"pre": "<function f at 0x123>"}},
+           "petit_switches": {"TOKENSPEED_PETIT_READY_TILES": "0", "TOKENSPEED_PETIT_SHARE_INPUT": "0"},
+           "tokenspeed": {"commit": "commit", "dirty_paths": 0, "test": test}, "runtime": {"torch": "torch"},
+           "tool": {"petit_layer.py": "layer", "dist_timing.py": "timing"},
+           "routing_inputs": {"slots": 416, "placement": {"plan": "map"}, "counts": {"rec": "counts"}}}
+    on = copy.deepcopy(off)
+    on["args"]["out"] = "on"
+    on["profile"]["plan"]["pre"] = "<function f at 0x456>"
+    on["petit_switches"]["TOKENSPEED_PETIT_READY_TILES"] = "1"
+    return off, on
+
+
+@pytest.mark.parametrize("mode", ["eager", "graph"])
+def test_compare_exact_ready_cli(tmp_path, capsys, mode):
+    off, on = ready_pair(mode)
+    for record in (off, on):
+        assert not petit_layer.record_rows(record)
+        (tmp_path / record["args"]["out"]).write_text(json.dumps(record))
+    pair = ["--compare-exact", str(tmp_path / "off"), str(tmp_path / "on")]
+    assert petit_layer.main([*pair, "--switch", "TOKENSPEED_PETIT_READY_TILES"]) == 0
+    assert "exact_io=True off_pass=True on_pass=True" in capsys.readouterr().out
+    for extra in ([], ["--switch", "OTHER"], ["--switch", "TOKENSPEED_PETIT_SHARE_INPUT"]):
+        with pytest.raises(SystemExit):
+            petit_layer.main([*pair, *extra])
+
+
+def test_compare_exact_ready_rejects_wrong_switch_and_provenance():
+    off, on = ready_pair()
+    for path, key, value in [
+            ((), "world_size", 4), (("args",), "seed", 1), (("args",), "exact_io", False),
+            (("tokenspeed",), "commit", "other"), (("tool",), "petit_layer.py", "other"),
+            (("routing_inputs", "placement"), "plan", "other"), (("profile", "plan"), "pre", "<function g at 0x1>"),
+            (("runtime",), "torch", "other"), (("petit_switches",), "TOKENSPEED_PETIT_OTHER", "1"),
+            (("petit_switches",), "TOKENSPEED_PETIT_READY_TILES", "0"), (("results", 0), "per_rank", []),
+            (("results", 0, "per_rank", 7), "launched", []), (("results", 0), "routing", {"other": 1})]:
+        changed = copy.deepcopy(on)
+        parent = changed
+        for part in path:
+            parent = parent[part]
+        parent[key] = value
+        with pytest.raises(ValueError):
+            petit_layer.compare_exact(off, changed, petit_layer.READY_TILES)
+    for side in (off, on):
+        side["petit_switches"]["TOKENSPEED_PETIT_SHARE_INPUT"] = "1"
+    with pytest.raises(ValueError, match="SHARE_INPUT"):
+        petit_layer.compare_exact(off, on, petit_layer.READY_TILES)
+    for side in (off, on):
+        del side["petit_switches"]["TOKENSPEED_PETIT_SHARE_INPUT"]
+    with pytest.raises(ValueError, match="SHARE_INPUT"):
+        petit_layer.compare_exact(off, on, petit_layer.READY_TILES)
+    del off["petit_switches"]["TOKENSPEED_PETIT_READY_TILES"]
+    with pytest.raises(ValueError, match="READY_TILES"):
+        petit_layer.compare_exact(off, on, petit_layer.READY_TILES)
+
+
+@pytest.mark.parametrize("mode", ["eager", "graph"])
+def test_compare_exact_ready_rank_checks(mode):
+    for field in ("input_sha256", "routed_sha256", "out_sha256", "graph_equals_eager", "finite", "equals_one_stream"):
+        off, on = ready_pair(mode)
+        on["results"][0]["per_rank"][7]["shared_expert_check"][field] = "other" if "sha" in field else False
+        with pytest.raises(ValueError, match="rank=7"):
+            petit_layer.compare_exact(off, on, petit_layer.READY_TILES)
+    for step in (0, 1, 2, "timed"):
+        for field in ("reference_pass", "graph_equals_eager", "finite"):
+            off, on = ready_pair(mode)
+            for record in (off, on):  # matching failures, even when aggregate flags claim success
+                ranks = record["results"][0]["per_rank"]
+                rank = ranks[7]
+                check = rank["timed_inputs_check"] if step == "timed" else rank["check_steps"][step]
+                check[field] = False
+                assert not petit_layer.layer_checks(ranks)[1]
+            with pytest.raises(ValueError, match="rank=7"):
+                petit_layer.compare_exact(off, on, petit_layer.READY_TILES)
+    off, on = ready_pair(mode)
+    for record in (off, on):
+        record["results"][0]["per_rank"][7]["timed_inputs_check"] = None
+    with pytest.raises(ValueError, match="missing reference"):
+        petit_layer.compare_exact(off, on, petit_layer.READY_TILES)
+
+
+def test_compare_exact_ready_wrong_precision():
+    for mode, other in (("eager", "bf16"), ("graph", "route-i8")):
+        pair = ready_pair(mode)
+        for record in pair:
+            record["args"]["reference"] = other
+        with pytest.raises(ValueError, match="reference"):
+            petit_layer.compare_exact(*pair, petit_layer.READY_TILES)
+    pair = ready_pair()
+    for record in pair:
+        record["tokenspeed"]["test"]["route_i8"]["tolerance"]["atol"] = 1
+    with pytest.raises(ValueError, match="exact route-i8"):
+        petit_layer.compare_exact(*pair, petit_layer.READY_TILES)
+
+
+def test_compare_exact_ready_requires_all_verdicts_and_replays():
+    for field in ("all_pass", "pass", "graph_equals_eager", "step", "out_sha256", "bf16_diagnostic"):
+        pair = ready_pair()
+        for record in pair:
+            result = record["results"][0]
+            if field == "all_pass":
+                record[field] = False
+            elif field in result:
+                result[field] = False
+            else:
+                del result["per_rank"][7]["check_steps"][2][field]
+        with pytest.raises(ValueError):
+            petit_layer.compare_exact(*pair, petit_layer.READY_TILES)
+    off, on = ready_pair()
+    on["results"][0]["per_rank"][7]["check_steps"][2]["out_sha256"] = "changed"
+    with pytest.raises(ValueError, match="different reference checks"):
+        petit_layer.compare_exact(off, on, petit_layer.READY_TILES)
 
 
 def test_counts_routing_reads_records_and_a_permutation(tmp_path) -> None:
