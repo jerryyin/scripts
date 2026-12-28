@@ -453,7 +453,7 @@ off="TOKENSPEED_PETIT_FUSED_PROMPT=0 TOKENSPEED_PETIT_SHARE_INPUT=0"
 on="TOKENSPEED_PETIT_FUSED_PROMPT=1 TOKENSPEED_PETIT_SHARE_INPUT=0"
 ```
 
-First require the target tree's distributed `fused_prompt_ep8` selection test on all eight ranks. The layer queries `MegaMoEFusedPrompt(solution_id, num_tokens)` in the distributed test's Petit launch module at each size. This must return the actual Boolean dispatch decision. A missing selector, a fallback, active ready tiles or active input sharing stops the run. The selector checks the decision. Use the distributed test to verify execution.
+First require the target tree's distributed `fused_prompt_ep8` selection test on all eight ranks. The layer queries `MegaMoEFusedPrompt(solution_id, num_tokens)` in the distributed test's Petit launch module at each size. This must return the actual Boolean dispatch decision. A missing selector, a fallback, active ready tiles or active input sharing stops the run. The existing launch wrapper also checks the actual `Kernels` request for `fused_prompt`, `route_i8`, `ready_tiles` and `share_input`. This catches a selector bypass due to input layout. Use the distributed test to verify execution.
 
 The caller runs the off/on pair with `--check-only` first and requires both admitted windows and a successful comparison before launching the timed pair in a new directory. Compare again after timing. For each pair set `D` to its directory and run
 

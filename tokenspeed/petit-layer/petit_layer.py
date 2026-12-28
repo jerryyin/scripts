@@ -681,7 +681,7 @@ class Forcing:
     launched: set = set()
 
 
-def install_forcing() -> None:
+def install_forcing(*, fused_prompt: bool | None = None) -> None:
     """Patch Petit's two per-call choices in this process; with Forcing.candidate None they pass through."""
     from tokenspeed_kernel.thirdparty.gluon_petit import load_petit_kernel
     petit = load_petit_kernel()
@@ -701,6 +701,11 @@ def install_forcing() -> None:
             m64, w8 = STAGE1_TILES[Forcing.candidate.split("/")[1]]
             kwargs.pop("n128", None)  # a forced tile is the tile named by the candidate
         kwargs = stage2_kwargs(kwargs, Forcing.stage2, accepts_stage2)
+        # Invoke can bypass the selector for a different input layout. Check the actual kernel request.
+        if fused_prompt is not None and (kwargs.get("fused_prompt", False) is not fused_prompt
+                                         or not kwargs.get("route_i8") or kwargs.get("ready_tiles")
+                                         or kwargs.get("share_input")):
+            raise ValueError(f"kernel request does not match fused prompt experiment (expected {fused_prompt})")
         Forcing.launched.add((self.Config.kProducerBlocks, m64, w8) + (("n128",) if kwargs.get("n128") else ())
                              + (("s2n128",) if kwargs.get("stage2_n128") else ()))
         return kernels(self, external, m64, w8, *rest, **kwargs)
@@ -2919,7 +2924,7 @@ def main(argv=None) -> int:
     results = []
 
     active = ws if a.active_ranks is None else min(a.active_ranks, ws)
-    install_forcing()
+    install_forcing(fused_prompt=next(iter(fused_selections.values()), None))
     Forcing.stage2 = None if a.stage2_tile == "petit" else a.stage2_tile
     names = candidate_names(a.candidates, profile.experts) or [None]
     step_timing = None

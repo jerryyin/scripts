@@ -591,6 +591,30 @@ def test_fused_prompt_dispatch(petit_cpu, monkeypatch):
         petit_layer.check_ready_dispatch(mod, config, args, switches)
 
 
+@pytest.mark.parametrize("selected", [False, True])
+def test_fused_prompt_kernel_request(petit_cpu, monkeypatch, selected):
+    from tokenspeed_kernel.thirdparty.gluon_petit import load_petit_kernel
+
+    petit = load_petit_kernel()
+    adapter = petit_cpu[0]._petit_launch_module().MegaMoESolutionAdapter
+    monkeypatch.setattr(petit, "_select_mega_moe_producer_geometry", lambda *args: None)
+    monkeypatch.setattr(adapter, "Kernels", lambda *args, **kwargs: kwargs)
+    monkeypatch.setattr(petit_layer.Forcing, "launched", set())
+    petit_layer.install_forcing(fused_prompt=selected)
+    obj = types.SimpleNamespace(Config=types.SimpleNamespace(kProducerBlocks=56))
+    good = {"route_i8": True}
+    if selected:
+        good["fused_prompt"] = True
+    assert adapter.Kernels(obj, True, True, True, **good) == good
+    assert petit_layer.Forcing.launched == {(56, True, True)}
+    for bad in ({"fused_prompt": not selected}, {"route_i8": False}, {"ready_tiles": True}, {"share_input": True}):
+        with pytest.raises(ValueError, match="kernel request"):
+            adapter.Kernels(obj, True, True, True, **(good | bad))
+    if selected:
+        with pytest.raises(ValueError, match="kernel request"):
+            adapter.Kernels(obj, True, True, True, route_i8=True)
+
+
 def fused_pair(check_only=True):
     pair = ready_pair()
     for selected, record in zip((False, True), pair):
