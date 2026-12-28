@@ -353,7 +353,11 @@ stage two, among them where the tree has it) for one call of `--rows R` rows a r
 `--ep`, `--capacity`, `--profile` as for the Petit kernels): the call's own solution and tiles, the kernels the tree's
 `TOKENSPEED_PETIT_*` switches in the environment choose, and every keyword Invoke passes to each warmup (`llvm_fn_attrs`
 among them); `--input-bf16` passes BF16 rows with `input_bf16=True` (a tree whose `MegaMoEParams` lacks it is
-refused). Its line names each launch with its `amdgpu-lds-size` request and its listing's
+refused). `stage1_tile` reports the first warmup's kernel and warp count. Fused prompt uses its 128-row
+`PromptInput` tile even though its weight layout uses 64 rows. A separate 128-row stage one reports
+`m128_w8`. Missing tile geometry or warp count gives `unknown`. The two-argument tile query assumes
+packed inputs and can predict fusion for a BF16 call that actually launches three kernels.
+The line names each launch with its `amdgpu-lds-size` request and its listing's
 `.amdhsa_group_segment_fixed_size` (`launches=MegaMoEStage1:lds=65552:group_segment=65552,...`; `lds=-` for a
 launch without the request): a stage launched without the request reserves no LDS (TokenSpeed #4809). The listing
 written to `--asm-out` is the first launch's; the others are in the Triton cache (tests

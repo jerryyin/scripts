@@ -1060,6 +1060,18 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
 
 
+def _petit_stage1_tile(kernel, warps):
+    """Name the tile of Invoke's first warmup. FusedPrompt uses M64 weight addressing but M128 input tiles."""
+    prompt = getattr(kernel, "PromptInput", None)
+    config = prompt if prompt is not None else getattr(kernel, "Config", None)
+    rows = getattr(config, "kGroupM", None)
+    if rows is None or warps is None:
+        return "unknown"
+    if prompt is not None:
+        return f"m{rows}_w{warps}_fused_prompt"
+    return "m32" if (rows, warps) == (32, 4) else f"m{rows}_w{warps}"
+
+
 def _compile_petit_launch(mod, config, ep: int, capacity: int, rows: int, input_bf16: bool = False):
     """Gluon Petit's launches for one call of ``rows`` rows a rank, compiled as the tree's
     MegaMoESolutionAdapter.Invoke(params, compile_only=True) makes them: the call's own solution
@@ -1090,13 +1102,19 @@ def _compile_petit_launch(mod, config, ep: int, capacity: int, rows: int, input_
                              "(TOKENSPEED_PETIT_FUSED_QUANT)")
         extra["input_bf16"] = True
     launches = []
+    stage1_tile = "unknown"
 
     class _Recorded:  # a launch object whose warmup compiles and records; a real launch is refused
         def __init__(self, name, jit):
             self.name, self.jit = name, jit
 
         def warmup(self, *args, **kwargs):
+            nonlocal stage1_tile
             k = self.jit.warmup(*args, **kwargs)
+            if not launches:
+                # Invoke passes Kernel last, after the live-row pair on trees that have it.
+                kernel = kwargs.get("Kernel", args[-1] if args else None)
+                stage1_tile = _petit_stage1_tile(kernel, kwargs.get("num_warps"))
             launches.append((self.name, kwargs.get("llvm_fn_attrs"), k))
             return k
 
@@ -1133,7 +1151,7 @@ def _compile_petit_launch(mod, config, ep: int, capacity: int, rows: int, input_
                     for n, a, k in launches)
     asm = launches[0][2].asm["amdgcn"]
     return asm, {"kernel": "petit_launch", "ep": ep, "capacity": capacity, "rows": rows,
-                 "stage1_tile": mod.MegaMoEStage1Tile(config._solution_id_for_tokens(rows), rows),
+                 "stage1_tile": stage1_tile,
                  **({"input_bf16": True} if input_bf16 else {}),
                  **({"logical_inter_dim": extra["logical_inter_dim"]} if "logical_inter_dim" in extra else {}),
                  "launches": desc, "compile_s": round(time.time() - t0, 1),
