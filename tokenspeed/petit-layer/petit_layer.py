@@ -16,8 +16,8 @@ timed and checked on the layer) are described in --help and in README.md.
 Analysis modes (no GPU):
   petit_layer.py --route-summary --profile dsv41_flash_r32 --tokens T,... --routing dest1|dest4|dest6|counts
                  EP8 physical route counts on CPU with the timed draw and optional placement (no --out)
-  petit_layer.py --compare-exact OFF.json ON.json [--switch TOKENSPEED_PETIT_READY_TILES]
-                 compare --exact-io records (input sharing by default, ready tiles also requires passing references)
+  petit_layer.py --compare-exact OFF.json ON.json [--switch NAME]
+                 compare --exact-io records (input sharing by default, ready tiles or fused prompt with references)
   petit_layer.py --rows ROWS.csv OUT.json [OUT.json ...]   one CSV row per repetition of each result
   petit_layer.py --summary OUT.json [OUT.json ...]         markdown table of each JSON
   petit_layer.py --fit ROWS.csv [...] --fit-layers N [--fit-chunks C,C,...] [--fit-cap 1024] [--where NAME=VALUE]
@@ -109,7 +109,8 @@ ROW_FIELDS = ("profile", "routing", "seed", "mode", "tokens_per_gpu", "active_ra
 SWITCH_PREFIX = "TOKENSPEED_PETIT_"
 SHARE_INPUT = SWITCH_PREFIX + "SHARE_INPUT"
 READY_TILES = SWITCH_PREFIX + "READY_TILES"
-EXACT_SWITCHES = (SHARE_INPUT, READY_TILES)
+FUSED_PROMPT = SWITCH_PREFIX + "FUSED_PROMPT"
+EXACT_SWITCHES = (SHARE_INPUT, READY_TILES, FUSED_PROMPT)
 
 
 def petit_switches(environ=None) -> dict:
@@ -130,6 +131,8 @@ def run_label(switches: dict, stage2_tile: str = "petit", post: str = "none", sh
     extra = ([f"stage2_tile={stage2_tile}"] if stage2_tile not in (None, "petit") else []) + \
         (["post=fused"] if (post or "").startswith("fused-") else []) + \
         ([f"shared={shared}"] if shared not in (None, "none") else [])
+    if FUSED_PROMPT in switches:
+        extra.append("experiment=fused_prompt")
     label = switches_label(switches)
     if not extra:
         return label
@@ -205,20 +208,66 @@ def shared_out_digest(result: dict) -> str:
     return hashlib.sha256(" ".join(digests).encode()).hexdigest()
 
 
+def check_fused_prompt(args, switches):
+    """Require the unmarked, placed prompt experiment and return its requested selection."""
+    if switches.get(FUSED_PROMPT) not in ("0", "1") or switches.get(SHARE_INPUT) != "0" or READY_TILES in switches:
+        raise ValueError(f"need {FUSED_PROMPT}=0 or 1 with {SHARE_INPUT}=0 and {READY_TILES} unset")
+    if (args["exact_io"] is not True or args["count_kind"] != "all" or args["replica_dispatch"] != "hash"
+            or args["mode"] != "eager" or args["reference"] != "route-i8" or args["weights"] not in ("same", "test")
+            or args["routing"] != "counts" or not args["placement"] or args["shared_expert"] != "fork"
+            or not args["router_standin"] or args["stages"] or args["hops"] or args["post"] != "none"
+            or args["candidates"] or args["stage2_tile"] != "petit"):
+        raise ValueError("fused prompt needs placed sparse eager route-i8 with router, fork and no marks")
+    return switches[FUSED_PROMPT] == "1"
+
+
+def check_fused_selection(verdicts, rows, selected):
+    if len(verdicts) != 8:
+        raise ValueError(f"rows={rows}: missing rank")
+    for rank, verdict in enumerate(verdicts):
+        if not verdict["launched"] or verdict.get("fused_prompt") is not selected:
+            raise ValueError(f"rows={rows} rank={rank}: wrong fused prompt selection")
+
+
+def check_fused_result(result, args, selected):
+    rows = result["tokens_per_gpu"]
+    if (result["candidate"] != "petit" or not result["launched"] or not result["routing"]
+            or "stages_ms" in result or "hops" in result):
+        raise ValueError(f"rows={rows}: unexpected fused prompt launch, routing or instrumentation")
+    check_fused_selection(result["per_rank"], rows, selected)
+    timing = result["timing_ms"]
+    if args["check_only"] is True:
+        if timing != {}:
+            raise ValueError("timing in fused prompt precheck")
+        return
+    # The campaign reader verifies the repetition contents and recomputes the timing summary.
+    if (args["check_only"] is not False or set(timing) != {"eager"} or args["reps"] < 3
+            or len(timing["eager"]["per_repetition"]) != args["reps"]):
+        raise ValueError("missing or incomplete eager timing")
+
+
 def check_ready_record(record: dict) -> dict:
     """Require a successful placed run and return its plan without process-local function addresses."""
     args, profile, ts = record["args"], record["profile"], record["tokenspeed"]
-    if record["petit_switches"].get(SHARE_INPUT) != "0":
+    switches = record["petit_switches"]
+    fused = FUSED_PROMPT in switches
+    if fused:
+        selected = check_fused_prompt(args, switches)
+        if not profile["plan"] or not all(record["routing_inputs"]["counts"].values()):
+            raise ValueError("missing fused prompt plan or count digests")
+        if record.get("experiment") != "fused_prompt":
+            raise ValueError("missing fused prompt experiment label")
+    elif switches.get(SHARE_INPUT) != "0":
         raise ValueError(f"need {SHARE_INPUT}=0 for ready tiles")
     if not (record["tool"]["petit_layer.py"] and record["tool"]["dist_timing.py"] and record["runtime"]
             and ts["commit"] and ts["dirty_paths"] == 0 and ts["test"]["sha256"] and ts["test"]["tolerance"]
             and record["petit_capacity"] == args["capacity"]):
-        raise ValueError("missing or invalid ready tiles provenance")
+        raise ValueError("missing or invalid placed run provenance")
     inputs = record["routing_inputs"]
     if not (profile["name"] == args["profile"] == "dsv41_flash_r32" and profile["experts"] == inputs["slots"] == 416
             and args["routing"] == "counts" and inputs["counts"] and inputs["placement"].get(args["placement"])
             and args["shared_expert"] == "fork" and args["weights"] in ("test", "same")):
-        raise ValueError("need placed EP8 sparse weights and shared fork for ready tiles")
+        raise ValueError("need placed EP8 sparse weights and shared fork")
     if args["mode"] == "eager":
         codec = ts["test"].get("route_i8") or {}
         if args["reference"] != "route-i8" or not codec.get("sha256") or codec.get("tolerance") != ROUTE_I8_TOLERANCE:
@@ -226,11 +275,13 @@ def check_ready_record(record: dict) -> dict:
     elif args["mode"] != "graph" or args["reference"] != "bf16" or "route_i8" in ts["test"]:
         raise ValueError("need BF16 graph decode reference")
     if record["all_pass"] is not True or [r["tokens_per_gpu"] for r in record["results"]] != args["tokens"]:
-        raise ValueError("failed or incomplete ready tiles run")
+        raise ValueError("failed or incomplete placed run")
     for r in record["results"]:
         if (r["pass"] is not True or r["graph_equals_eager"] is not True or r["active_ranks"] != 8
                 or r["counts"] != [r["tokens_per_gpu"]] * 8):
             raise ValueError(f"rows={r['tokens_per_gpu']}: failed or incomplete EP8 check")
+        if fused:
+            check_fused_result(r, args, selected)
     return {k: re.sub(r" at 0x[0-9a-f]+>$", ">", v) if isinstance(v, str) and v.startswith("<function ") else v
             for k, v in profile["plan"].items()}
 
@@ -262,21 +313,23 @@ def compare_exact(off: dict, on: dict, switch: str = SHARE_INPUT) -> None:
     """Check each rank's timed inputs and both outputs. Sharing retains diagnostic reference failures."""
     if switch not in EXACT_SWITCHES:
         raise ValueError(f"unsupported exact switch: {switch}")
-    ready = switch == READY_TILES
+    strict = switch != SHARE_INPUT
     for record, value in ((off, "0"), (on, "1")):
         if record.get("petit_switches", {}).get(switch) != value or record["args"].get("exact_io") is not True:
             raise ValueError(f"need --exact-io with {switch}={value}")
+        if switch != FUSED_PROMPT and FUSED_PROMPT in record["petit_switches"]:
+            raise ValueError(f"need --switch {FUSED_PROMPT} for the fused prompt experiment")
         rows = {r["tokens_per_gpu"] for r in record["results"]}
         if record["world_size"] != 8 or not rows or rows != set(record["args"]["tokens"]):
             raise ValueError("expected EP8 results for every token count")
-    if ready and check_ready_record(off) != check_ready_record(on):
+    if strict and check_ready_record(off) != check_ready_record(on):
         raise ValueError("different profile plan")
     for field, ignore in (("args", "out"), ("petit_switches", switch), ("profile", "plan")):
         left, right = ({k: v for k, v in r[field].items() if k != ignore} for r in (off, on))
         if left != right:
             raise ValueError(f"different {field}")
     fields = ("tool", "tokenspeed", "routing_inputs")
-    for field in fields + (("runtime", "petit_capacity") if ready else ()):
+    for field in fields + (("runtime", "petit_capacity") if strict else ()):
         if off.get(field) != on.get(field):
             raise ValueError(f"different {field}")
     for left, right in zip(off["results"], on["results"], strict=True):
@@ -287,10 +340,10 @@ def compare_exact(off: dict, on: dict, switch: str = SHARE_INPUT) -> None:
             raise ValueError("missing rank")
         for rank, (a, b) in enumerate(zip(left["per_rank"], right["per_rank"])):
             where = f"rows={left['tokens_per_gpu']} rank={rank}"
-            if ready and a["launched"] != b["launched"]:
+            if strict and a["launched"] != b["launched"]:
                 raise ValueError(f"{where}: different launch")
             for v in (a, b):
-                check_exact_rank(v, off["args"], left["tokens_per_gpu"], ready, where)
+                check_exact_rank(v, off["args"], left["tokens_per_gpu"], strict, where)
             for field in ("input_sha256", "routed_sha256", "out_sha256", "preshuffle_mode"):
                 x, y = (v["shared_expert_check"].get(field) for v in (a, b))
                 if not x or x != y:
@@ -1211,20 +1264,32 @@ def route_i8_combine(mod, config, tokens):
 
 def check_ready_dispatch(mod, config, args, switches):
     """Verify the EP8 screen uses the served return path before either checks or timing."""
-    if switches[READY_TILES] not in ("0", "1") or switches.get(SHARE_INPUT) != "0":
+    fused = FUSED_PROMPT in switches
+    if fused:
+        expected = check_fused_prompt(vars(args), switches)
+    elif switches[READY_TILES] not in ("0", "1") or switches.get(SHARE_INPUT) != "0":
         raise ValueError(f"need {READY_TILES}=0 or 1 with {SHARE_INPUT}=0")
-    if (args.weights == "random" or not args.placement or args.candidates or args.stage2_tile != "petit"
-            or (args.mode, args.reference) not in (("eager", "route-i8"), ("graph", "bf16"))):
+    elif (args.weights == "random" or not args.placement or args.candidates or args.stage2_tile != "petit"
+          or (args.mode, args.reference) not in (("eager", "route-i8"), ("graph", "bf16"))):
         raise ValueError("ready tiles require placed sparse eager route-i8 or graph bf16 with native tiles")
     launch = mod._petit_launch_module()
+    selections = {}
     for count in args.tokens:
         solution = config._solution_id_for_tokens(count)
         if launch.MegaMoEShareInput(solution):
             raise ValueError(f"input sharing active at {count} rows")
+        if fused:
+            selector = getattr(launch, "MegaMoEFusedPrompt", None)
+            if selector is None:
+                raise ValueError("fused prompt experiment requires MegaMoEFusedPrompt")
+            selections[count] = selector(solution, count)
+            if selections[count] is not expected or launch.MegaMoEReadyTiles(solution, count):
+                raise ValueError(f"wrong fused prompt selection at {count} rows")
         # route_i8_combine checks the prompt selector and round capability.
         if args.mode == "graph" and (launch.MegaMoEStage2Tile(solution, count) != "fused"
                                     or launch.MegaMoEPromptRouteI8(solution, count)):
             raise ValueError(f"need fused BF16 decode at {count} rows")
+    return selections
 
 
 def timing_modes(args):
@@ -2650,6 +2715,8 @@ def main(argv=None) -> int:
             compare_exact(off, on, args.switch)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             raise SystemExit(f"--compare-exact: {error}")
+        if args.switch == FUSED_PROMPT:
+            print("experiment=fused_prompt selection=off,on")
         for r in off["results"]:
             print(f"rows={r['tokens_per_gpu']} exact_io=True off_pass={r['pass']} on_pass={r['pass']} "
                   f"shared_out_sha256={shared_out_digest(r)}")
@@ -2778,6 +2845,8 @@ def main(argv=None) -> int:
     a = parse_args(argv)
     if a.route_summary:
         return route_summary_main(a)
+    if FUSED_PROMPT in os.environ and not a.exact_io:
+        raise SystemExit(f"{FUSED_PROMPT} experiment needs --exact-io")
     import torch
     import torch.distributed as dist
     from datetime import timedelta
@@ -2834,11 +2903,12 @@ def main(argv=None) -> int:
                          "TokenSpeed reads neither plan['persistent_max_num_tokens_per_gpu'] nor "
                          "plan['gluon_petit_max_tokens_per_rank']")
     combine = None
-    ready = a.exact_io and READY_TILES in os.environ
-    if a.reference == "route-i8" or ready:
+    strict = a.exact_io and (READY_TILES in os.environ or FUSED_PROMPT in os.environ)
+    fused_selections = {}
+    if a.reference == "route-i8" or strict:
         config = mod.petit._get_workspace(device, layer._moe_backend_state.profile).config
-        if ready:
-            check_ready_dispatch(mod, config, a, petit_switches())
+        if strict:
+            fused_selections = check_ready_dispatch(mod, config, a, petit_switches())
     if a.reference == "route-i8":
         combine = route_i8_combine(mod, config, a.tokens)
         codec = Path(inspect.getfile(combine)).resolve()
@@ -3080,17 +3150,20 @@ def main(argv=None) -> int:
             verdicts = [None] * ws
             dist.all_gather_object(verdicts, {"check_steps": mine["steps"], "timed_inputs_check": mine["timed_check"],
                                               "first_call": mine["first"], "launched": mine["launched"],
+                                              **({"fused_prompt": fused_selections[count]} if fused_selections else {}),
                                               **({"shared_expert_check": mine["shared_check"]}
                                                  if mine["shared_check"] else {})})
             checks, ok = layer_checks(verdicts)
+            if fused_selections:
+                check_fused_selection(verdicts, count, fused_selections[count])
             return verdicts, checks, ok
 
         # Every rank must make the same decision before the first timed collective.
         preflight = None
-        if ready and modes:
+        if strict and modes:
             preflight = gather_checks(per[names[0]])
             if not preflight[2]:
-                raise RuntimeError(f"rows={tokens}: ready tiles check failed before timing")
+                raise RuntimeError(f"rows={tokens}: placed layer check failed before timing")
 
         def stage_block(name, mode):
             """iters calls with timing points: per call (mean over layers) this rank's STAGES in ms."""
@@ -3230,6 +3303,7 @@ def main(argv=None) -> int:
             **({"routing_inputs": routing_inputs} if routing_inputs else {}),
             "petit_capacity": state_capacity,
             "petit_switches": petit_switches(),
+            **({"experiment": "fused_prompt"} if fused_selections else {}),
             "world_size": ws,
             "profile": {"name": profile.name, "hidden": profile.hidden, "experts": profile.experts,
                         "top_k": profile.top_k, "experts_per_rank": profile.experts // ws,
