@@ -3985,13 +3985,18 @@ def _with_load_judgement(verdict: dict, samples: list[dict] | None) -> dict:
 JOB_CONFIG_HEADER = "# config: "  # manage_server.py JOB's header: "# config: <path> sha256 <hex>"
 
 
-def _emit_records(point: Path, emit: Path | None = None) -> list[Path]:
-    """The emit records a point's layout and recipe are read from: ``emit`` alone when given (rejudge --emit, a run
-    directory whose emit record lies outside it), else the point's *.emit.json, then emit.json."""
-    if emit is not None:
-        return [Path(emit)]
-    point = Path(point)
-    return sorted(point.glob("*.emit.json")) + [point / "emit.json"]
+def _emit_records(point: Path, emit: Path | None = None) -> Iterable[tuple[str, dict]]:
+    """Readable job records with their source names, in lookup order. An explicit --emit is the only source."""
+    paths = [Path(emit)] if emit is not None else [*sorted(Path(point).glob("*.emit.json")), Path(point) / "emit.json"]
+    for path in paths:
+        if not path.is_file():
+            continue
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if isinstance(record, dict):
+            yield (f"--emit {path}" if emit is not None else path.name), record
 
 
 def point_layout_source(point: Path, emit: Path | None = None) -> tuple[str | None, str | None]:
@@ -4002,15 +4007,9 @@ def point_layout_source(point: Path, emit: Path | None = None) -> tuple[str | No
     then a file named job). source is "<file name>" or "<file name> # config: header"; (None, None) when the
     point holds no such record."""
     point = Path(point)
-    for record in _emit_records(point, emit):
-        if not record.is_file():
-            continue
-        try:
-            config = json.loads(record.read_text(encoding="utf-8")).get("config")
-        except (OSError, ValueError, AttributeError):
-            continue
-        if config:
-            return Path(config).stem, (f"--emit {record}" if emit is not None else record.name)
+    for name, record in _emit_records(point, emit):
+        if config := record.get("config"):
+            return Path(config).stem, name
     if emit is not None:
         return None, None
     for job in sorted(point.glob("*.job")) + [point / "job"]:
@@ -4033,14 +4032,8 @@ def point_engine(point: Path, emit: Path | None = None) -> str | None:
     """The engine of a kept point's server (KV_REFERENCE_RULE): the "engine" its emit record names (``emit`` alone
     when given, else *.emit.json, then emit.json; manage_server.py run --emit-job's record, tokenspeed or a reference
     engine), None when no record names one."""
-    for record in _emit_records(point, emit):
-        if not record.is_file():
-            continue
-        try:
-            engine = json.loads(record.read_text(encoding="utf-8")).get("engine")
-        except (OSError, ValueError, AttributeError):
-            continue
-        if engine:
+    for _, record in _emit_records(point, emit):
+        if engine := record.get("engine"):
             return str(engine)
     return None
 
@@ -4139,20 +4132,14 @@ def point_served_env(point: Path) -> tuple[dict[str, str] | None, str]:
     import shlex
 
     point = Path(point)
-    for emit in sorted(point.glob("*.emit.json")) + [point / "emit.json"]:
-        if not emit.is_file():
-            continue
-        try:
-            record = json.loads(emit.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-        if not isinstance(record, dict) or not isinstance(record.get("server_env"), dict):
+    for emit_name, record in _emit_records(point):
+        if not isinstance(record.get("server_env"), dict):
             continue
         env = {name: str(value) for name, value in record["server_env"].items()}
         job_name = Path(str(record.get("emitted_job") or "")).name
         job = point / job_name if job_name else None
         if job is None or not job.is_file():
-            return None, f"{emit.name}: its emitted job {job_name or '(none named)'} is not kept in the point"
+            return None, f"{emit_name}: its emitted job {job_name or '(none named)'} is not kept in the point"
         files: list[str] = []
         for line in job.read_text(encoding="utf-8").splitlines():
             match = _JOB_ENV_FILES.match(line.strip())
@@ -4171,7 +4158,7 @@ def point_served_env(point: Path) -> tuple[dict[str, str] | None, str]:
                 env.pop(name, None)
             else:
                 env[name] = str(value)
-        return env, (f"{emit.name} server_env, then {', '.join(used) or 'no env file'} ({job_name}'s --env-file), "
+        return env, (f"{emit_name} server_env, then {', '.join(used) or 'no env file'} ({job_name}'s --env-file), "
                      "then its recipe_argv env")
     return None, "no emit record (*.emit.json or emit.json) with a server_env"
 
@@ -4184,18 +4171,11 @@ def point_recipe_layout(point: Path, table: dict | None, emit: Path | None = Non
     configuration's recipe_env with the job's --recipe-env overrides; the table's pool_neutral_recipe_env left out
     on both sides). (None, None) without an emit record naming a recipe or without a matching layout. ``emit``:
     the one emit record to read (rejudge --emit)."""
-    for record_path in _emit_records(point, emit):
-        if not record_path.is_file():
-            continue
-        try:
-            record = json.loads(record_path.read_text(encoding="utf-8"))
-            recipe, env = record.get("recipe"), record.get("server_env") or {}
-        except (OSError, ValueError, AttributeError):
-            continue
+    for name, record in _emit_records(point, emit):
+        recipe, env = record.get("recipe"), record.get("server_env") or {}
         if not recipe or not isinstance(env, dict):
             continue
         layout = kv_layout(table, Path(recipe).name, {k: str(v) for k, v in env.items() if k.startswith("RECIPE_")})
-        name = f"--emit {record_path}" if emit is not None else record_path.name
         return (layout, name) if layout is not None else (None, None)
     return None, None
 
@@ -4525,7 +4505,8 @@ def _window_main(argv: list[str]) -> int:
         "orders' void rule for a process that holds memory and does no compute) and the window's verdict under it, "
         "a table (with --json-out also JSON)",
     )
-    memory.add_argument("--max-visit-s", type=float, default=30.0, help="--no-compute-visitors: the longest visit")
+    memory.add_argument("--max-visit-s", type=float, default=NO_COMPUTE_VISITOR_MAX_S,
+                        help="--no-compute-visitors: the longest visit")
     memory.add_argument("--json-out", type=Path, help="--no-compute-visitors: the results as JSON, one per --out")
     gaps = sub.add_parser(
         "gaps",

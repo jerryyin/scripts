@@ -203,6 +203,21 @@ class RecipeLayoutTest(unittest.TestCase):
             self.assertEqual(check["rechecked"]["layout_from"],
                              "emit record's recipe and recipe_env (a.job.emit.json, kv_layout)")
 
+    def test_each_field_uses_its_first_readable_record_unless_emit_is_explicit(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            point = self.point(Path(name), "agentic-vllm-dep8-c1024", {"RECIPE_CONC": "3"})
+            (point / "0.emit.json").write_text("{")
+            (point / "1.emit.json").write_text("[]")
+            fallback = point / "emit.json"
+            fallback.write_text(json.dumps({"engine": "vllm", "config": "/cfg/other.json"}))
+            self.assertEqual(self.g.point_engine(point), "vllm")
+            self.assertEqual(self.g.point_layout_source(point), ("agentic-vllm-dep8-c1024", "a.job.emit.json"))
+            self.assertEqual(self.g.point_served_env(point),
+                             (None, "a.job.emit.json: its emitted job (none named) is not kept in the point"))
+            self.assertEqual(self.g.point_layout_source(point, fallback), ("other", f"--emit {fallback}"))
+            self.assertIsNone(self.g.point_engine(point, point / "a.job.emit.json"))
+            self.assertEqual(self.g.point_layout_source(point, point / "0.emit.json"), (None, None))
+
     def test_another_variant_finds_no_layout(self) -> None:
         env = {"RECIPE_CONC": "512", "RECIPE_SYNTHETIC_ACCEPTANCE": "3.51"}
         with tempfile.TemporaryDirectory() as name:
