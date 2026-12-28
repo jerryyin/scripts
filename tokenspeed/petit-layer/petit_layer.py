@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time TokenSpeed's Gluon Petit MoE layer alone on 4 GPUs (EP4, token exchange included).
+"""Time TokenSpeed's Gluon Petit MoE layer alone (EP4 or EP8, token exchange included).
 
 Run one rank per GPU under torchrun; rank 0 writes one JSON per run:
 
@@ -8,12 +8,15 @@ Run one rank per GPU under torchrun; rank 0 writes one JSON per run:
 
 The layer, its reference and its tolerance come from TokenSpeed's distributed test
 (tokenspeed-kernel/test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py in --ts-src), imported by
-path, never copied. Every token count passes the test's check before it is timed. --candidates,
+path, never copied. Every token count runs the test's check before timing. --candidates,
 --stage2-tile, --post, --stages, --hops, --placement (a permutation, or redundant experts with
 --replica-dispatch hash|static|row) and --switch-to PLAN2 (main's live rebalancing move between two placements,
 timed and checked on the layer) are described in --help and in README.md.
 
 Analysis modes (no GPU):
+  petit_layer.py --route-summary --profile dsv41_flash_r32 --tokens T,... --routing dest1|dest4|dest6|counts
+                 EP8 physical route counts on CPU with the timed draw and optional placement (no --out)
+  petit_layer.py --compare-exact OFF.json ON.json    compare --exact-io records, separately from the reference
   petit_layer.py --rows ROWS.csv OUT.json [OUT.json ...]   one CSV row per repetition of each result
   petit_layer.py --summary OUT.json [OUT.json ...]         markdown table of each JSON
   petit_layer.py --fit ROWS.csv [...] --fit-layers N [--fit-chunks C,C,...] [--fit-cap 1024] [--where NAME=VALUE]
@@ -89,6 +92,8 @@ SKEW_PERMUTATION_SEED = 12345  # fixed: the same experts are popular on every ra
 # --count-kind: the records' total, or one step kind of records split by it (TokenSpeed's
 # EXPERT_LOAD record: step_kinds ["decode", "prefill"], logical_count_by_step_kind [2, layers, experts]).
 COUNT_KINDS = ("all", "decode", "prefill")
+DESTINATIONS = {"dest1": (0, 0, 0, 0, 0, 0), "dest4": (0, 0, 1, 2, 2, 4), "dest6": (0, 1, 2, 3, 4, 5)}
+ROTATION = 208  # twice lcm(8 destination ranks, 26 rows to cycle six columns over 52 slots)
 ROW_FIELDS = ("profile", "routing", "seed", "mode", "tokens_per_gpu", "active_ranks", "candidate", "launched",
               "layers", "repetition",
               "max_over_ranks_median_ms", "max_over_ranks_min_ms", "max_over_ranks_max_ms",
@@ -194,6 +199,49 @@ def shared_out_digest(result: dict) -> str:
     if not digests or not all(digests):
         return ""
     return hashlib.sha256(" ".join(digests).encode()).hexdigest()
+
+
+def compare_exact(off: dict, on: dict) -> None:
+    """Check every rank's timed inputs and both outputs. Keep the separate reference verdict intact."""
+    key = "TOKENSPEED_PETIT_SHARE_INPUT"
+    for record, value in ((off, "0"), (on, "1")):
+        if record["petit_switches"].get(key) != value or not record["args"].get("exact_io"):
+            raise ValueError(f"need --exact-io with {key}={value}")
+        rows = {r["tokens_per_gpu"] for r in record["results"]}
+        if record["world_size"] != 8 or not rows or rows != set(record["args"]["tokens"]):
+            raise ValueError("expected EP8 results for every token count")
+    for field, ignore in (("args", "out"), ("petit_switches", key), ("profile", "plan")):
+        left, right = ({k: v for k, v in r[field].items() if k != ignore} for r in (off, on))
+        if left != right:
+            raise ValueError(f"different {field}")
+    for field in ("tool", "tokenspeed", "routing_inputs"):
+        if off.get(field) != on.get(field):
+            raise ValueError(f"different {field}")
+    for left, right in zip(off["results"], on["results"], strict=True):
+        for field in ("tokens_per_gpu", "counts", "candidate", "launched", "routing", "pass"):
+            if left[field] != right[field]:
+                raise ValueError(f"different {field}")
+        if len(left["per_rank"]) != 8 or len(right["per_rank"]) != 8:
+            raise ValueError("missing rank")
+        for rank, (a, b) in enumerate(zip(left["per_rank"], right["per_rank"])):
+            where = f"rows={left['tokens_per_gpu']} rank={rank}"
+            for v in (a, b):
+                check = v["shared_expert_check"]
+                if not (check["finite"] and check["equals_one_stream"] and check["graph_equals_eager"]):
+                    raise ValueError(f"{where}: fork check failed")
+                steps = v["check_steps"]
+                if len(steps) != 3 or not all(s.get("out_sha256") for s in steps):
+                    raise ValueError(f"{where}: missing reference replay")
+                if v["timed_inputs_check"]:
+                    steps = [*steps, v["timed_inputs_check"]]
+                if not all(s["finite"] and s["graph_equals_eager"] for s in steps):
+                    raise ValueError(f"{where}: reference replay failed")
+            for field in ("input_sha256", "routed_sha256", "out_sha256", "preshuffle_mode"):
+                x, y = (v["shared_expert_check"].get(field) for v in (a, b))
+                if not x or x != y:
+                    raise ValueError(f"{where}: missing or different {field}")
+            if a["check_steps"] != b["check_steps"] or a["timed_inputs_check"] != b["timed_inputs_check"]:
+                raise ValueError(f"{where}: different reference checks")
 
 
 def counts_columns(record: dict) -> dict:
@@ -568,12 +616,18 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--iters", type=int, default=50, help="timed calls per repetition")
     ap.add_argument("--reps", type=int, default=3, help="timed repetitions (>= 3)")
     ap.add_argument("--mode", choices=("eager", "graph", "both"), default="both")
-    ap.add_argument("--routing", choices=("test", "uniform", "skew", "counts"), default="test",
+    ap.add_argument("--routing", choices=("test", "uniform", "skew", "counts", *DESTINATIONS), default="test",
                     help="timed routing: the test's _routing (balanced over destination ranks, rank offset "
                          "+seed), uniform random distinct experts per token (seeded), skew: expert i of a "
                          "fixed global permutation drawn with weight (i+1)^-S (--skew), the same hot experts "
                          "on every rank, or counts: expert e drawn with weight its recorded routes in layer "
-                         "--count-layer of --counts")
+                         "--count-layer of --counts. dest1/dest4/dest6: six physical slots on 1/4/6 ranks "
+                         "(EP8 dsv41_flash_r32, full rotation 208 rows, optional counts pair for provenance only)")
+    ap.add_argument("--route-summary", action="store_true",
+                    help="print the EP8 route draw on CPU instead of running the layer (no --out)")
+    ap.add_argument("--exact-io", action="store_true",
+                    help="check the fork's timed inputs, routed and added output bytes outside timing, "
+                         "for --compare-exact (EP8 dsv41_flash_r32, --shared-expert fork)")
     ap.add_argument("--skew", type=float, default=0.5, help="exponent S of --routing skew")
     ap.add_argument("--counts", nargs="+", default=None,
                     help="with --routing counts: TokenSpeed expert load records (*.expert-load.pt of the "
@@ -676,13 +730,23 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="end every rank with the C library's exit() instead of os._exit, so a tracer's atexit "
                          "finalizer runs (rocprofv3 under profiling/prof.sh trace writes no trace after os._exit); "
                          "the interpreter's teardown is still skipped")
-    ap.add_argument("--out", required=True, help="output JSON (written by rank 0)")
+    ap.add_argument("--out", help="output JSON (written by rank 0)")
     a = ap.parse_args(argv)
     if a.hops and (a.mode != "graph" or a.candidates is not None):
         ap.error("--hops needs --mode graph and no --candidates")
     if a.capacity < 1 or a.capacity % 32:
         ap.error("--capacity must be a positive multiple of 32 (Petit rounds capacities to 32-row blocks)")
-    if not a.ts_src:
+    if a.route_summary:
+        if a.routing not in (*DESTINATIONS, "counts") or a.switch_to or a.exact_io or a.out:
+            ap.error("--route-summary needs dest1/dest4/dest6 or counts, without --out, --switch-to or --exact-io")
+    elif not a.out:
+        ap.error("--out is required")
+    if (a.routing in DESTINATIONS or a.route_summary or a.exact_io) and (
+            a.profile != "dsv41_flash_r32" or a.active_ranks not in (None, 8)):
+        ap.error("destination controls, --route-summary and --exact-io need dsv41_flash_r32 with eight active ranks")
+    if a.exact_io and a.shared_expert != "fork":
+        ap.error("--exact-io needs --shared-expert fork")
+    if not a.route_summary and not a.ts_src:
         ap.error("--ts-src (or $TS_SRC) is required")
     if a.reps < 3:
         ap.error("--reps must be >= 3")
@@ -692,8 +756,11 @@ def parse_args(argv=None) -> argparse.Namespace:
         ap.error("--active-ranks must be >= 1")
     if a.layers < 1:
         ap.error("--layers must be >= 1")
-    if (a.routing == "counts") != (a.counts is not None) or (a.routing == "counts") != (a.count_layer is not None):
-        ap.error("--routing counts needs --counts and --count-layer, which apply to it only")
+    if a.routing in DESTINATIONS:
+        if (a.counts is None) != (a.count_layer is None):
+            ap.error("destination controls take --counts and --count-layer together or neither")
+    elif (a.routing == "counts") != (a.counts is not None) or (a.routing == "counts") != (a.count_layer is not None):
+        ap.error("--routing counts needs --counts and --count-layer (also accepted together for dest1/dest4/dest6)")
     if a.placement is not None and a.routing != "counts":
         ap.error("--placement needs --routing counts")
     if a.replica_dispatch != "hash" and a.placement is None:
@@ -1218,6 +1285,70 @@ def draw_counts(weight, slots, count: int, top_k: int, gen):
     return ids if slots is None else slots[ids]
 
 
+def destination_ids(count: int, rank: int, routing: str, seed: int):
+    """Six distinct EP8 physical slots per row, with a fixed number of destinations."""
+    import torch
+    row = torch.arange(count)[:, None]
+    # At each column all eight sources visit every destination once, at the same local slot.
+    # After 104 rows that slot and rank repeat. Shift by one rank to cover the other parity.
+    base = row + (row // (ROTATION // 2)) % 2 + rank + seed % 8
+    dest = (base + torch.tensor(DESTINATIONS[routing])) % 8
+    return dest * 52 + (6 * row + torch.arange(6)) % 52
+
+
+def make_timed_routing(a, profile, ws, rank, device, mod=None):
+    """Return the rank's draw function and input file digests for timing or CPU inspection."""
+    import torch
+    if a.routing in DESTINATIONS and (ws, profile.experts, profile.top_k) != (8, 416, 6):
+        raise ValueError("destination controls need EP8 with 416 slots and top-6")
+    recorded = slots = to_slots = None
+    routing_inputs = {}
+    if a.routing in DESTINATIONS and a.counts:
+        # bench-lease passes these to every run. No recorded load enters a control.
+        routing_inputs["control_records"] = {str(f): dist_timing.file_sha256(f) for f in count_files(a.counts)}
+    if a.routing == "counts":
+        logical = profile.experts
+        if a.placement is not None:
+            row, logical = placement_row(a.placement, a.count_layer, profile.experts)
+            routing_inputs["placement"] = {a.placement: dist_timing.file_sha256(a.placement)}
+            if logical == profile.experts:
+                slots = placement_slots(a.placement, a.count_layer, profile.experts)
+            else:  # redundant experts: each drawn route takes a replica as TokenSpeed serves it
+                to_slots = replica_router(row, logical, a.replica_dispatch, a.count_layer, rank, ws,
+                                          None if a.replica_dispatch == "row" else ts_replica_ops())
+                routing_inputs["replica_dispatch"] = a.replica_dispatch
+                routing_inputs["slots"] = profile.experts
+                routing_inputs["experts"] = logical
+        recorded = count_weight(load_counts(a.counts, a.count_kind), a.count_layer, logical)
+        routing_inputs["counts"] = {str(f): dist_timing.file_sha256(f) for f in count_files(a.counts)}
+        routing_inputs["count_kind"] = a.count_kind
+
+    def timed_routing(count):
+        if a.routing == "test":
+            return mod._routing(count, rank + a.seed, profile, ws, device)
+        gen = torch.Generator(device="cpu").manual_seed(a.seed * 1009 + rank)
+        if count == 0:
+            return torch.empty((0, profile.top_k), dtype=torch.int32, device=device), \
+                torch.empty((0, profile.top_k), dtype=torch.float32, device=device)
+        if a.routing in DESTINATIONS:
+            new_ids = destination_ids(count, rank, a.routing, a.seed)
+        elif a.routing == "skew":
+            order = torch.randperm(profile.experts, generator=torch.Generator().manual_seed(SKEW_PERMUTATION_SEED))
+            weight = torch.empty(profile.experts)
+            weight[order] = torch.arange(1, profile.experts + 1, dtype=torch.float32) ** -a.skew
+            new_ids = torch.multinomial(weight.expand(count, -1), profile.top_k, replacement=False, generator=gen)
+        elif a.routing == "counts":
+            new_ids = draw_counts(recorded, slots, count, profile.top_k, gen)
+            if to_slots is not None:
+                new_ids = to_slots(new_ids)
+        else:
+            new_ids = torch.rand((count, profile.experts), generator=gen).argsort(dim=1)[:, :profile.top_k]
+        new_w = torch.softmax(torch.rand((count, profile.top_k), generator=gen), dim=1)
+        return new_ids.to(torch.int32).to(device).contiguous(), new_w.to(device)
+
+    return timed_routing, routing_inputs
+
+
 def routing_summary(ids, profile, ws):
     """Per-rank route counts by destination rank and per-expert load (this rank's routes)."""
     import torch
@@ -1226,6 +1357,51 @@ def routing_summary(ids, profile, ws):
     load = torch.bincount(ids.flatten().long(), minlength=profile.experts)
     return dest.cpu().tolist(), load
 
+
+def destination_histograms(ids, rank: int, slots_per_rank: int):
+    """Token counts indexed by distinct destinations and distinct non-local destinations."""
+    import torch
+    dest = (ids.cpu().long() // slots_per_rank).sort(dim=1).values
+    distinct = 1 + (dest[:, 1:] != dest[:, :-1]).sum(dim=1)
+    remote = distinct - (dest == rank).any(dim=1).long()
+    return [torch.bincount(v, minlength=ids.shape[1] + 1).tolist() for v in (distinct, remote)]
+
+
+def destination_summary(dests, histograms, routing, tokens):
+    """Logical sends across all sources, before and after sharing one input per destination."""
+    all_hist, remote_hist = ([sum(bucket) for bucket in zip(*by_rank)] for by_rank in zip(*histograms))
+    remote = sum(sum(row) - row[r] for r, row in enumerate(dests))
+    result = {"distinct_hist": all_hist, "distinct_remote_hist": remote_hist,
+              "routes": sum(map(sum, dests)), "remote_routes": remote,
+              "distinct": sum(i * n for i, n in enumerate(all_hist)),
+              "distinct_remote": sum(i * n for i, n in enumerate(remote_hist))}
+    rows = sum(all_hist)
+    if rows:
+        result.update(distinct_per_token=result["distinct"] / rows,
+                      distinct_remote_per_token=result["distinct_remote"] / rows)
+    if routing in DESTINATIONS:
+        rotations, tail = divmod(tokens, ROTATION)
+        result.update(rotations_per_source=rotations, remainder_per_source=tail)
+    return result
+
+
+def route_summary_main(a):
+    """Inspect the same physical draws as the EP8 benchmark, one source at a time on CPU."""
+    profile = types.SimpleNamespace(experts=416, top_k=6)
+    draws = [make_timed_routing(a, profile, 8, r, "cpu")[0] for r in range(8)]
+    for tokens in a.tokens:
+        dests, histograms, loads = [], [], []
+        for rank, draw in enumerate(draws):
+            ids, _ = draw(tokens)
+            dest, load = routing_summary(ids, profile, 8)
+            dests.append(dest)
+            loads.append(load)
+            histograms.append(destination_histograms(ids, rank, 52))
+        total = sum(loads)
+        print(json.dumps({"routing": routing_label(vars(a)), "tokens_per_gpu": tokens,
+                          "slot_min": int(total.min()), "slot_max": int(total.max()),
+                          **destination_summary(dests, histograms, a.routing, tokens)}))
+    return 0
 
 
 def stage_table(record: dict) -> str:
@@ -2313,6 +2489,18 @@ def read_rows(paths: list[str], where: list[str]) -> list[dict]:
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "--compare-exact":
+        if len(argv) != 3:
+            raise SystemExit("usage: petit_layer.py --compare-exact OFF.json ON.json")
+        off, on = (json.loads(Path(path).read_text()) for path in argv[1:])
+        try:
+            compare_exact(off, on)
+        except ValueError as error:
+            raise SystemExit(f"--compare-exact: {error}")
+        for r in off["results"]:
+            print(f"rows={r['tokens_per_gpu']} exact_io=True off_pass={r['pass']} on_pass={r['pass']} "
+                  f"shared_out_sha256={shared_out_digest(r)}")
+        return 0
     if argv and argv[0] == "--rows":  # petit_layer.py --rows ROWS.csv OUT.json [OUT.json ...]
         if len(argv) < 3:
             raise SystemExit("usage: petit_layer.py --rows ROWS.csv OUT.json [OUT.json ...]")
@@ -2425,8 +2613,16 @@ def main(argv=None) -> int:
             print(f"### {p['name']}: {p['experts']} experts top-{p['top_k']}, hidden {p['hidden']}, "
                   f"{p['experts_per_rank']} experts/rank; all_pass={record['all_pass']}\n")
             print(summary_table(record) + "\n")
+            for r in record["results"]:
+                route = r.get("routing", {})
+                if "destinations" in route:
+                    load = route["expert_load"]
+                    print(f"{routing_label(record['args'])} rows={r['tokens_per_gpu']} "
+                          f"slot range={load['min']:g}..{load['max']:g} {json.dumps(route['destinations'])}")
         return 0
     a = parse_args(argv)
+    if a.route_summary:
+        return route_summary_main(a)
     import torch
     import torch.distributed as dist
     from datetime import timedelta
@@ -2589,45 +2785,7 @@ def main(argv=None) -> int:
         hops["producers_by_rank"] = prods
         return hops
 
-    recorded = slots = to_slots = None
-    routing_inputs = {}
-    if a.routing == "counts":
-        logical = profile.experts
-        if a.placement is not None:
-            row, logical = placement_row(a.placement, a.count_layer, profile.experts)
-            routing_inputs["placement"] = {a.placement: dist_timing.file_sha256(a.placement)}
-            if logical == profile.experts:
-                slots = placement_slots(a.placement, a.count_layer, profile.experts)
-            else:  # redundant experts: each drawn route takes a replica as TokenSpeed serves it
-                to_slots = replica_router(row, logical, a.replica_dispatch, a.count_layer, rank, ws,
-                                          None if a.replica_dispatch == "row" else ts_replica_ops())
-                routing_inputs["replica_dispatch"] = a.replica_dispatch
-                routing_inputs["slots"] = profile.experts
-                routing_inputs["experts"] = logical
-        recorded = count_weight(load_counts(a.counts, a.count_kind), a.count_layer, logical)
-        routing_inputs["counts"] = {str(f): dist_timing.file_sha256(f) for f in count_files(a.counts)}
-        routing_inputs["count_kind"] = a.count_kind
-
-    def timed_routing(count):
-        if a.routing == "test":
-            return mod._routing(count, rank + a.seed, profile, ws, device)
-        gen = torch.Generator(device="cpu").manual_seed(a.seed * 1009 + rank)
-        if count == 0:
-            return torch.empty((0, profile.top_k), dtype=torch.int32, device=device), \
-                torch.empty((0, profile.top_k), dtype=torch.float32, device=device)
-        if a.routing == "skew":
-            order = torch.randperm(profile.experts, generator=torch.Generator().manual_seed(SKEW_PERMUTATION_SEED))
-            weight = torch.empty(profile.experts)
-            weight[order] = torch.arange(1, profile.experts + 1, dtype=torch.float32) ** -a.skew
-            new_ids = torch.multinomial(weight.expand(count, -1), profile.top_k, replacement=False, generator=gen)
-        elif a.routing == "counts":
-            new_ids = draw_counts(recorded, slots, count, profile.top_k, gen)
-            if to_slots is not None:
-                new_ids = to_slots(new_ids)
-        else:
-            new_ids = torch.rand((count, profile.experts), generator=gen).argsort(dim=1)[:, :profile.top_k]
-        new_w = torch.softmax(torch.rand((count, profile.top_k), generator=gen), dim=1)
-        return new_ids.to(torch.int32).to(device).contiguous(), new_w.to(device)
+    timed_routing, routing_inputs = make_timed_routing(a, profile, ws, rank, device, mod)
 
     for tokens in a.tokens:
         counts = [tokens if r < active else 0 for r in range(ws)]
@@ -2679,6 +2837,8 @@ def main(argv=None) -> int:
                 expected = mod._reference(x, ids, weights, profile)
                 v = check(actual, expected)
                 v["step"] = step
+                if a.exact_io:
+                    v["out_sha256"] = output_digest([actual])
                 v["graph_equals_eager"] = bool(torch.equal(actual, eager if step == 0 else run()))
                 steps.append(v)
                 dist.barrier()
@@ -2688,8 +2848,14 @@ def main(argv=None) -> int:
             new_ids, new_w = timed_routing(count)
             ids.copy_(new_ids)
             weights.copy_(new_w)
-            for fn in runs:  # eager warmup compiles anything new before capture
-                fn()
+            # Eager warmup compiles anything new before capture.
+            if a.exact_io:
+                input_sha = output_digest([x, ids, weights])
+                eager_routed = output_digest([fn() for fn in runs])
+                eager_added = output_digest(shared_outs)
+            else:
+                for fn in runs:
+                    fn()
             torch.cuda.synchronize()
             dist.barrier()
             timed_graph = torch.cuda.CUDAGraph()
@@ -2706,6 +2872,8 @@ def main(argv=None) -> int:
                 timed_graph.replay()
                 torch.cuda.synchronize()
                 got = [o.clone() for o in shared_outs]
+                if a.exact_io:
+                    routed_sha = output_digest(timed_out)
                 checks_ = [with_shared_expert_check(fn, mlp, x, o)
                            for fn, mlp, o in zip(routed_runs, shared_mlps, got)]
                 shared_check = {"mode": a.shared_expert, "layers": len(checks_), "rows": count,
@@ -2713,6 +2881,10 @@ def main(argv=None) -> int:
                                 "finite": all(c["finite"] for c in checks_),
                                 "out_sha256": output_digest(got),
                                 "preshuffle_mode": shared_expert_preshuffle_mode()}
+                if a.exact_io:
+                    shared_check.update(input_sha256=input_sha, routed_sha256=routed_sha,
+                                        graph_equals_eager=(routed_sha == eager_routed and
+                                                            shared_check["out_sha256"] == eager_added))
                 del got
             launched = sorted(Forcing.launched)
             if name is not None and launched != [expected_launch(name, profile.experts, Forcing.stage2)]:
@@ -2740,8 +2912,12 @@ def main(argv=None) -> int:
             dist.barrier()
         dest, load = routing_summary(ids, profile, ws)
         dist.all_reduce(load)
-        dests = [None] * ws
-        dist.all_gather_object(dests, dest)
+        gathered = [None] * ws
+        inspect_routes = a.routing in DESTINATIONS or a.placement or a.exact_io
+        hist = destination_histograms(ids, rank, profile.experts // ws) if inspect_routes else None
+        dist.all_gather_object(gathered, (dest, hist))
+        dests, histograms = zip(*gathered)
+        traffic = destination_summary(dests, histograms, a.routing, tokens) if inspect_routes else None
         load_list = load.cpu().tolist()
         timing = {name: {} for name in names}
         stage_timing = {name: {} for name in names}
@@ -2851,8 +3027,8 @@ def main(argv=None) -> int:
                                                                       if v["timed_inputs_check"] else [])]
             ok = all(s["reference_pass"] and s["graph_equals_eager"] and s["finite"] for s in checks)
             # --shared-expert: every rank's routed + shared rows equal one stream's, and are finite
-            ok = ok and all(v["shared_expert_check"]["equals_one_stream"] and v["shared_expert_check"]["finite"]
-                            for v in verdicts if v.get("shared_expert_check"))
+            ok = ok and all(c["equals_one_stream"] and c["finite"] and c.get("graph_equals_eager", True)
+                            for v in verdicts if (c := v.get("shared_expert_check")))
             results.append({
                 "tokens_per_gpu": tokens, "active_ranks": active, "counts": counts,
                 "num_tokens_global": sum(counts), "candidate": name or "petit",
@@ -2863,6 +3039,7 @@ def main(argv=None) -> int:
                 "graph_equals_eager": all(s["graph_equals_eager"] for s in checks),
                 "per_rank": verdicts,
                 "routing": {"routes_by_source_rank_to_destination_rank": dests,
+                            **({"destinations": traffic} if traffic else {}),
                             "expert_load": dist_timing.summarize([float(c) for c in load_list]),
                             "experts_hit": sum(1 for c in load_list if c),
                             "distinct_local_experts": distinct_local_experts(load_list, ws)},

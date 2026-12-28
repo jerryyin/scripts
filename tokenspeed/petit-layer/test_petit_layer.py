@@ -158,6 +158,143 @@ def test_parse_candidates_layers_weights_and_skew() -> None:
             petit_layer.parse_args(base + bad)
 
 
+def test_destination_controls_match_slot_loads_and_keep_six_distinct_ids():
+    torch = pytest.importorskip("torch")
+    profile = types.SimpleNamespace(experts=416, top_k=6)
+    common = ["--ts-src", "/ts", "--out", "o", "--profile", "dsv41_flash_r32", "--capacity", "32768",
+              "--tokens", "468,26934,32768", "--seed", "7", "--shared-expert", "fork", "--exact-io"]
+    expected_weights = {}
+    for d in (1, 4, 6):
+        a = petit_layer.parse_args([*common, "--routing", f"dest{d}"])
+        assert petit_layer.routing_label(vars(a)) == f"dest{d}"
+        for n in (208, *a.tokens):
+            loads = torch.zeros(416, dtype=torch.long)
+            for rank in range(8):
+                draw, _ = petit_layer.make_timed_routing(a, profile, 8, rank, "cpu")
+                ids, weights = draw(n)
+                assert ids.shape == (n, 6) and ids.dtype == torch.int32 and ids.is_contiguous()
+                assert ids.min() >= 0 and ids.max() < 416
+                assert bool((ids.sort().values.diff(dim=1) > 0).all())
+                assert all(len({slot // 52 for slot in row}) == d for row in ids.tolist())
+                load = torch.bincount(ids.flatten(), minlength=416)
+                if n == 208:
+                    assert load.tolist() == [3] * 416
+                loads += load
+                if rank == 0:
+                    if d == 1:
+                        expected_weights[n] = weights
+                    assert torch.equal(weights, expected_weights[n])
+            # Every rank gets the same consecutive six local slots per row, even in the tail.
+            full, tail = divmod(n * 6, 52)
+            assert loads.tolist() == ([full + 1] * tail + [full] * (52 - tail)) * 8
+    with pytest.raises(ValueError, match="EP8"):
+        petit_layer.make_timed_routing(a, profile, 4, 0, "cpu")
+    for bad in (["--profile", "dsv41_flash"], ["--active-ranks", "1"], ["--counts", "f"],
+                ["--placement", "p"], ["--routing", "dest2"], ["--shared-expert", "none"]):
+        with pytest.raises(SystemExit):
+            petit_layer.parse_args([*common, "--routing", "dest1", *bad])
+
+
+def test_destination_control_accepts_campaign_counts_without_using_them(tmp_path):
+    torch = pytest.importorskip("torch")
+    record = tmp_path / "control.pt"
+    record.write_bytes(b"provenance only")
+    base = ["--ts-src", "/ts", "--tokens", "468", "--profile", "dsv41_flash_r32", "--active-ranks", "8",
+            "--capacity", "32768", "--layers", "4", "--weights", "random", "--seed", "0", "--shared-expert", "fork",
+            "--router-standin", "--exact-io", "--mode", "graph", "--routing", "dest4", "--stages", "--out", "o"]
+    profile = types.SimpleNamespace(experts=416, top_k=6)
+    direct = petit_layer.parse_args(base)
+    wrapped = petit_layer.parse_args([*base, "--counts", str(record), "--count-layer", "9"])
+    draw, files = petit_layer.make_timed_routing(wrapped, profile, 8, 3, "cpu")
+    plain, _ = petit_layer.make_timed_routing(direct, profile, 8, 3, "cpu")
+    assert str(record) in files["control_records"]
+    assert all(torch.equal(a, b) for a, b in zip(draw(468), plain(468)))
+
+
+def test_destination_summary_counts_remote_payloads_from_physical_ids(capsys):
+    torch = pytest.importorskip("torch")
+    # The first token reaches four remote GPUs from rank 7. The second stays local.
+    ids = torch.tensor([[0, 1, 52, 104, 105, 208], [364, 365, 366, 367, 368, 415]])
+    assert petit_layer.destination_histograms(ids, 7, 52) == [[0, 1, 0, 0, 1, 0, 0], [1, 0, 0, 0, 1, 0, 0]]
+    for d in (1, 4, 6):
+        assert petit_layer.main(["--route-summary", "--profile", "dsv41_flash_r32", "--tokens", "208,209",
+                                 "--routing", f"dest{d}"]) == 0
+        full, tail = map(json.loads, capsys.readouterr().out.splitlines())
+        assert full["routes"] == 8 * 208 * 6 and full["remote_routes"] == 7 * 208 * 6
+        assert full["distinct"] == 8 * 208 * d and full["distinct_remote"] == 7 * 208 * d
+        assert full["distinct_per_token"] == d and full["distinct_remote_per_token"] == d * 7 / 8
+        assert full["distinct_hist"][d] == 8 * 208
+        assert full["distinct_remote_hist"][d - 1:d + 1] == [d * 208, (8 - d) * 208]
+        assert (full["slot_min"], full["slot_max"]) == (24, 24)
+        assert (tail["rotations_per_source"], tail["remainder_per_source"]) == (1, 1)
+        assert (tail["slot_min"], tail["slot_max"]) == (24, 25)
+        assert (tail["remote_routes"] == tail["distinct_remote"]) == (d == 6)
+
+
+def test_destination_summary_uses_placed_draw_not_logical_ids(tmp_path, capsys):
+    torch = pytest.importorskip("torch")
+    # All logical draws select experts 0..5. The permutation puts them on six different GPUs.
+    plan = torch.arange(416).reshape(52, 8).T.contiguous().flatten()
+    torch.save({"physical_to_logical_map": plan[None]}, tmp_path / "plan.pt")
+    counts = torch.zeros((1, 416), dtype=torch.int64)
+    counts[0, :6] = 10 ** 9
+    torch.save({"logical_count": counts}, tmp_path / "c.pt")
+    petit_layer.main(["--route-summary", "--profile", "dsv41_flash_r32", "--tokens", "3", "--routing", "counts",
+                      "--counts", str(tmp_path / "c.pt"), "--count-layer", "0", "--placement", str(tmp_path / "plan.pt")])
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["routing"] == "counts-L0-placed"
+    assert summary["distinct_hist"] == [0] * 6 + [24]
+    assert summary["distinct_remote_hist"] == [0] * 5 + [18, 6]
+    assert summary["remote_routes"] == summary["distinct_remote"] == 126
+
+
+def test_timed_routing_keeps_test_offset_and_uniform_generator():
+    torch = pytest.importorskip("torch")
+    args = ["--ts-src", "/ts", "--out", "o", "--profile", "x", "--tokens", "2", "--seed", "3"]
+    profile = types.SimpleNamespace(experts=8, top_k=2)
+    mod = types.SimpleNamespace(_routing=lambda *x: x)
+    draw, _ = petit_layer.make_timed_routing(petit_layer.parse_args(args), profile, 4, 2, "cpu", mod)
+    assert draw(2) == (2, 5, profile, 4, "cpu")
+    a = petit_layer.parse_args([*args, "--routing", "uniform"])
+    draw, _ = petit_layer.make_timed_routing(a, profile, 4, 2, "cpu")
+    ids, weights = draw(2)
+    gen = torch.Generator().manual_seed(3029)
+    scores = torch.rand((2, 8), generator=gen)
+    assert torch.equal(ids, scores.topk(2, largest=False).indices)
+    assert torch.equal(weights, torch.rand((2, 2), generator=gen).softmax(1))
+
+
+def test_compare_exact_checks_all_ranks_separately_from_reference(tmp_path, capsys):
+    import copy
+    key = "TOKENSPEED_PETIT_SHARE_INPUT"
+    rank = {"shared_expert_check": {"input_sha256": "x", "routed_sha256": "y", "out_sha256": "z",
+                                    "finite": True, "equals_one_stream": True, "graph_equals_eager": True,
+                                    "preshuffle_mode": "all"},
+            "check_steps": [{"reference_pass": False, "out_sha256": "s", "finite": True,
+                             "graph_equals_eager": True} for _ in range(3)], "timed_inputs_check": None}
+    result = {"tokens_per_gpu": 26934, "counts": [26934] * 8, "routing": {}, "candidate": "petit", "launched": "x",
+              "pass": False, "per_rank": [copy.deepcopy(rank) for _ in range(8)]}
+    off = {"world_size": 8, "args": {"out": "off", "exact_io": True, "tokens": [26934]}, "profile": {},
+           "petit_switches": {key: "0"}, "results": [result], "all_pass": False}
+    on = copy.deepcopy(off)
+    on["args"]["out"] = "on"
+    on["petit_switches"][key] = "1"
+    for record in (off, on):
+        (tmp_path / record["args"]["out"]).write_text(json.dumps(record))
+    assert petit_layer.main(["--compare-exact", str(tmp_path / "off"), str(tmp_path / "on")]) == 0
+    assert "exact_io=True off_pass=False on_pass=False" in capsys.readouterr().out
+    for field in ("input_sha256", "routed_sha256", "out_sha256", "finite", "graph_equals_eager", "equals_one_stream"):
+        changed = copy.deepcopy(on)
+        changed["results"][0]["per_rank"][7]["shared_expert_check"][field] = "changed" if "sha" in field else False
+        with pytest.raises(ValueError, match="rank=7"):
+            petit_layer.compare_exact(off, changed)
+    with pytest.raises(ValueError, match="SHARE_INPUT"):
+        petit_layer.compare_exact(off, off)
+    on["results"][0]["per_rank"][1]["check_steps"][0]["out_sha256"] = "new"
+    with pytest.raises(ValueError, match="different reference"):
+        petit_layer.compare_exact(off, on)
+
+
 def test_counts_routing_reads_records_and_a_permutation(tmp_path) -> None:
     torch = pytest.importorskip("torch")
     base = ["--ts-src", "/ts", "--out", "o.json", "--profile", "x", "--tokens", "256"]

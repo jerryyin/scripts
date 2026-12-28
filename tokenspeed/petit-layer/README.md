@@ -330,3 +330,59 @@ last (`preshuffle_shared_expert`: the tree's `_preshuffle_mxfp8_weights(mlp, eve
 row-major (the switch's default preshuffles only the FP8 wo_a, which the shared expert has not), as on a tree
 without the switch or the hook. The check records the mode (`shared_expert_check.preshuffle_mode`: `all`, `wo_a`,
 `none`); the shared expert's output digest under `all` equals the row-major weight's (bitwise, r5-decgemm).
+
+## EP8 input sharing controls
+
+Use `--profile dsv41_flash_r32` with all eight sources active. Each token chooses six different physical slots out of 416. The offsets from its starting rank are `0 0 0 0 0 0` for `--routing dest1`, `0 0 1 2 2 4` for `dest4` and `0 1 2 3 4 5` for `dest6`. Six destinations leave no duplicate input to remove. The starting rank rotates with source, row and seed. After 104 rows, shift one extra rank for the next 104 to reach the other four ranks for each local slot and column. Each source hits every slot three times in 208 rows. Even for a partial rotation the eight sources together hit the same six local slots on each destination at every row in every control. Route weights use the same seeded draw across controls. The campaign runner supplies `--counts` and `--count-layer` together for all runs. Controls record their provenance only. Only `--routing counts` draws the recorded load and takes `--placement`.
+
+`--route-summary` runs the same draw on CPU. For example, run `python3 "$PL" --route-summary --profile dsv41_flash_r32 --capacity 32768 --tokens 468,26934,32768 --routing dest4 --seed 0`. For recorded draws substitute the counts arguments below and put the same TokenSpeed tree on PYTHONPATH under the toolkit's no-GPU guard and CPU platform stand-in. In the benchmark JSON see `results[].routing.destinations` or use `--summary`. Histogram bucket i counts tokens that reached i ranks after physical placement, across all sources. `distinct_remote_hist` excludes the source. Compare `routes` with `distinct` and `remote_routes` with `distinct_remote` for logical input copies per layer. Neither copy counts nor the sampled placement establish elapsed time or live traffic.
+
+Run this Bash fragment **inside the campaign's admitted eight-GPU job** after the distributed correctness and hang checks, with a clean tree implementing the switch on all ranks. Follow the campaign's locked-job and admission procedure with `GPU_LEASE_COUNT=8 GPU_JOB_ROCR_VISIBLE=1`. Use the toolkit root TK, campaign tools directory CT, TokenSpeed tree T, fresh output directory REC, recorded control directory RECS, 416-slot plan PLAN, allocated rendezvous port PORT_P and UTC deadline DL. Keep other switches at tree defaults. The recorded case uses the layer-9 input files of the campaign's `inputs/r2-pmoe/screen.sh` and the hash dispatch of its placed case. This is a benchmark fixture only. The router stand-in issues work before the fork and leaves the IDs unchanged.
+
+```bash
+set -euo pipefail
+: "${TK:?}" "${CT:?}" "${T:?}" "${REC:?}" "${RECS:?}" "${PLAN:?}" "${PORT_P:?}" "${DL:?}"
+counts=("$RECS"/1798199021.961562-DP{0,1,2,3,4,5,6,7}-TP0.expert-load.pt)
+common="--profile dsv41_flash_r32 --active-ranks 8 --capacity 32768 --layers 4 --weights random --seed 0"
+common+=" --shared-expert fork --router-standin --exact-io --warmup 10 --iters 50 --reps 3"
+for route in dest6 dest1 dest4 counts; do
+    for mode in graph eager; do
+        tokens=468 kind=decode
+        if [[ $mode == eager ]]; then tokens=26934,32768 kind=all; fi
+        placement=()
+        args="$common --mode $mode --routing $route"
+        if [[ $route == counts ]]; then
+            placement=(--petit-placement "$PLAN")
+            args+=" --count-kind $kind --replica-dispatch hash"
+        fi
+        python3 "$CT/bench-lease.py" --toolkit "$TK" --deadline-utc "$DL" --heartbeat 30 \
+            --out "$REC/$route-$mode" --petit off "$T" TOKENSPEED_PETIT_SHARE_INPUT=0 \
+            --petit on "$T" TOKENSPEED_PETIT_SHARE_INPUT=1 --petit-layers 9 --petit-counts "${counts[@]}" \
+            "${placement[@]}" --petit-tokens "$tokens" --petit-port "$PORT_P" --petit-nproc 8 \
+            --petit-reps 1 --petit-timeout 900 --petit-args "$args"
+    done
+done
+```
+
+Inspect each window's command and admission status. The runner adds `--stages`. Use only the unmarked whole-call repetitions in `timing_ms`, exposed by `--rows` as `max_over_ranks_median_ms` (maximum across ranks per call, then median over calls, normalized per layer). This includes router, fork, routed and concurrent shared work, join and add. Marked calls run separately. Compare only approved pairs. After the lease, read the files on CPU with the same TK and REC.
+
+```bash
+set -euo pipefail
+PL=$TK/tokenspeed/petit-layer/petit_layer.py
+for route in dest6 dest1 dest4 counts; do
+    for mode in graph eager; do
+        d=$REC/$route-$mode
+        pair=("$d"/petit-rep1/L9-{off,on}.json)
+        python3 "$PL" --summary "${pair[@]}"
+        python3 "$PL" --compare-exact "${pair[@]}"
+        for side in off on; do
+            python3 "$PL" --rows "$d/$side.csv" "$d/petit-rep1/L9-$side.json"
+        done
+        python3 "$TK/numerics/range_compare.py" compare --table "on=$d/on.csv" --table "off=$d/off.csv" \
+            --key profile,routing,mode,tokens_per_gpu --metric max_over_ranks_median_ms --ratio on/off \
+            --pool --bounds --digits 5
+    done
+done
+```
+
+`--exact-io` hashes each rank's BF16 input, physical int32 IDs and FP32 route weights together in that order. It checks eager against graph for all layers' routed outputs and their sums with the shared expert, outside timing. `--compare-exact` requires matching inputs, both outputs, replay checks and recorded settings except for the switch and output path. It cannot prove that the kernel used the switch. Confirm that with the target tree's own tests. The distributed test's original reference, tolerances, pass flags and failure exit remain in force. A prompt path using 8-bit returns can fail the generic BF16 reference on both sides. Equal bytes across those runs establish parity only. Keep the failures visible and require the separate 8-bit reference and protocol checks before interpreting a timing difference.
