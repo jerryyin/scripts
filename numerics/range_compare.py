@@ -29,7 +29,14 @@ list of objects is one row (ONE_ROW_RULE), such as vllm/amd-kernels/amd_kernels_
              "### <metric>" heading (JSON: an object keyed by metric); a single --metric prints
              the bare table (JSON: the row list). --consensus NAME=A/B,C/D appends a column NAME:
              'higher' or 'lower' when every listed ratio present in the row has that verdict,
-             'no verdict' when any is 'overlap' or they differ, '-' when none is present
+             'no verdict' when any is 'overlap' or they differ, '-' when none is present.
+             --ratio-of NAME=A/B:C/D (repeatable) appends a column NAME, the ratio of two --ratio columns
+             (A/B)/(C/D) (e.g. a change's carry-over from one baseline to another), its conservative bounds the
+             bounds' quotients [lo1/hi2, hi1/lo2] and 'higher'/'lower' only when they exclude 1, else 'overlap'.
+             --spread NAME=A/B,C/D appends a column NAME, the largest |r - 1| over those --ratio columns (e.g. each
+             configuration's second run against its first), and marks every other ratio and --ratio-of cell
+             'even' when |r - 1| <= 2 x NAME, else 'apart' (EVEN_RULE: a difference within twice the run-to-run
+             spread is not told apart from none)
 
   pivot      lay out compare --format json output as grids (pivot_tables): each row's key gives a (group, row,
              column) cell, the key's three fields or --split REGEX's three groups on the key's fields joined by
@@ -386,10 +393,40 @@ def consensus(results: list[dict | None]) -> dict:
     return {"verdict": first if agree else "no verdict", "n": len(present)}
 
 
+def ratio_of(r1: dict, r2: dict) -> dict:
+    """(A/B)/(C/D) of two compare() results: the quotient of the ratios, conservative bounds [lo1/hi2, hi1/lo2]
+    (None when a bound is missing or 0) and 'higher'/'lower' only when the bounds exclude 1, else 'overlap'."""
+    lo = r1["lo"] / r2["hi"] if r1["lo"] is not None and r2["hi"] else None
+    hi = r1["hi"] / r2["lo"] if r1["hi"] is not None and r2["lo"] else None
+    verdict = ("higher" if lo is not None and lo > 1 else "lower" if hi is not None and hi < 1 else "overlap")
+    return {"ratio": r1["ratio"] / r2["ratio"], "lo": lo, "hi": hi, "verdict": verdict}
+
+
+EVEN_RULE = ("a ratio r is 'even' when |r - 1| <= 2 x the spread (the largest |s - 1| over the --spread ratios of "
+             "its row, e.g. each configuration's second run against its first), else 'apart'")
+
+
+def spread_marks(ratios: dict[str, dict | None], names: list[str]) -> float | None:
+    """--spread: the largest |r - 1| over the ratios named (None when none is present); every other present ratio
+    gets "even" (EVEN_RULE) in place."""
+    present = [ratios[q]["ratio"] for q in names if ratios.get(q)]
+    if not present:
+        return None
+    s = max(abs(r - 1) for r in present)
+    for q, c in ratios.items():
+        if c and q not in names:
+            c["even"] = abs(c["ratio"] - 1) <= 2 * s
+    return s
+
+
 def compare_tables(tables: dict[str, dict[tuple, dict]], metric: str, ratios: list[tuple[str, str]],
                    scales: dict[str, float] | None = None,
-                   groups: dict[str, list[str]] | None = None) -> list[dict]:
-    """Rows of values and ratios per key; groups ({name: ["A/B", ...]}) adds rec["consensus"][name]."""
+                   groups: dict[str, list[str]] | None = None,
+                   ratios_of: dict[str, tuple[str, str]] | None = None,
+                   spread: tuple[str, list[str]] | None = None) -> list[dict]:
+    """Rows of values and ratios per key; groups ({name: ["A/B", ...]}) adds rec["consensus"][name]; ratios_of
+    ({name: ("A/B", "C/D")}) adds rec["ratios"][name] = ratio_of(...); spread ((name, ["A/B", ...])) adds
+    rec["spread"] = {name: value} and each other ratio's "even" (spread_marks)."""
     scales = scales or {}
     keys = sorted({k for t in tables.values() for k in t},
                   key=lambda t: tuple((0, x) if isinstance(x, (int, float)) else (1, str(x)) for x in t))
@@ -402,6 +439,11 @@ def compare_tables(tables: dict[str, dict[tuple, dict]], metric: str, ratios: li
         for a, b in ratios:
             va, vb = rec["values"].get(a), rec["values"].get(b)
             rec["ratios"][f"{a}/{b}"] = compare(va, vb) if va and vb else None
+        for name, (q1, q2) in (ratios_of or {}).items():
+            r1, r2 = rec["ratios"].get(q1), rec["ratios"].get(q2)
+            rec["ratios"][name] = ratio_of(r1, r2) if r1 and r2 else None
+        if spread:
+            rec["spread"] = {spread[0]: spread_marks(rec["ratios"], spread[1])}
         if groups:
             rec["consensus"] = {name: consensus([rec["ratios"][q] for q in names]) for name, names in groups.items()}
         out.append(rec)
@@ -421,18 +463,21 @@ def fmt_ratio(c, digits: int, bounds: bool) -> str:
     text = f"{c['ratio']:.{digits}f}"
     if bounds and c["lo"] is not None and c["hi"] is not None:
         text += f" [{c['lo']:.{digits}f},{c['hi']:.{digits}f}]"
-    return f"{text} {c['verdict']}"
+    return f"{text} {c['verdict']}" + ("" if "even" not in c else " even" if c["even"] else " apart")
 
 
 def markdown(rows: list[dict], key: list[str], labels: list[str], ratios: list[str], digits: int,
-             ratio_digits: int, bounds: bool, groups: list[str] = ()) -> str:
-    head = key + [f"{l} med [min,max]" for l in labels] + ratios + list(groups)
+             ratio_digits: int, bounds: bool, groups: list[str] = (), spread: str | None = None) -> str:
+    head = key + [f"{l} med [min,max]" for l in labels] + ratios + list(groups) + ([spread] if spread else [])
     lines = ["| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     for r in rows:
         cells = [str(x) for x in r["key"]]
         cells += [fmt_value(r["values"][l], digits) for l in labels]
         cells += [fmt_ratio(r["ratios"][q], ratio_digits, bounds) for q in ratios]
         cells += [r["consensus"][g]["verdict"] or "-" for g in groups]
+        if spread:
+            s = r["spread"][spread]
+            cells.append("-" if s is None else f"{s:.{ratio_digits}f}")
         lines.append("| " + " | ".join(cells) + " |")
     return "\n".join(lines) + "\n"
 
@@ -553,7 +598,8 @@ def write_rows(rows: list[dict], fmt: str, out) -> None:
 
 
 def write_compare(results: dict[str, tuple[list[str], list[dict]]], key: list[str], ratios: list[str], fmt: str,
-                  digits: int, ratio_digits: int, bounds: bool, out, groups: list[str] = ()) -> None:
+                  digits: int, ratio_digits: int, bounds: bool, out, groups: list[str] = (),
+                  spread: str | None = None) -> None:
     """Write compare_tables results per metric ({metric: (labels, rows)}, in order).
 
     One metric: the bare table (Markdown) or row list (JSON). Several: in Markdown one table per
@@ -571,9 +617,10 @@ def write_compare(results: dict[str, tuple[list[str], list[dict]]], key: list[st
         return
     if len(results) == 1:
         (labels, rows), = results.values()
-        out.write(markdown(rows, key, labels, ratios, digits, ratio_digits, bounds, groups))
+        out.write(markdown(rows, key, labels, ratios, digits, ratio_digits, bounds, groups, spread))
         return
-    out.write("\n".join(f"### {m}\n\n" + markdown(rows, key, labels, ratios, digits, ratio_digits, bounds, groups)
+    out.write("\n".join(f"### {m}\n\n" + markdown(rows, key, labels, ratios, digits, ratio_digits, bounds, groups,
+                                                     spread)
                          for m, (labels, rows) in results.items()))
 
 
@@ -913,6 +960,11 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--consensus", action="append", default=[],
                    help="NAME=A/B,C/D: append column NAME, the verdict all those --ratio columns share "
                         "('higher'/'lower'), else 'no verdict' (repeatable)")
+    c.add_argument("--ratio-of", action="append", default=[],
+                   help="NAME=A/B:C/D: append column NAME, the ratio (A/B)/(C/D) of two --ratio columns with bounds "
+                        "[lo1/hi2, hi1/lo2] and 'higher'/'lower' only when they exclude 1 (repeatable)")
+    c.add_argument("--spread", help="NAME=A/B,C/D: append column NAME, the largest |r - 1| over those --ratio "
+                                    "columns, and mark every other ratio 'even' within 2 x NAME, else 'apart'")
     c.add_argument("--format", choices=["md", "json"], default="md")
     a = ap.parse_args(argv)
     if a.cmd == "pivot":
@@ -1011,6 +1063,30 @@ def main(argv: list[str] | None = None) -> int:
         if unknown:
             ap.error(f"--consensus {spec!r}: {unknown[0]!r} is not a --ratio")
         groups[name] = listed
+    ratios_of: dict[str, tuple[str, str]] = {}
+    for spec in a.ratio_of:
+        name, sep, pair = spec.partition("=")
+        q1, colon, q2 = pair.partition(":")
+        if not sep or not name or not colon:
+            ap.error(f"--ratio-of {spec!r}: expected NAME=A/B:C/D")
+        if name in ratios_of or name in ratio_names or name in groups:
+            ap.error(f"--ratio-of {spec!r}: column {name!r} already exists")
+        unknown = [q for q in (q1, q2) if q not in ratio_names]
+        if unknown:
+            ap.error(f"--ratio-of {spec!r}: {unknown[0]!r} is not a --ratio")
+        ratios_of[name] = (q1, q2)
+    spread = None
+    if a.spread:
+        name, sep, names = a.spread.partition("=")
+        listed = [q for q in names.split(",") if q]
+        if not sep or not name or not listed:
+            ap.error(f"--spread {a.spread!r}: expected NAME=A/B,C/D")
+        if name in ratios_of or name in ratio_names or name in groups:
+            ap.error(f"--spread {a.spread!r}: column {name!r} already exists")
+        unknown = [q for q in listed if q not in ratio_names]
+        if unknown:
+            ap.error(f"--spread {a.spread!r}: {unknown[0]!r} is not a --ratio")
+        spread = (name, listed)
     results: dict[str, tuple[list[str], list[dict]]] = {}
     for metric in a.metric:
         # Tables are loaded per metric: pooling ("+" or --pool) writes only that metric's columns.
@@ -1027,8 +1103,9 @@ def main(argv: list[str] | None = None) -> int:
         for a_, b_ in ratios:
             if a_ not in tables or b_ not in tables:
                 ap.error(f"--ratio {a_}/{b_}: unknown label")
-        results[metric] = (list(tables), compare_tables(tables, metric, ratios, scales, groups))
-    write_compare(results, key, ratio_names, a.format, a.digits, a.ratio_digits, a.bounds, sys.stdout, list(groups))
+        results[metric] = (list(tables), compare_tables(tables, metric, ratios, scales, groups, ratios_of, spread))
+    write_compare(results, key, ratio_names + list(ratios_of), a.format, a.digits, a.ratio_digits, a.bounds,
+                  sys.stdout, list(groups), spread[0] if spread else None)
     return 0
 
 

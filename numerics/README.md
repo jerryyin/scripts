@@ -79,7 +79,12 @@ several configurations and the question is which is faster.
   `overlap` or they differ (one overlap among disjoint ratios is `no verdict`), `-` when none is
   present; a ratio whose table lacks the row's key is left out (JSON: `consensus.NAME` =
   `{verdict, n}`, `n` the ratios present). Use it to compare layouts by the pooled ratio and every
-  start-pair ratio at once. Without it the output is unchanged. `fit` fits, per group of a
+  start-pair ratio at once. Without it the output is unchanged. `--ratio-of NAME=A/B:C/D` (repeatable) appends
+  the ratio of two `--ratio` columns, (A/B)/(C/D) (a change's carry-over from one baseline to another), with bounds
+  `[lo1/hi2, hi1/lo2]` and `higher`/`lower` only when they exclude 1; `--spread NAME=A/B,C/D` appends the largest
+  \|r - 1\| over those ratios (each configuration's second run against its first) and marks every other ratio
+  `even` when \|r - 1\| <= 2 x that spread, else `apart` (`EVEN_RULE`; test
+  `test_ratio_of_and_spread_mark_even_and_apart`). `fit` fits, per group of a
   summary's rows (`--group FIELD~REGEX`), the least-squares line of a metric's median against a
   number read from a field (`--x FIELD~REGEX`, e.g. a prefill chunk's start position in a case
   id): n, intercept, slope, r2, the largest residual and the line's value at each `--predict X`;

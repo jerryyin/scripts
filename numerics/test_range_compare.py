@@ -675,3 +675,43 @@ def test_bound_refuses_unknown_groups_and_bad_checks() -> None:
         assert exc.value.code == 2
     with pytest.raises(ValueError, match="given twice"):
         rc.parse_bounds(["x:a<=b*1", "x:c<=d*1"])
+
+
+def test_ratio_of_and_spread_mark_even_and_apart() -> None:
+    """--ratio-of: (A/B)/(C/D) with quotient bounds; --spread: the largest |r - 1| of the listed ratios, and every
+    other ratio 'even' within twice it (EVEN_RULE), else 'apart'."""
+    r1 = {"ratio": 0.9, "lo": 0.85, "hi": 0.95, "verdict": "lower"}
+    r2 = {"ratio": 0.95, "lo": 0.9, "hi": 1.0, "verdict": "overlap"}
+    got = rc.ratio_of(r1, r2)
+    assert abs(got["ratio"] - 0.9 / 0.95) < 1e-12 and got["lo"] == 0.85 / 1.0 and got["hi"] == 0.95 / 0.9
+    assert got["verdict"] == "overlap" and rc.ratio_of(r1, r1)["verdict"] == "overlap"
+    assert rc.ratio_of({"ratio": 0.8, "lo": 0.79, "hi": 0.81}, {"ratio": 1, "lo": 0.99, "hi": 1.01})["verdict"] == "lower"
+    # A1/A2 run-to-run (A twice), B/A1 a configuration against A, (B/A1)/(B/A2) a quotient
+    a1 = write("a1.csv", "k,v\nx,10\nx,10.1\nx,9.9\ny,10\ny,10\ny,10\n")
+    a2 = write("a2.csv", "k,v\nx,10.2\nx,10.3\nx,10.1\ny,10.1\ny,10.1\ny,10.1\n")
+    b = write("b.csv", "k,v\nx,10.3\nx,10.4\nx,10.2\ny,9.0\ny,9.1\ny,8.9\n")
+    argv = ["compare", "--key", "k", "--metric", "v", "--pool", "--table", f"A1={a1}", "--table", f"A2={a2}",
+            "--table", f"B={b}", "--ratio", "A2/A1", "--ratio", "B/A1", "--ratio", "B/A2",
+            "--ratio-of", "carry=B/A1:B/A2", "--spread", "spread=A2/A1", "--ratio-digits", "3"]
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert rc.main(argv + ["--format", "json"]) == 0
+    x, y = json.loads(buf.getvalue())
+    assert abs(x["spread"]["spread"] - 0.02) < 1e-12 and abs(y["spread"]["spread"] - 0.01) < 1e-12
+    assert "even" not in x["ratios"]["A2/A1"]  # the spread's own ratios are not marked
+    assert x["ratios"]["B/A1"]["even"] is True and y["ratios"]["B/A1"]["even"] is False  # 0.03 <= 0.04; 0.10 > 0.02
+    assert abs(x["ratios"]["carry"]["ratio"] - 10.2 / 10.0) < 1e-12 and x["ratios"]["carry"]["even"] is True
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert rc.main(argv) == 0
+    lines = buf.getvalue().splitlines()
+    assert lines[0] == "| k | A1 med [min,max] | A2 med [min,max] | B med [min,max] | A2/A1 | B/A1 | B/A2 | carry | spread |"
+    assert lines[3] == ("| y | 10.0 | 10.1 | 9.0 [8.9,9.1] | 1.010 higher | 0.900 lower apart | 0.891 lower apart "
+                        "| 1.010 overlap even | 0.010 |")
+    for bad in (["--ratio-of", "c=B/A1"], ["--ratio-of", "c=B/A1:X/Y"], ["--spread", "s=X/Y"],
+                ["--ratio-of", "B/A1=B/A1:B/A2"]):
+        try:
+            rc.main(argv[:-6] + bad)
+        except SystemExit:
+            continue
+        raise AssertionError(bad)
