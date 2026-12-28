@@ -405,6 +405,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
        batch_log.py gateway-workers GATEWAY_DIR [--window START,END] [--json | --json-out PATH]
            the gateway's own requests per attention-DP rank worker from its /metrics snapshots (metrics-YYYYmmddTHHMMSSZ.txt), per
            snapshot and interpolated over a window. Definition: serving/README.md.
+       batch_log.py pool-audit LOG --steps JSON --aiperf PROFILE_EXPORT --window START,END --forced K --counter A
+           [--peer-tol-ms 20]: step and client windows, token denominators, fit residuals and a replay from first token.
        batch_log.py books --ts LABEL=ITL_JSON --ref LABEL=STEPS_JSON --ref-itl ITL_JSON --request-times RT_JSON
                     [--steer-fit A,B,...] [--side-hour NAME=SIDES:HOURS]... [--hour] [--spread NAME=ENGINE:A,B]...
                     [--even-spread ENGINE=NAME]... [--even-ref LABEL] [--read LABEL]... --rungs R,...
@@ -8267,13 +8269,7 @@ def _row_weighted(steps, short_ms=20.0, rows=lambda s: s["gen_reqs"], ms=lambda 
     return out
 
 
-def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_ms=20.0, acceptance=None, carried=False,
-                  decode_fit_max_ms=None):
-    """VLLM_DP_STEPS_RULE: DP steps (the engines' matched steps) by kind with length, work, gaps, the engine each waits
-    for, the fits with residuals, and per engine the records without a decode row and the small records;
-    decode_fit_max_ms: the DP decode-only fits' own bound (default fit_max_ms)."""
-    dfit_max = fit_max_ms if decode_fit_max_ms is None else decode_fit_max_ms
-    seconds = end - start
+def _vllm_dp_rows(steps, start, end):
     by_dp = collections.defaultdict(list)
     for st in steps:
         if start <= st["start"] < end:
@@ -8312,6 +8308,17 @@ def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_m
             "longest": max(g, key=lambda d: g[d]["gpu_ms"])})
     for a, b in zip(rows, rows[1:]):
         a["gap_after_ms"] = (b["first_start"] - a["last_end"]) * 1000.0
+    return by_dp, dps, rows
+
+
+def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_ms=20.0, acceptance=None, carried=False,
+                  decode_fit_max_ms=None):
+    """VLLM_DP_STEPS_RULE: DP steps (the engines' matched steps) by kind with length, work, gaps, the engine each waits
+    for, the fits with residuals, and per engine the records without a decode row and the small records;
+    decode_fit_max_ms: the DP decode-only fits' own bound (default fit_max_ms)."""
+    dfit_max = fit_max_ms if decode_fit_max_ms is None else decode_fit_max_ms
+    seconds = end - start
+    by_dp, dps, rows = _vllm_dp_rows(steps, start, end)
     kinds_out = {}
     for kind in ("prompt", "decode_only", "idle"):
         ks = [r for r in rows if r["kind"] == kind]
@@ -10414,6 +10421,153 @@ def _at(f, x):
     return f["a"] + f["b"] * x
 
 
+def _audit_fit(rows, fit, cutoff):
+    """Split row-weighted error of an unweighted line into retained covariance and excluded passes."""
+    if fit["b"] is None:
+        raise ValueError("pool-audit needs a nondegenerate fit for each kind")
+    inside = [(r, ms - _at(fit, x)) for r, x, ms in rows if ms < cutoff]
+    outside = [(r, ms - _at(fit, x)) for r, x, ms in rows if ms >= cutoff]
+    n = len(inside)
+    total = sum(r for r, _, _ in rows)
+    if not total or not n or n != fit["n"]:
+        raise ValueError("pool-audit: empty or mismatched fit sample")
+    mean = sum(r for r, _ in inside) / n
+    return {"rows": total, "retained": n, "excluded": len(outside),
+            "retained_mean_ms": mean * sum(e for _, e in inside) / total,
+            "covariance_ms": sum((r - mean) * e for r, e in inside) / total,
+            "excluded_ms": sum(r * e for r, e in outside) / total}
+
+
+def _audit_replay(records, passes, forced, chunks=False):
+    """Start at the server boundary nearest first token. No observed decode times enter the estimate."""
+    ts = [p[0] for p in passes]
+    sums = [0.]
+    prompt_ms = [0.]
+    counts = [0]
+    for _, prompt, _, _, ms in passes:
+        sums.append(sums[-1] + ms)
+        prompt_ms.append(prompt_ms[-1] + (ms if prompt else 0))
+        counts.append(counts[-1] + int(prompt))
+    tok = ms_total = skipped = steps = interrupts = mixed_ms = 0
+    itls = []
+    for r in records:
+        count = r["osl"] - 1
+        n = len(r["icl_ms"]) if chunks else math.ceil(count / forced)
+        t = r["start"] + r["ttft_s"]
+        i = bisect.bisect_left(ts, t)
+        if i and (i == len(ts) or t - ts[i - 1] <= ts[i] - t):
+            i -= 1
+        if not n or i + n > len(ts):
+            skipped += 1
+            continue
+        ms = sums[i + n] - sums[i]
+        ms_total += ms
+        steps += n
+        interrupts += counts[i + n] - counts[i]
+        mixed_ms += prompt_ms[i + n] - prompt_ms[i]
+        tok += count
+        itls.append(ms / count)
+    return {"skipped": skipped, "requests": len(itls), "tokens": tok, "ms": ms_total,
+            "passes": steps, "interruptions": interrupts, "prompt_ms": mixed_ms,
+            "pooled_ms": ms_total / tok if tok else None, "p90_ms": percentile(itls, .9)}
+
+
+def pool_audit(records, passes, window, client, fits, limits, acceptance, forced, counter, vllm=False):
+    """Audit a step book. Passes are (start, prompt, rows, busiest work, ms), sorted by start.
+    window is the scheduled interval, client the successful requests' span. vLLM fits the client span,
+    TokenSpeed the scheduled span."""
+    if not all(math.isfinite(k) and k > 0 for k in (acceptance, forced, counter)):
+        raise ValueError("pool-audit needs positive token rates")
+    dec = [r for r in records if r["osl"] > 1]
+    tokens = sum(r["osl"] - 1 for r in dec)
+    gaps = sum(len(r["icl_ms"]) for r in dec)
+    if not tokens or not gaps:
+        raise ValueError("pool-audit needs decode tokens and chunk records")
+    end = window[1]
+    secs = [r["end"] - (r["start"] + r["ttft_s"]) for r in dec]
+    drain = sum(max(0, min(d, r["end"] - end)) for r, d in zip(dec, secs))
+    out = {"requests": len(records), "decode_requests": len(dec), "tokens": tokens, "gaps": gaps,
+           "output": sum(r["osl"] for r in records), "client_s": client[1] - client[0],
+           "decode_s": sum(secs), "decode_in_drain_s": drain, "ended_in_drain": sum(r["end"] > end for r in dec),
+           "ms_per_decode_token": 1000 * sum(secs) / tokens,
+           "ms_including_first": 1000 * sum(secs) / (tokens + len(dec)),
+           "rates": {"book": acceptance, "forced": forced, "counter": counter, "chunk": tokens / gaps}}
+    core = [p for p in passes if window[0] <= p[0] < end]
+    full = [p for p in passes if client[0] <= p[0] < client[1]]
+    for key, ps in (("profile", core), ("client", full)):
+        rows = sum(p[2] for p in ps)
+        if not rows:
+            raise ValueError(f"pool-audit: no decode rows in {key} window")
+        row_ms = sum(p[2] * p[4] for p in ps)
+        out[key] = {"rows": rows, "row_ms": row_ms, "passes": len(ps), "tokens_per_row": tokens / rows,
+                    "pooled_ms": {k: row_ms / rows / v for k, v in out["rates"].items()}}
+    book = full if vllm else core
+    out["fits"] = {kind: _audit_fit([(r, x, ms) for _, pr, r, x, ms in book if pr == prompt],
+                                    fits[kind], limits[kind]) for kind, prompt in (("decode", False), ("prompt", True))}
+    # TokenSpeed timestamps dispatch. Its timed interval starts at the next dispatch.
+    replay = full if vllm else [(b[0], *a[1:]) for a, b in zip(full, full[ROUND_LAG:])]
+    out["forced_replay"] = _audit_replay(dec, replay, forced)
+    out["chunk_replay"] = _audit_replay(dec, replay, forced, chunks=True)
+    return out
+
+
+def pool_audit_main(argv):
+    import argparse, json
+    ap = argparse.ArgumentParser(prog="batch_log.py pool-audit", description="Compare step and client clocks, "
+                                 "token denominators, fit selection and replay from first token.")
+    ap.add_argument("log", help="TokenSpeed batch log or vllm-step log of the --steps run")
+    ap.add_argument("--steps", required=True, help="itl-budget --timeline --carried-view or vllm-steps "
+                    "--dp-steps --window-from-aiperf --acceptance JSON")
+    ap.add_argument("--aiperf", required=True, help="profile_export.jsonl of that run")
+    ap.add_argument("--window", required=True, help="scheduled profile START,END before drain")
+    ap.add_argument("--forced", required=True, type=float, help="configured synthetic tokens per verification")
+    ap.add_argument("--counter", required=True, type=float, help="server counter tokens per verification")
+    ap.add_argument("--peer-tol-ms", type=float, default=20.)
+    a = ap.parse_args(argv)
+    _, start, end = closed_window(ap, "profile=" + a.window)
+    with open(a.steps) as fh:
+        steps = json.load(fh)
+    records = aiperf_chunk_records(a.aiperf)
+    if not records:
+        ap.error("no timed profiling records")
+    client = min(r["start"] for r in records), max(r["end"] for r in records)
+    vllm = "dp_steps" in steps
+    if vllm:
+        dp = steps["dp_steps"]
+        with open(a.log, errors="replace") as fh:
+            raw, _, _ = parse_vllm_steps(fh)
+        _, _, rows = _vllm_dp_rows(raw, steps["start"], steps["end"])
+        passes = [(r["first_start"], r["kind"] == "prompt", r["sum_rows"],
+                   r["max_ctx"] if r["kind"] == "prompt" else r["max_rows"], r["mean_ms"])
+                  for r in rows if r["kind"] != "idle"]
+        base = dp["row_weighted_dp_steps"]
+        acceptance, expected = base["per_token"]["acceptance"], base["all"]["rows"]
+        fits, limits = dp["fits"], dp
+    else:
+        apply_record_time_zone(a, [a.log])
+        tl = steps["timeline"]
+        rec = tl["reconciliation"]
+        acceptance, expected = rec["acceptance"], rec["decode_rows_summed"]
+        fits, limits = tl["summary"]["fits"], tl["summary"]["carried_view"]
+        passes = []
+        for r in dp_rounds(load_events([a.log]), a.peer_tol_ms / 1000):
+            if r["ms"] is None:
+                continue
+            lines = r["lines"].values()
+            prompt = any(e["kind"] != "Decode" for e in lines)
+            work = [line_prompt_tokens(e, tl["verify_rows"]) if prompt else line_decode_rows(e) for e in lines]
+            passes.append((r["ts"], prompt, sum(map(line_decode_rows, lines)), max(work), r["ms"]))
+    result = pool_audit(records, passes, (start, end), client,
+                        {"decode": fits["decode_by_max_rows"],
+                         "prompt": fits["prompt_by_max_tokens" if vllm else "extend_by_max_tokens"]},
+                        {"decode": limits["decode_fit_max_ms"] or limits["fit_max_ms"], "prompt": limits["fit_max_ms"]},
+                        acceptance, a.forced, a.counter, vllm)
+    if result["client" if vllm else "profile"]["rows"] != expected:
+        ap.error("log, window and step JSON disagree on rows")
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def _bins_equal_work(this_bins, ref_bins, min_passes):
     tb = {(b["lo"], b["hi"]): b for b in this_bins}
     num = den = cov = tot = 0.0
@@ -11728,6 +11882,8 @@ if __name__ == "__main__":
         sys.exit(gate_main(sys.argv[2:]))
     if sys.argv[1:2] == ["itl-budget"]:
         sys.exit(itl_budget_main(sys.argv[2:]))
+    if sys.argv[1:2] == ["pool-audit"]:
+        sys.exit(pool_audit_main(sys.argv[2:]))
     if sys.argv[1:2] == ["books"]:
         sys.exit(books_main(sys.argv[2:]))
     if sys.argv[1:2] == ["rank"]:

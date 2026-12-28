@@ -4304,3 +4304,32 @@ def test_itl_budget_hold_replay_per_rank_on_the_cli() -> None:
         i = base.index("--hold-max-slope")
         bad = subprocess.run(base[:i] + base[i + 2:] + ["--hold-replay", "x=match"], capture_output=True, text=True)
         assert bad.returncode == 2 and "--hold-mix-slope: each US above 0" in bad.stderr
+
+
+def test_pool_audit_selection_and_covariance() -> None:
+    # y = 2x + 1 with residuals +1, -2, +1 on the three retained observations.
+    rows = [(1, 1, 4), (2, 2, 3), (6, 3, 8), (1, 4, 19)]
+    f = batch_log._audit_fit(rows, {"a": 1, "b": 2, "n": 3}, 19)
+    assert f == {"rows": 10, "retained": 3, "excluded": 1, "retained_mean_ms": 0,
+                 "covariance_ms": 0.3, "excluded_ms": 1}
+
+
+def test_pool_audit_windows_rates_and_replay() -> None:
+    # The first token arrives at 1.01. The next two dispatch intervals are 30 and 100 ms.
+    passes = [(0, False, 1, 1, 30), (1, True, 2, 2, 100), (1.03, False, 1, 1, 30),
+              (1.13, True, 1, 1, 80), (1.16, False, 2, 2, 40)]
+    records = [{"osl": 5, "start": 0, "ttft_s": 1.01, "end": 1.25, "icl_ms": [240]},
+               {"osl": 1, "start": 0, "ttft_s": .2, "end": .2, "icl_ms": []}]
+    fits = {"decode": {"a": 20, "b": 10, "n": 2}, "prompt": {"a": 60, "b": 20, "n": 1}}
+    result = batch_log.pool_audit(records, passes, (0, 1.1), (0, 1.25), fits,
+                                  {"decode": 60, "prompt": 200}, 1, 2, 2.5)
+    assert result["tokens"] == 4 and result["output"] == 6 and result["decode_requests"] == 1
+    assert result["profile"]["pooled_ms"] == {"book": 65, "forced": 32.5, "counter": 26, "chunk": 16.25}
+    assert result["client"]["row_ms"] == 420 and result["client"]["rows"] == 7
+    assert abs(result["decode_in_drain_s"] - .15) < 1e-10
+    assert result["forced_replay"]["p90_ms"] == 32.5 and result["chunk_replay"]["p90_ms"] == 7.5
+    assert result["forced_replay"]["prompt_ms"] == 100 and result["forced_replay"]["interruptions"] == 1
+    records[0].update(end=1.13, icl_ms=[30, 90])
+    assert batch_log._audit_replay(records[:1], passes, 2)["p90_ms"] == 32.5
+    records[0]["osl"] = 101
+    assert batch_log._audit_replay(records[:1], passes, 2)["skipped"] == 1
