@@ -91,6 +91,11 @@ owner of server start/stop and of the serving job. Its differences from that fil
 - run --config --client-duration NAME=SECONDS runs the configured infx-agentic client NAME with an AgentX profile of
   SECONDS (its DURATION) in place of the configured one, e.g. the 1200 s probe of serving/agentx_probe.py; the emitted
   record names it (client_duration_overrides) and the job header's clients line says it.
+- run --config --client-eval-batch-size NAME=N runs the configured gsm8k client NAME with EvalScope's
+  --eval-batch-size N (its concurrency) in place of the eval configuration's (GSM8K_BATCH_RULE), e.g. a GSM8K start
+  whose first prompt rounds must reach a change's rows (dsv41-mi355-dep8-catch-up-vllm r3-h8: 8,192 rows a rank need
+  about 36 four-shot questions a rank in one round, the configuration's 32 reach about 2,500); the emitted record names
+  it (client_eval_batch_size_overrides, the client's eval_batch_size) and the job header's clients line says it.
 - run --config --client-fast-warmup NAME runs the configured infx-agentic client NAME in InferenceX's fast mode
   (INFX_FAST_WARMUP: AIPERF_EXPERIMENTAL_FAST=1, which InferenceX turns into a 1200 s profile and one warmup request
   per lane) as the measured client NAME-fast-warmup (FAST_WARMUP_SUFFIX), so its aggregate, measurement record and
@@ -542,6 +547,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "agentx profile --benchmark-duration) in place of its configured one (repeatable; a positive integer; "
         "e.g. a serving/agentx_probe.py probe of 1200 s); recorded in the emitted record's "
         "client_duration_overrides, its clients' commands and the job header",
+    )
+    config.add_argument(
+        "--client-eval-batch-size",
+        action="append",
+        default=[],
+        metavar="NAME=N",
+        help="run the configured gsm8k client NAME with EvalScope's --eval-batch-size N (its request concurrency) in "
+        "place of its eval configuration's (repeatable; a positive integer; GSM8K_BATCH_RULE); recorded in the "
+        "emitted record's client_eval_batch_size_overrides, the client's eval_batch_size and the job header",
     )
     config.add_argument(
         "--client-fast-warmup",
@@ -4783,7 +4797,7 @@ def pinned_dataset_args(words: list[str], revision: str) -> list[str]:
 
 def gsm8k_command(
     eval_config: Path, evalscope: Path, served_model: str, work_dir: Path, runner_temp: Path,
-    dataset_revision: str = GSM8K_DATASET_REVISION, pin: Path | None = None,
+    dataset_revision: str = GSM8K_DATASET_REVISION, pin: Path | None = None, eval_batch_size: int | None = None,
 ) -> str:
     """TokenSpeed's eval command (eval.command of its CI eval config) pointed at the managed server, with
     EvalScope's dataset cache (--dataset-dir, gsm8k_dataset_dir) under RUNNER_TEMP, inside the job's run
@@ -4792,6 +4806,8 @@ def gsm8k_command(
     dataset of, the dataset is first pinned in the client's Hugging Face cache and EvalScope runs offline
     (GSM8K_PIN_RULE)."""
     words = gsm8k_eval_words(eval_config, dataset_revision)
+    if eval_batch_size is not None:  # GSM8K_BATCH_RULE: the client's concurrency in place of the eval config's
+        words = gsm8k_batch_words(words, eval_batch_size)
     pinned = gsm8k_pin_dataset(words) if pin is not None else None
     out: list[str] = [f"RUNNER_TEMP={shlex.quote(str(runner_temp))}"]
     index = 0
@@ -4865,6 +4881,21 @@ def gsm8k_pin_dataset(words: list[str]) -> str | None:
     if list(args) != ["gsm8k"] or not args["gsm8k"].get("dataset_id"):
         return None
     return args["gsm8k"]["dataset_id"]
+
+
+# GSM8K_BATCH_RULE: `run --config --client-eval-batch-size NAME=N` gives the gsm8k client NAME EvalScope's
+# --eval-batch-size N (the number of questions it keeps in flight) in place of the eval configuration's value (or
+# after its words when the command names none); every other word, the dataset and the scoring are the configuration's.
+def gsm8k_batch_words(words: list[str], eval_batch_size: int) -> list[str]:
+    """The eval command's words with --eval-batch-size N (GSM8K_BATCH_RULE)."""
+    if not isinstance(eval_batch_size, int) or eval_batch_size < 1:
+        raise ValueError(f"eval_batch_size {eval_batch_size!r}: a positive integer")
+    out = list(words)
+    if "--eval-batch-size" in out[:-1]:
+        out[out.index("--eval-batch-size") + 1] = str(eval_batch_size)
+    else:
+        out += ["--eval-batch-size", str(eval_batch_size)]
+    return out
 
 
 def gsm8k_eval_words(eval_config: Path, dataset_revision: str) -> list[str]:
@@ -4976,6 +5007,21 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         config = {
             **config,
             "clients": [{**c, "duration": durations[c["name"]]} if c["name"] in durations else c
+                        for c in config["clients"]],
+        }
+    batches = {}  # GSM8K_BATCH_RULE: --client-eval-batch-size NAME=N
+    for item in getattr(args, "client_eval_batch_size", None) or []:
+        name, _, n = item.partition("=")
+        kind = next((c["kind"] for c in config["clients"] if c["name"] == name), None)
+        if kind != "gsm8k":
+            raise ValueError(f"--client-eval-batch-size {item}: {name!r} is not a gsm8k client of {config_path.name}")
+        if not re.fullmatch(r"[1-9][0-9]*", n):
+            raise ValueError(f"--client-eval-batch-size {item}: N is a positive integer")
+        batches[name] = int(n)
+    if batches:
+        config = {
+            **config,
+            "clients": [{**c, "eval_batch_size": batches[c["name"]]} if c["name"] in batches else c
                         for c in config["clients"]],
         }
     unknown = [name for name in args.client if name not in configured]
@@ -5417,7 +5463,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
                 )
             revision = client.get("dataset_revision", GSM8K_DATASET_REVISION)
             command = f"mkdir -p {shlex.quote(str(out))} && " + gsm8k_command(
-                eval_config, evalscope, served, out, gsm8k_temp, revision, pin=out / f"{name}.dataset.json"
+                eval_config, evalscope, served, out, gsm8k_temp, revision, pin=out / f"{name}.dataset.json",
+                eval_batch_size=client.get("eval_batch_size"),
             )
             pinned = gsm8k_pin_dataset(gsm8k_eval_words(eval_config, revision))
             argv += [
@@ -5443,6 +5490,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
             entry["dataset_revision"] = client.get("dataset_revision", GSM8K_DATASET_REVISION)
             # GSM8K_PIN_RULE: the pin record the client step writes before its offline EvalScope run, else null
             entry["dataset_pin"] = str(out / f"{name}.dataset.json") if pinned else None
+            if client.get("eval_batch_size") is not None:  # GSM8K_BATCH_RULE
+                entry["eval_batch_size"] = client["eval_batch_size"]
         if kind == "matrix":
             # What the matrix runs, beside the job: its options and where its prompts come from.
             entry.update(
@@ -5495,6 +5544,8 @@ def config_run_argv(args: argparse.Namespace) -> tuple[list[str], dict]:
         meta["caller_measure"] = {"tools": caller_tools, "results": caller_results}
     if durations:
         meta["client_duration_overrides"] = durations
+    if batches:
+        meta["client_eval_batch_size_overrides"] = batches
     if added_clients:
         meta["added_clients"] = {"files": added_clients, "rule": ADD_CLIENT_RULE}
     if fast:
@@ -5618,6 +5669,10 @@ def emit_job(args: argparse.Namespace) -> dict:
         + "".join(
             f"; {name} AgentX profile {seconds} s (--client-duration)"
             for name, seconds in (meta.get("client_duration_overrides") or {}).items()
+        )
+        + "".join(
+            f"; {name} EvalScope --eval-batch-size {n} (--client-eval-batch-size)"
+            for name, n in (meta.get("client_eval_batch_size_overrides") or {}).items()
         )
         + "".join(
             f"; {name} InferenceX fast warmup as {fast['measure']} ({fast['variable']}={fast['value']}: "
