@@ -2160,6 +2160,62 @@ def test_memory_predict_utilization_refusals() -> None:
 
 
 
+def test_ttft_openings_needs_no_rank_and_separates_the_cap_floor() -> None:
+    row = dict(start=0.5, accepted=1.0, ttft_s=5.0, phase="profiling", error=False, new=9)
+    rows = [row, dict(row, new=1), dict(row, phase="warmup"), dict(row, error=True)]
+    out = batch_log.ttft_openings(rows, [2, 3, 5], (0, 4), request_cap=8)
+    t = out["total"]
+    assert t["n"] == 2 and t["pre_s"] == 1 and t["to_open_s"] == 2
+    assert t["span_s"] == 6 and t["intervals"] == 4 and t["terminal_s"] == 1
+    assert t["cap_span_s"] == 1 and t["short_span_s"] == 3 and t["short_passed"] == 1
+    assert t["inconsistent"] == 0 and t["outside"] == 0
+    assert batch_log.ttft_openings([row], [6], (0, 4))["total"]["unbracketed"] == 1
+
+
+def test_opening_capacity_local_room_and_full_rank() -> None:
+    def line(tokens, q, rows=1):
+        return dict(kind="Mix", running=rows, new_seq=1, new_token=tokens, queue=q)
+    lines = {0: line(8, 2), 1: line(7, 1), 2: line(6, 0), 3: line(7, 2, 3)}
+    rounds = [dict(ts=1, lines=lines), dict(ts=3, lines=lines)]
+    out = batch_log.opening_capacity(rounds, (0, 2), 8, 1, 3)
+    t = out["total"]
+    assert t["tokens"] == 26 and t["queue_s"] == 10 and t["full_queue_s"] == 4
+    assert t["local"] == 1 and t["local_s"] == 2 and t["queued_s"] == 6
+    assert t["spare"] == 4 and t["spare_queued"] == 2
+    assert out["ranks"][1]["local_s"] == 2 and out["bins"][0] == t
+    try:
+        batch_log.opening_capacity(rounds[:1], (0, 2), 8, 1, 3)
+    except ValueError as exc:
+        assert "next prompt" in str(exc)
+    else:
+        assert False
+
+
+def test_prompt_population_bounds_unscored_requests() -> None:
+    requests = [dict(rid=k, kind=kind, ts=t) for k in ("a", "b") for kind, t in (("accepted", 1), ("finished", 5))]
+    rows = [dict(rid="a", counted=True)]
+    assert batch_log.prompt_population(requests, rows, (0, 3)) == {
+        "accepted": 2, "joined": 1, "extra": 1, "extra_lifetime_s": 4}
+    try:
+        batch_log.prompt_population(requests[:-1], rows, (0, 3))
+    except ValueError as exc:
+        assert "finish" in str(exc)
+    else:
+        assert False
+
+
+def test_prompt_response_keeps_cadence_and_reprices_the_cycle() -> None:
+    itl, books = _rank_inputs()
+    z = batch_log.prompt_response(itl, books, 0, 0, 3, 32768, True, 4)
+    assert abs(z["ttft_change_s"]) < 1e-7 and abs(z["total"] - 480000) < 1e-5
+    x = batch_log.prompt_response(itl, books, 0, -20, 0, 32768)
+    assert abs(x["ttft_change_s"] + 0.020) < 1e-7 and x["N"] == 16
+    y = batch_log.prompt_response(itl, books, 0, -20, 3, 32768, True, 4)
+    assert y["N"] == 16 and y["work_ratio"] < 1
+    assert abs(y["ttft_change_s"] - y["terminal_change_s"] - 3 * (y["spacing_ratio"] - 1)
+               - 4 * (y["work_ratio"] - 1)) < 1e-7
+
+
 def _ttft_parts(name, spans=True):
     """ttft-parts --json over write_ttft_parts_hour (with or without its span file), and its --rows-out rows by (session, turn)."""
     import csv

@@ -155,6 +155,7 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   `vllm:prefix_cache_hits` / `vllm:prefix_cache_queries`. vLLM's new holds no decode rows. No LOG, `--verify-rows`,
   `--slices` or `--log-year` (refused). On `r9-c-vllm-c1024`: 603,831,013 computed, 14,199,731,968 cached, 95.921 %
   against a theoretical 96.8 % (ratio 0.9909), equal to the server's hits / queries.
+- For untraced logs the importable `ttft_openings` brackets each client request between the next and last global prompt dispatch. It reports the whole interval separately from the per-request cap floor. `prompt_population` checks which server acceptances the join excluded. `opening_capacity` takes `dp_rounds` including drain and tests a one-opening advance in unused rank capacity. `prompt_response` prices a fixed cadence with the observed exposure and an optional backlog sensitivity through `rank_predict`. These are aggregate diagnostics and scenarios. They do not identify individual chunk starts.
 - `ttft-parts LOG [LOG ...] --aiperf-dir DIR [--spans OTLP_JSONL] [--bin-s 300] [--tail-q 0.9] [--verify-rows N] [--budget N]
   [--rows-out CSV] [--json]` is the one per-request decomposition of time to first token (`ttft_parts`, `TTFT_PARTS_RULE`): pre
   (AIPerf start to the server's accept), to_open (to the next attention-DP prefill round: the gate's opening), behind (the

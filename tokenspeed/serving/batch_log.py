@@ -9768,6 +9768,107 @@ def _composition(rows, tail, key):
             for k in sorted(a, key=lambda x: (str(type(x)), x))}
 
 
+def ttft_openings(rows, starts, window, request_cap=None, bin_s=300.0):
+    """Bracket successful profiling requests by global prompt dispatches, without assigning ranks or first chunks.
+
+    Pass miss_requests rows with server acceptance, or raw aiperf_request_records for a client-only bracket.
+    Supply sorted opening times including drain. The span includes both passed openings and repeated chunks.
+    The cap span is the earliest possible completion dispatch offset under an always-active per-request cap.
+    """
+    if bin_s <= 0 or (request_cap is not None and request_cap <= 0) or any(a >= b for a, b in zip(starts, starts[1:])):
+        raise ValueError("need positive bin and cap and strictly increasing openings")
+    total = collections.Counter()
+    bins = collections.defaultdict(collections.Counter)
+    for r in rows:
+        if r["phase"] != "profiling" or r["error"]:
+            continue
+        t = r["start"]
+        acc = r.get("accepted", t)
+        if acc is None or t is None or r["ttft_s"] is None:
+            raise ValueError("missing start, acceptance or first token")
+        end = t + r["ttft_s"]
+        i, j = bisect.bisect_left(starts, acc), bisect.bisect_right(starts, end) - 1
+        b = bins[math.floor((t - window[0]) / bin_s)]
+        terms = dict(n=1, outside=int(not window[0] <= t < window[1]), ttft_s=r["ttft_s"], pre_s=acc - t)
+        if i > j:
+            terms.update(unbracketed=1, unbracketed_s=end - acc)
+        else:
+            terms.update(to_open_s=starts[i] - acc, intervals=j - i, span_s=starts[j] - starts[i],
+                         terminal_s=end - starts[j], same=int(i == j))
+            if request_cap:
+                extra = max(0, (r["new"] - 1) // request_cap)
+                terms.update(long=int(extra > 0), cap_steps=extra, inconsistent=int(i + extra > j),
+                             cap_span_s=starts[min(i + extra, j)] - starts[i])
+                if not extra:
+                    terms.update(short=1, short_passed=int(j > i), short_span_s=starts[j] - starts[i])
+        total.update(terms)
+        b.update(terms)
+    return {"total": total, "bins": dict(sorted(bins.items()))}
+
+
+def opening_capacity(rounds, window, budget, verify_rows, max_batch, bin_s=300.0):
+    """Sum post-plan queue × time to next opening, and test local room for one whole prompt per rank.
+
+    Use dp_rounds with every round logged, including drain. Count only observed lines. Room must fit below
+    both the rank budget and the widest recorded line, with a batch slot. The one-opening gain assumes a
+    queued request fits and would otherwise finish its prompt at the next opening, with no other changes.
+    """
+    if min(budget, max_batch, bin_s) <= 0 or verify_rows < 0:
+        raise ValueError("invalid budget, batch limit, bin or verify rows")
+    opens = [r for r in rounds if any(e["kind"] in ("Mix", "Prefill") for e in r["lines"].values())]
+    total = collections.Counter()
+    bins = collections.defaultdict(collections.Counter)
+    ranks = collections.defaultdict(collections.Counter)
+    for index, r in enumerate(opens):
+        t = r["ts"]
+        if not window[0] <= t < window[1]:
+            continue
+        if index + 1 == len(opens):
+            raise ValueError("need the next prompt dispatch after the window")
+        gap = opens[index + 1]["ts"] - t
+        lines = r["lines"]
+        width = min(budget, max(line_moe_rows(e, verify_rows) for e in lines.values()))
+        b = bins[math.floor((t - window[0]) / bin_s)]
+        for c in (total, b):
+            c.update(openings=1, gap_s=gap)
+        for rank, e in lines.items():
+            q = e["queue"]
+            used = line_moe_rows(e, verify_rows)
+            spare = max(0, budget - used)
+            room = max(0, width - used) if e["running"] < max_batch else 0
+            terms = dict(lines=1, tokens=line_prompt_tokens(e, verify_rows), chunks=e.get("new_seq") or 0,
+                         queued=int(q > 0), queue_s=q * gap, full=int(not spare), spare=spare,
+                         spare_queued=spare if q else 0, full_queue_s=q * gap if not spare else 0,
+                         local=int(bool(q and room)), local_s=gap if q and room else 0,
+                         queued_s=gap if q else 0)
+            for c in (total, b, ranks[rank]):
+                c.update(terms)
+    return {"total": total, "bins": dict(sorted(bins.items())), "ranks": dict(sorted(ranks.items()))}
+
+
+def prompt_population(requests, rows, window):
+    """Compare all accepted IDs in the server window to the counted miss_requests join.
+
+    The sum of excluded requests' full lifetimes bounds their contribution to either server timer if
+    both histograms covered these acceptances. An absent finish or duplicate ID invalidates that bound.
+    """
+    acc, fin = {}, {}
+    for r in requests:
+        target = acc if r["kind"] == "accepted" else fin
+        if r["rid"] in target:
+            raise ValueError("duplicate request event")
+        target[r["rid"]] = r["ts"]
+    ids = {key for key, t in acc.items() if window[0] <= t < window[1]}
+    scored = [r["rid"] for r in rows if r["counted"]]
+    if len(set(scored)) != len(scored) or not set(scored) <= ids:
+        raise ValueError("counted requests must be unique and accepted in the window")
+    extra = ids.difference(scored)
+    if any(key not in fin or fin[key] < acc[key] for key in ids):
+        raise ValueError("missing or out-of-order finish")
+    return {"accepted": len(ids), "joined": len(scored), "extra": len(extra),
+            "extra_lifetime_s": math.fsum(fin[k] - acc[k] for k in extra)}
+
+
 def ttft_parts(rows, events, spans=None, bin_s=300.0, tail_q=0.9, verify_rows=0, budget_tokens=None, passes=6,
                join_budget=20000, window=None, request_cap=None):
     """TTFT_PARTS_RULE over miss_requests rows (all phases; the counted ones are summarized), the log's batch events and
@@ -11670,6 +11771,35 @@ def rank_predict(itl, books, spec, rtm=None, budget=None, hour=False):
     out["A"]["bound_change_ms"] = out["A"]["pooled_change_ms"] / (1 - share)
     out["A"]["prompt_share"] = share
     return out
+
+
+def prompt_response(itl, books, d_ms, mix_ms, exposure_s, budget, following=False, backlog_s=0.0):
+    """Price pass deltas at unchanged cadence. Scale pre-terminal exposure by spacing and the last pass by cost.
+
+    exposure_s is mean acceptance to last prompt opening. backlog_s is an optional sensitivity in seconds per
+    unit fractional change in prompt tokens per opening, only for following load. Neither is a measured saving.
+    """
+    if exposure_s < 0 or backlog_s < 0 or (backlog_s and not following):
+        raise ValueError("nonnegative exposure and backlog required, backlog only with load feedback")
+    key = "Bcr" if following else "Ar"
+    rtm = _load_request_times_module()
+
+    def predict(change):
+        return rank_predict(itl, books, {"d": d_ms, "a": mix_ms, "ttft_s": change}, rtm, budget, hour=True)[key]
+
+    base = rank_predict(itl, books, {}, rtm, budget, hour=True)[key]
+    interval = base["N"] * base["d_ms"] + base["M_ms"]
+    delta = 0.0
+    for _ in range(100):
+        x = predict(delta)
+        ratio = (x["N"] * x["d_ms"] + x["M_ms"]) / interval
+        work = ratio * x["rho_x"] if following else 1.0
+        terminal = (x["M_ms"] - base["M_ms"]) / 1000
+        target = terminal + exposure_s * (ratio - 1) + backlog_s * (work - 1)
+        if abs(target - delta) < 1e-7:
+            return dict(x, ttft_change_s=delta, terminal_change_s=terminal, spacing_ratio=ratio, work_ratio=work)
+        delta = (delta + target) / 2
+    raise ValueError("prompt response did not converge")
 
 
 def rank_even(books, even_spread=None, even_ref=None):
