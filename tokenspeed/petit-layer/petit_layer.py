@@ -625,6 +625,10 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "(EP8 dsv41_flash_r32, full rotation 208 rows, optional counts pair for provenance only)")
     ap.add_argument("--route-summary", action="store_true",
                     help="print the EP8 route draw on CPU instead of running the layer (no --out)")
+    ap.add_argument("--reference", choices=("bf16", "route-i8"), default="bf16",
+                    help="sparse reference: distributed test (bf16), or exact weighted 8-bit returns "
+                         "with BF16 diagnostics (route-i8, EP8 Flash prompt rows only). Does not change dispatch "
+                         "or provide a reference for random timed weights")
     ap.add_argument("--exact-io", action="store_true",
                     help="check the fork's timed inputs, routed and added output bytes outside timing, "
                          "for --compare-exact (EP8 dsv41_flash_r32, --shared-expert fork)")
@@ -744,6 +748,11 @@ def parse_args(argv=None) -> argparse.Namespace:
     if (a.routing in DESTINATIONS or a.route_summary or a.exact_io) and (
             a.profile != "dsv41_flash_r32" or a.active_ranks not in (None, 8)):
         ap.error("destination controls, --route-summary and --exact-io need dsv41_flash_r32 with eight active ranks")
+    if a.reference == "route-i8":
+        if a.profile not in SHARED_EXPERT_PROFILES or a.active_ranks not in (None, 8):
+            ap.error("--reference route-i8 needs dsv41_flash or dsv41_flash_r32 with eight active ranks")
+        if a.route_summary or a.switch_to or a.candidates or a.stage2_tile != "petit" or a.post != "none":
+            ap.error("--reference route-i8 needs the layer check with Petit's own tiles and no --post")
     if a.exact_io and a.shared_expert != "fork":
         ap.error("--exact-io needs --shared-expert fork")
     if not a.route_summary and not a.ts_src:
@@ -1121,6 +1130,50 @@ def load_test(ts_src: Path):
             "closures_sha256": hashlib.sha256(closures.encode()).hexdigest(),
             "tolerance": test_tolerance(source)}
     return module, info
+
+
+ROUTE_I8_TOLERANCE = {"atol": 0, "rtol": 0}
+
+
+def route_i8_combine(mod, config, tokens):
+    """Require the same 8-bit return decision as Invoke for every full-EP8 call before timing."""
+    launch = mod._petit_launch_module()
+    for count in tokens:
+        solution = config._solution_id_for_tokens(count)
+        if not config.round_capable(count) or not launch.MegaMoEPromptRouteI8(solution, count):
+            raise ValueError(f"--reference route-i8: Petit does not return 8-bit routes at {count} rows")
+    return mod._route_output_module().RouteI8CombineReference
+
+
+def reference_errors(actual, expected, tol):
+    import torch
+    diff = (actual.float() - expected.float()).abs()
+    rel = diff / expected.float().abs().clamp_min(1e-30)
+    try:
+        torch.testing.assert_close(actual, expected, atol=tol["atol"], rtol=tol["rtol"])
+        msg = None
+    except AssertionError as error:
+        msg = str(error)
+    return {"max_abs_err": float(diff.max()) if diff.numel() else 0.0,
+            "max_rel_err": float(rel[diff > 0].max()) if bool((diff > 0).any()) else 0.0,
+            "reference_pass": msg is None, "reference_error": msg,
+            "finite": bool(torch.isfinite(actual).all())}
+
+
+def check_reference(actual, mod, x, ids, weights, profile, tol, combine=None):
+    """Check sparse weights only. The optional 8-bit combine consumes weighted BF16 routes."""
+    import torch
+    bf16 = reference_errors(actual, mod._reference(x, ids, weights, profile), tol)
+    if combine is None:
+        return bf16
+    # _route_reference returns the sparse W2 products in FP32. Weight before the BF16 store.
+    routes = mod._route_reference(x, ids, profile)
+    chunks = []
+    for start in range(0, len(x), 256):  # bound the codec's temporaries on full prompts
+        rows = slice(start, start + 256)
+        weighted = (routes[rows] * weights[rows, :, None]).to(torch.bfloat16)
+        chunks.append(combine(weighted))
+    return {**reference_errors(actual, torch.cat(chunks), ROUTE_I8_TOLERANCE), "bf16_diagnostic": bf16}
 
 
 def count_files(paths: list[str]) -> list[Path]:
@@ -2612,6 +2665,8 @@ def main(argv=None) -> int:
             p = record["profile"]
             print(f"### {p['name']}: {p['experts']} experts top-{p['top_k']}, hidden {p['hidden']}, "
                   f"{p['experts_per_rank']} experts/rank; all_pass={record['all_pass']}\n")
+            if record.get("args", {}).get("reference") == "route-i8":
+                print("Exact 8-bit reference for sparse weights. See bf16_diagnostic for BF16 errors.\n")
             print(summary_table(record) + "\n")
             for r in record["results"]:
                 route = r.get("routing", {})
@@ -2643,6 +2698,8 @@ def main(argv=None) -> int:
     profile = mod._PROFILES[a.profile]
     if ws not in profile.world_sizes:
         raise SystemExit(f"{a.profile} is registered for EP{profile.world_sizes}, not {ws}")
+    if a.reference == "route-i8" and ws != 8:
+        raise SystemExit("--reference route-i8 needs EP8")
     tol = test_info["tolerance"]
     layer = mod._TestMoeLayer(profile, ws, device)
     mod._weights(layer, profile, rank, ws)
@@ -2676,22 +2733,16 @@ def main(argv=None) -> int:
         raise SystemExit(f"--capacity {a.capacity}: the Petit layer state holds {state_capacity}; this "
                          "TokenSpeed reads neither plan['persistent_max_num_tokens_per_gpu'] nor "
                          "plan['gluon_petit_max_tokens_per_rank']")
+    combine = None
+    if a.reference == "route-i8":
+        config = mod.petit._get_workspace(device, layer._moe_backend_state.profile).config
+        combine = route_i8_combine(mod, config, a.tokens)
+        codec = Path(inspect.getfile(combine)).resolve()
+        test_info["route_i8"] = {"path": str(codec.relative_to(ts_src)), "sha256": dist_timing.file_sha256(codec),
+                                 "tolerance": ROUTE_I8_TOLERANCE}
     cache_dir = os.environ.get("TRITON_CACHE_DIR")
     modes = ("eager", "graph") if a.mode == "both" else (a.mode,)
     results = []
-
-    def check(actual, expected):
-        diff = (actual.float() - expected.float()).abs()
-        rel = diff / expected.float().abs().clamp_min(1e-30)
-        try:
-            torch.testing.assert_close(actual, expected, atol=tol["atol"], rtol=tol["rtol"])
-            msg = None
-        except AssertionError as error:
-            msg = str(error)
-        return {"max_abs_err": float(diff.max()) if diff.numel() else 0.0,
-                "max_rel_err": float(rel[diff > 0].max()) if bool((diff > 0).any()) else 0.0,
-                "reference_pass": msg is None, "reference_error": msg,
-                "finite": bool(torch.isfinite(actual).all())}
 
     active = ws if a.active_ranks is None else min(a.active_ranks, ws)
     install_forcing()
@@ -2834,8 +2885,7 @@ def main(argv=None) -> int:
                 refresh(step)
                 graph.replay()
                 actual = captured.clone()
-                expected = mod._reference(x, ids, weights, profile)
-                v = check(actual, expected)
+                v = check_reference(actual, mod, x, ids, weights, profile, tol, combine)
                 v["step"] = step
                 if a.exact_io:
                     v["out_sha256"] = output_digest([actual])
@@ -2865,7 +2915,7 @@ def main(argv=None) -> int:
             torch.cuda.synchronize()
             timed_check = None
             if a.weights in ("test", "same"):  # the test's weights: its reference holds
-                timed_check = check(timed_out[0].clone(), mod._reference(x, ids, weights, profile))
+                timed_check = check_reference(timed_out[0].clone(), mod, x, ids, weights, profile, tol, combine)
                 timed_check["graph_equals_eager"] = bool(torch.equal(timed_out[0], runs[0]()))
             shared_check = None
             if a.shared_expert != "none":  # the replay's routed + shared rows of every layer against one stream
