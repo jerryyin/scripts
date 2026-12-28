@@ -4403,6 +4403,20 @@ def _bins_record(agent, wi, start_ns, tokens, wall, gemm, wait, kernel="gemm_a")
                 symbols={"gemm\t" + kernel: [3, gemm]})
 
 
+def test_decode_bins_require_each_rank_shape_and_allow_zero_rows():
+    recs = [_bins_record(str(i), 0, 0, 0, 30, 20, 1) for i in range(2)]
+    with pytest.raises(ValueError, match="decode-only"):
+        kc.step_passes(recs, decode_rows=True)
+    for r, n in zip(recs, (0, 9)):
+        r.update(joint_type="decode-only", shape={"decode_requests": n})
+    ps, info = kc.step_passes(recs, decode_rows=True)
+    assert (ps[0]["T"], ps[0]["Tmax"], ps[0]["tmax_rank"]) == (9, 9, 1)
+    assert not kc.step_passes(recs)[0]
+    recs[0]["shape"] = {}
+    ps, info = kc.step_passes(recs, decode_rows=True)
+    assert not ps and info["missing_rows"] == 1
+
+
 def test_step_bins_passes_tokens_setter_and_excess(tmp_path):
     """--step-bins: ranks within the tolerance form a pass (a pass short of ranks is dropped), tokens from the shape
     (B) or the server log's round before the pass (A), the setter is the rank with the least peer wait; per bin A - B,
