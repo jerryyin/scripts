@@ -177,6 +177,30 @@ def test_petit_launch_needs_rows_and_takes_input_bf16_alone(tmp_path):
     assert pcc.PETIT_LAUNCH_STAGES[-1] == "MegaMoECombine"
 
 
+def test_petit_launch_asm_dir_writes_every_launch(tmp_path, monkeypatch, capsys):
+    """--asm-dir (petit_launch only) writes each launch's listing as DIR/<launch name>.s, a repeated name numbered
+    from its second launch (PETIT_LAUNCH_LISTING_RULE); --asm-out keeps the first launch's; the listings stay off the
+    info line."""
+    with pytest.raises(SystemExit):
+        pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "stage1", "--asm-dir", str(tmp_path / "d")])
+    assert pcc.petit_launch_listings([("MegaMoEStage1", "a"), ("MegaMoEStage2", "b"), ("MegaMoEStage2", "c")]) == {
+        "MegaMoEStage1.s": "a", "MegaMoEStage2.s": "b", "MegaMoEStage2-2.s": "c"}
+    seen = []
+
+    def fake_compile(ts_src, kernel, *args, **kw):
+        seen.append(kw["petit_launch"])
+        return ASM_A, {"kernel": kernel, "launch_compile_s": "MegaMoEStage1:1.0,MegaMoECombine:0.1",
+                       "listings": pcc.petit_launch_listings([("MegaMoEStage1", ASM_A), ("MegaMoECombine", ASM_B)])}
+    monkeypatch.setattr(pcc, "compile_kernel", fake_compile)
+    out = tmp_path / "launches"
+    assert pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "petit_launch", "--rows", "466",
+                     "--asm-out", str(tmp_path / "first.s"), "--asm-dir", str(out)]) == 0
+    assert seen == [{"rows": 466, "input_bf16": False}]
+    assert sorted(p.name for p in out.iterdir()) == ["MegaMoECombine.s", "MegaMoEStage1.s"]
+    assert (out / "MegaMoECombine.s").read_text() == ASM_B and (tmp_path / "first.s").read_text() == ASM_A
+    assert capsys.readouterr().out == "kernel=petit_launch launch_compile_s=MegaMoEStage1:1.0,MegaMoECombine:0.1\n"
+
+
 def test_asm_field_reads_amdhsa_metadata():
     asm = "\t.sgpr_count:     40\n\t.vgpr_count:     104\n\t.vgpr_spill_count: 0\n"
     assert pcc._asm_field(asm, ".vgpr_count:") == "104"
@@ -2006,12 +2030,13 @@ def test_dsv41_index_kernels_compile_on_the_tree_given(tmp_path, argv, kernels):
 def test_petit_launch_compiles_every_stage_with_its_lds(tmp_path, rows):
     """--kernel petit_launch at --ep 8 on the tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: every
     stage launch Invoke makes (MegaMoEStage1, MegaMoEStage2 or the fused MegaMoEStage12) passes an amdgpu-lds-size
-    request (#4809's raw_lds_attrs) and its listing reserves exactly that group segment; the combine comes last."""
+    request (#4809's raw_lds_attrs) and its listing reserves exactly that group segment; the combine comes last;
+    --asm-dir writes each launch's listing by name, and launch_compile_s names the same launches."""
     tree = Path(SELECTED_TREE).resolve()
     no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
     done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
                            str(tree), "--kernel", "petit_launch", "--ep", "8", "--capacity", "32768", "--rows",
-                           str(rows), "--asm-out", str(tmp_path / "launch.s")],
+                           str(rows), "--asm-out", str(tmp_path / "launch.s"), "--asm-dir", str(tmp_path / "all")],
                           env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
                           capture_output=True, text=True)
     assert done.returncode == 0, done.stderr[-2000:]
@@ -2023,6 +2048,14 @@ def test_petit_launch_compiles_every_stage_with_its_lds(tmp_path, rows):
         assert lds.startswith("lds=") and group.startswith("group_segment="), entry
         assert lds[4:] == group[14:] and int(lds[4:]) > 0, entry
     assert (tmp_path / "launch.s").read_text().count(".amdhsa_group_segment_fixed_size") == 1
+    # --asm-dir: every launch's listing by name, each with the group segment the info line reports
+    assert sorted(p.name for p in (tmp_path / "all").iterdir()) == sorted(f"{n}.s" for n in names)
+    assert (tmp_path / "all" / f"{names[0]}.s").read_text() == (tmp_path / "launch.s").read_text()
+    for entry in launches:
+        name, _, group = entry.split(":")
+        listing = (tmp_path / "all" / f"{name}.s").read_text()
+        assert pcc._asm_field(listing, ".amdhsa_group_segment_fixed_size") == group[14:], entry
+    assert [e.split(":")[0] for e in re.search(r" launch_compile_s=(\S+) ", done.stdout).group(1).split(",")] == names
 
 
 @pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its selected "
