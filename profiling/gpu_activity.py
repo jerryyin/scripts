@@ -10,6 +10,9 @@ it, and every KFD process of a file without one; --own-kfd drm-vram (the earlier
 VRAM on a GPU is within 5 % of the DRM VRAM of an own process with /dev/kfd open (own_kfd_pids: the first-pass
 match of gpu_admission.py, used here only to label; gpu_admission.py's own matching is the authority).
 
+An inclusive endpoint copied from a sample's UTC field includes that sample even when its numeric time lies
+just outside by rounding. Numeric times still determine elapsed time and membership at trimmed boundaries.
+
 Per window (--window LABEL=START_UTC,END_UTC, trimmed by --margin s at both ends), per GPU: device
 busy (mean, max, share of samples > 0) and, summed over the own KFD processes there, cu_occupancy
 (mean, max, share > 0), queues [min, max] and the SDMA time added (sdma_us_delta, sdma_share of wall
@@ -153,9 +156,26 @@ def auto_own_kfd(paths):
     return own, satellites - own, how
 
 
-def own_seen(samples, t0, t1, own):
+def _in_window(s, t0, t1, utc_bounds):
+    """Match a copied UTC endpoint only at the precision recorded by the sampler."""
+    t = s["t"]
+    if t0 <= t <= t1:
+        return True
+    if not utc_bounds or t0 > t1:
+        return False
+    edge = utc_bounds[0] if t < t0 else utc_bounds[1]
+    if s.get("utc") != edge:
+        return False
+    if s.get("kind") == "sample" and t == round(t, 3):
+        # gpu-sample rounds t and UTC independently. At a half millisecond either neighbor is valid.
+        bound = t0 if t < t0 else t1
+        return abs(round(t * 1e6) - round(bound * 1e6)) <= 500
+    return _utc(t) == edge
+
+
+def own_seen(samples, t0, t1, own, utc_bounds=None):
     """Whether any sample in [t0, t1] holds a KFD row of a PID in `own` (EVICTION_REFUSAL_RULE)."""
-    return any(t0 <= s["t"] <= t1 and any(pid in own and row for pid, row in s.get("kfd", {}).items())
+    return any(_in_window(s, t0, t1, utc_bounds) and any(pid in own and row for pid, row in s.get("kfd", {}).items())
                for s in samples)
 
 
@@ -211,12 +231,12 @@ def evicted_increase(xs, g, own):
     return total, grew
 
 
-def window_activity(samples, t0, t1, own):
+def window_activity(samples, t0, t1, own, utc_bounds=None):
     """Per GPU over the samples with t0 <= t <= t1: device busy (mean, max, share of samples > 0) and, summed
     over the server's own KFD processes on that GPU, cu_occupancy (mean, max, share of samples > 0), queues
     [min, max] and the SDMA time added (sdma_us delta between the window's first and last sample, and as
     a share of the window's wall time); foreign KFD processes active on the GPU are counted."""
-    xs = [s for s in samples if t0 <= s["t"] <= t1]
+    xs = [s for s in samples if _in_window(s, t0, t1, utc_bounds)]
     out = {"t0_utc": _utc(t0),
            "duration_s": t1 - t0, "n_samples": len(xs), "gpus": {}}
     if not xs:
@@ -256,12 +276,12 @@ def window_activity(samples, t0, t1, own):
     return out
 
 
-def window_timeline(samples, t0, t1, own):
+def window_timeline(samples, t0, t1, own, utc_bounds=None):
     """The samples with t0 <= t <= t1 at which any GPU's (device busy > 0, own cu_occupancy) pair changes, with
     every GPU's pair there: when, inside a stall, each rank went idle or started spinning."""
     out, prev = [], None
     for s in samples:
-        if not t0 <= s["t"] <= t1:
+        if not _in_window(s, t0, t1, utc_bounds):
             continue
         state = {}
         for g in sorted(s.get("busy", {}), key=int):
@@ -273,13 +293,13 @@ def window_timeline(samples, t0, t1, own):
     return out
 
 
-def vram_window(samples, t0, t1, step_gib=0.1):
+def vram_window(samples, t0, t1, step_gib=0.1, utc_bounds=None):
     """Device VRAM in use (memory.vram_used) per GPU over the samples with t0 <= t <= t1, in GiB: 'vram'
     {gpu: first, min, max, max_utc, last} and 'vram_timeline', the first sample and every sample at which
     a GPU appears or disappears or any GPU's value differs by at least step_gib from its value in the previous
     row, with every GPU's value there (GiB, 3 decimals). Samples without memory.vram_used are skipped."""
     gib = float(1 << 30)
-    xs = [s for s in samples if t0 <= s["t"] <= t1 and (s.get("memory") or {}).get("vram_used")]
+    xs = [s for s in samples if _in_window(s, t0, t1, utc_bounds) and (s.get("memory") or {}).get("vram_used")]
     out = {"vram": {}, "vram_timeline": []}
     if not xs:
         return out
@@ -339,11 +359,12 @@ def activity_windows(samples, specs, margin_s=0.0, own_mode="drm-vram", own=None
         whole = window_activity(samples, samples[0]["t"], samples[-1]["t"], own)
         out["observed"] = {**whole, **window_state(whole, busy_share=0.0)}
     for label, spec in specs:
-        a, b = (parse_iso(x.strip()) for x in spec.split(","))
-        act = window_activity(samples, a + margin_s, max(a + margin_s, b - margin_s), own)
-        out["windows"].append({"label": label, "start_utc": spec.split(",")[0].strip(),
-                               "end_utc": spec.split(",")[1].strip(), **act, **window_state(act),
-                               "timeline": window_timeline(samples, a, b, own)})
+        bounds = tuple(x.strip() for x in spec.split(","))
+        a, b = map(parse_iso, bounds)
+        act = window_activity(samples, a + margin_s, max(a + margin_s, b - margin_s), own,
+                              utc_bounds=None if margin_s else bounds)
+        out["windows"].append({"label": label, "start_utc": bounds[0], "end_utc": bounds[1],
+                               **act, **window_state(act), "timeline": window_timeline(samples, a, b, own, bounds)})
     return out
 
 
@@ -384,13 +405,13 @@ def cache_writes(listing, t0, t1):
     return out
 
 
-def eviction_intervals(samples, t0, t1, own):
+def eviction_intervals(samples, t0, t1, own, utc_bounds=None):
     """The sample intervals ending in [t0, t1] in which an own KFD process's memory.evicted_ms grew: per interval
     t_prev, t (epoch s), utc (of the ending sample), ms {gpu: growth summed over own PIDs, evicted_steps} and
     vram {gpu: bytes, the larger memory.vram_used of the two samples}."""
     out = []
     for prev_s, s, ms in evicted_steps(samples, own):
-        if ms and t0 <= s["t"] <= t1:
+        if ms and _in_window(s, t0, t1, utc_bounds):
             a = (prev_s.get("memory") or {}).get("vram_used") or {}
             b = (s.get("memory") or {}).get("vram_used") or {}
             vram = {g: max(a.get(g) or 0, b.get(g) or 0) for g in set(a) | set(b)}
@@ -452,7 +473,7 @@ def eviction_summary(episodes, gpus):
             "gpu_sets": dict(sorted(sets.items(), key=lambda kv: -kv[1]["ms"]))}
 
 
-def eviction_bins(samples, intervals, t0, t1, bin_s, full_bytes):
+def eviction_bins(samples, intervals, t0, t1, bin_s, full_bytes, utc_bounds=None):
     """Per bin of bin_s seconds from t0: per GPU the evicted ms (each interval's growth credited to the bin of its
     ending sample), the device VRAM in use (max GiB), the samples at or above full_bytes and the GTT in use (max
     GiB, memory.gtt_used: buffer objects TTM moved out of VRAM land there)."""
@@ -460,14 +481,19 @@ def eviction_bins(samples, intervals, t0, t1, bin_s, full_bytes):
     n = max(1, int((t1 - t0) // bin_s) + (1 if (t1 - t0) % bin_s else 0))
     bins = [{"start_utc": _utc(t0 + k * bin_s), "evicted_ms": {}, "vram_max_gib": {}, "full_samples": {},
              "gtt_max_gib": {}} for k in range(n)]
+
+    def bin_index(t):
+        # A start sample can lie just before t0 in raw seconds.
+        return max(0, min(n - 1, int((t - t0) // bin_s)))
+
     for iv in intervals:
-        k = min(n - 1, int((iv["t"] - t0) // bin_s))
+        k = bin_index(iv["t"])
         for g, v in iv["ms"].items():
             bins[k]["evicted_ms"][g] = bins[k]["evicted_ms"].get(g, 0) + v
     for s in samples:
-        if not t0 <= s["t"] <= t1:
+        if not _in_window(s, t0, t1, utc_bounds):
             continue
-        k = min(n - 1, int((s["t"] - t0) // bin_s))
+        k = bin_index(s["t"])
         for g, v in ((s.get("memory") or {}).get("vram_used") or {}).items():
             b = bins[k]
             b["vram_max_gib"][g] = round(max(b["vram_max_gib"].get(g, 0), v / gib), 2)
@@ -481,7 +507,7 @@ def eviction_bins(samples, intervals, t0, t1, bin_s, full_bytes):
 VRAM_DROP_GIB = 5.0
 
 
-def vram_full_onset(samples, t0, t1, full_bytes, drop_gib=VRAM_DROP_GIB):
+def vram_full_onset(samples, t0, t1, full_bytes, drop_gib=VRAM_DROP_GIB, utc_bounds=None):
     """Per GPU over the samples in [t0, t1]: first_full_utc and first_full_s (the first sample whose device VRAM in
     use is at or above full_bytes, and its seconds from t0; None when none is), and vram_drops / vram_drop_gib (the
     sample-to-sample falls of at least drop_gib GiB and the GiB they sum to: a caching allocator returns its
@@ -490,7 +516,7 @@ def vram_full_onset(samples, t0, t1, full_bytes, drop_gib=VRAM_DROP_GIB):
     gib = float(1 << 30)
     first, drops, dropped, prev = {}, {}, {}, {}
     for s in samples:
-        if not t0 <= s["t"] <= t1:
+        if not _in_window(s, t0, t1, utc_bounds):
             continue
         for g, v in ((s.get("memory") or {}).get("vram_used") or {}).items():
             v = v or 0
@@ -695,12 +721,12 @@ def host_split(rows, episodes, t0, t1, lead_s=10.0):
 
 
 def eviction_report(samples, t0, t1, own, bin_s=300.0, full_bytes=None, co_gpus=4, join_s=1.0,
-                    stalls=None, lead_s=10.0, host=None, host_lead_s=10.0):
+                    stalls=None, lead_s=10.0, host=None, host_lead_s=10.0, utc_bounds=None):
     """--eviction-timeline for one window [t0, t1]: the eviction intervals' episodes with their classes, the
     per-GPU summary by class and by GPU set, bins of bin_s seconds and, given stalls, the stall table; given host
     memory samples (load_host_mem), each episode's host counters over it and the host_lead_s s before it, each
     bin's, and the summary's host split (host_split)."""
-    ivs = eviction_intervals(samples, t0, t1, own)
+    ivs = eviction_intervals(samples, t0, t1, own, utc_bounds)
     eps = eviction_episodes(ivs, join_s, co_gpus, full_bytes)
     if host:
         for e in eps:
@@ -708,14 +734,15 @@ def eviction_report(samples, t0, t1, own, bin_s=300.0, full_bytes=None, co_gpus=
     gpus = sorted({g for s in samples for g in s.get("busy", {})}, key=int)
     out = {"vram_full_gib": round(full_bytes / (1 << 30), 3), "co_gpus": co_gpus, "join_s": join_s, "bin_s": bin_s,
            "episodes": [{k: v for k, v in e.items() if k not in ("t0", "t1")} for e in eps],
-           "summary": eviction_summary(eps, gpus), "bins": eviction_bins(samples, ivs, t0, t1, bin_s, full_bytes)}
+           "summary": eviction_summary(eps, gpus),
+           "bins": eviction_bins(samples, ivs, t0, t1, bin_s, full_bytes, utc_bounds)}
     for key, src in (("full_samples", "full_samples"), ("vram_max_gib", "vram_max_gib"), ("gtt_max_gib", "gtt_max_gib")):
         agg = {}
         for b in out["bins"]:
             for g, v in b[src].items():
                 agg[g] = agg.get(g, 0) + v if key == "full_samples" else max(agg.get(g, 0), v)
         out["summary"][key] = dict(sorted(agg.items(), key=lambda kv: int(kv[0])))
-    out["summary"].update(vram_full_onset(samples, t0, t1, full_bytes))
+    out["summary"].update(vram_full_onset(samples, t0, t1, full_bytes, utc_bounds=utc_bounds))
     if host:
         for k, b in enumerate(out["bins"]):
             b["host"] = host_span(host, t0 + k * bin_s, min(t1, t0 + (k + 1) * bin_s))
@@ -989,7 +1016,9 @@ def main(argv=None):
     res = activity_windows(samples, specs, a.margin, a.own_kfd, own, satellites, auto)
     if a.vram_timeline is not None:
         for w in res["windows"]:
-            w.update(vram_window(samples, parse_iso(w["start_utc"]), parse_iso(w["end_utc"]), a.vram_timeline))
+            bounds = w["start_utc"], w["end_utc"]
+            start, end = map(parse_iso, bounds)
+            w.update(vram_window(samples, start, end, a.vram_timeline, bounds))
     if a.cache_listing:
         listing = load_cache_listing(a.cache_listing)
         for w in res["windows"]:
@@ -1010,16 +1039,18 @@ def main(argv=None):
                 pressure[label] = json.load(fh)
         host = load_host_mem(a.host_mem) if a.host_mem else None
         for w in res["windows"]:
-            if not own_seen(samples, parse_iso(w["start_utc"]), parse_iso(w["end_utc"]), own):
+            bounds = w["start_utc"], w["end_utc"]
+            start, end = map(parse_iso, bounds)
+            if not own_seen(samples, start, end, own, bounds):
                 w["evictions"] = {"refused": f"--own-kfd {a.own_kfd} attributed no own KFD process in the window's "
                                             f"samples: its evictions are not read as 0 (EVICTION_REFUSAL_RULE)",
                                   "own_kfd_mode": a.own_kfd}
                 refused.append(w["label"])
                 extra.append(f"{w['label']} evictions REFUSED: {w['evictions']['refused']}")
                 continue
-            w["evictions"] = eviction_report(samples, parse_iso(w["start_utc"]), parse_iso(w["end_utc"]), own,
+            w["evictions"] = eviction_report(samples, start, end, own,
                                              a.eviction_timeline, full, a.co_evict_gpus, 1.0, stalls, a.stall_lead,
-                                             host, a.host_lead)
+                                             host, a.host_lead, bounds)
             if w["label"] in pressure:
                 join_log_pressure(w["evictions"]["bins"], pressure[w["label"]])
             extra += eviction_lines(w["label"], w["evictions"])
@@ -1307,7 +1338,7 @@ def gpu_metrics_windows(headers, samples, specs):
     for label, span in specs:
         a_txt, b_txt = span.split(",")
         a, b = parse_iso(a_txt), parse_iso(b_txt)
-        sel = [s for s in samples if a <= s["t"] <= b]
+        sel = [s for s in samples if _in_window(s, a, b, (a_txt, b_txt))]
         per = {}
         for s in sel:
             for g, r in s.get("gpus", {}).items():
