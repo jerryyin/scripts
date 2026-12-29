@@ -165,6 +165,59 @@ def _ev_sample(t, counters, vram_gib, gtt_gib=5.0):
     return s
 
 
+def test_activity_includes_its_own_utc_endpoints() -> None:
+    # First two samples of the timed and diagnostic records. Their starts rounded up, their next samples down.
+    for start, a, end, b in [
+        ("2026-12-29T02:26:47.867584Z", 1798511207.8675835, "2026-12-29T02:26:48.378064Z", 1798511208.3780642),
+        ("2026-12-29T03:16:56.789279Z", 1798514216.7892787, "2026-12-29T03:16:57.299673Z", 1798514217.2996733),
+    ]:
+        assert a < ga.parse_iso(start) < ga.parse_iso(end) < b
+        samples = [_sample(t, [v] * 4, [v] * 4, v) for t, v in [(a, 1), (b, 2)]]
+        w, point = ga.activity_windows(samples, [("both", f"{start},{end}"), ("one", f"{start},{start}")])["windows"]
+        assert w["n_samples"] == 2 and point["n_samples"] == 1
+        assert w["duration_s"] == ga.parse_iso(end) - ga.parse_iso(start)
+        assert w["gpus"]["0"]["sdma_share"] == 1e-6 / (b - a)
+        assert [r["utc"] for r in w["timeline"]] == [start, end]
+        assert [s["t"] for s in samples] == [a, b]
+
+
+def test_unrelated_bounds_keep_raw_precision() -> None:
+    a, b = 1798511207.8675835, 1798511208.3780642
+    samples = [_sample(t, [1] * 4, [1] * 4) for t in (a, b)]
+    start, end = ts(a), ts(b)
+    inside = "2026-12-29T02:26:47.8675838Z,2026-12-29T02:26:48.37806401Z"
+    w, = ga.activity_windows(samples, [("inner", inside)])["windows"]
+    assert w["n_samples"] == 0 and not w["timeline"]
+    w, = ga.activity_windows(samples, [("trim", f"{start},{end}")], margin_s=0.1)["windows"]
+    assert w["n_samples"] == 0 and w["timeline"][0]["utc"] == start
+    assert ga.window_activity(samples, ga.parse_iso(start), ga.parse_iso(end), set())["n_samples"] == 0
+    samples[0]["t"] -= 1  # Stale UTC text cannot pull an unrelated timestamp into the window.
+    samples[1].pop("utc")
+    w, = ga.activity_windows(samples, [("bad", f"{start},{end}")])["windows"]
+    assert w["n_samples"] == 0 and not w["timeline"]
+
+
+def test_utc_edges_in_evictions_and_vram() -> None:
+    a, b = 1798511207.8675835, 1798511208.3780642
+    times = [1798511207.8675833, a, b, 1798511208.3780646]
+    samples = [_ev_sample(t, [ms] * 8, [v] * 8) for t, ms, v in zip(times, [0, 5, 12, 99], [1, 20, 10, 99])]
+    with tempfile.TemporaryDirectory() as d:
+        sj, out = Path(d) / "samples.jsonl", Path(d) / "out.json"
+        sj.write_text("".join(json.dumps(s) + "\n" for s in samples))
+        with redirect_stdout(io.StringIO()):
+            ga.main(["--samples", str(sj), "--out-json", str(out), "--window", f"w={ts(a)},{ts(b)}",
+                     "--margin", "0", "--eviction-timeline", "0.3", "--vram-timeline", "--vram-full-gib", "15"])
+        w, = json.loads(out.read_text())["windows"]
+    assert w["n_samples"] == 2 and w["gpus"]["0"]["evicted_ms_delta"] == 7
+    assert [r["utc"] for r in w["vram_timeline"]] == [ts(a), ts(b)]
+    ev = w["evictions"]
+    # The interval ending at the first sample belongs to the timeline, but precedes the window's counter delta.
+    assert [r["evicted_ms"]["0"] for r in ev["bins"]] == [5, 7]
+    assert [r["full_samples"]["0"] for r in ev["bins"]] == [1, 0]
+    assert ev["summary"]["first_full_utc"]["0"] == ts(a)
+    assert ev["episodes"][0]["span_s"] == b - times[0]
+
+
 def test_eviction_timeline_classes_episodes_and_stalls() -> None:
     """--eviction-timeline: GPU 6 evicted alone at a full VRAM is 'vram-full'; GPUs 4-7 evicted together with VRAM
     below full are one 'co-evicted' episode of set 4,5,6,7; GPU 1 alone below full is 'single'. A stall from

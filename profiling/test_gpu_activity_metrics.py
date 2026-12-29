@@ -177,6 +177,22 @@ def test_gpu_window_numbers() -> None:
         assert part["samples"] == 3 and part["gpus"]["0"]["power_w"]["mean"] == 830.0  # [START, END] inclusive
 
 
+def test_gpu_window_uses_its_own_utc_edges_only() -> None:
+    a, b = "2026-12-23T10:00:00.000400Z", "2026-12-23T10:00:00.999600Z"
+    rows = [{"kind": "sample", "t": round(ga.parse_iso(stamp), 3), "utc": stamp,
+             "gpus": {"0": {"power_w": 800}}} for stamp in (a, b)]
+    both, inner = ga.gpu_metrics_windows([], rows, [
+        ("both", f"{a},{b}"), ("inner", "2026-12-23T10:00:00.000401Z,2026-12-23T10:00:00.999599Z")])
+    assert both["samples"] == 2 and both["interval_s"] == {"median": 1.0, "max": 1.0}
+    assert inner["samples"] == 0
+    half = "2026-12-23T10:00:00.000500Z"
+    for row in rows:
+        row["utc"] = half
+    rows[1]["t"] = rows[0]["t"] + 0.001
+    point, = ga.gpu_metrics_windows([], rows, [("point", f"{half},{half}")])
+    assert point["samples"] == 2
+
+
 def test_gpu_window_cli_reads_a_kept_point() -> None:
     with tempfile.TemporaryDirectory() as t:
         point = Path(t) / "point"
