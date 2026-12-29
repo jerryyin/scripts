@@ -342,9 +342,12 @@ positional argument: 'Kernel'`. `petit_launch` compiles Petit's launches as the 
 among them); `--input-bf16` passes BF16 rows with `input_bf16=True` (a tree whose `MegaMoEParams` lacks it is
 refused). Its line names each launch with its `amdgpu-lds-size` request and its listing's
 `.amdhsa_group_segment_fixed_size` (`launches=MegaMoEStage1:lds=65552:group_segment=65552,...`; `lds=-` for a
-launch without the request): a stage launched without the request reserves no LDS (TokenSpeed #4809). The listing
-written to `--asm-out` is the first launch's; the others are in the Triton cache (tests
-`test_petit_launch_needs_rows_and_takes_input_bf16_alone`, `test_petit_launch_compiles_every_stage_with_its_lds`).
+launch without the request): a stage launched without the request reserves no LDS (TokenSpeed #4809), and
+`launch_compile_s=MegaMoEStage1:6.1,...` each launch's warmup seconds (a Triton cache hit compiles nothing). The listing
+written to `--asm-out` is the first launch's; `--asm-dir DIR` writes every launch's listing as `DIR/<launch name>.s`
+(a name launched again numbered from its second launch, `<name>-2.s`: `PETIT_LAUNCH_LISTING_RULE`), so `compare-dirs`
+pairs two calls' launches by name (tests `test_petit_launch_needs_rows_and_takes_input_bf16_alone`,
+`test_petit_launch_asm_dir_writes_every_launch`, `test_petit_launch_compiles_every_stage_with_its_lds`).
 `compile_check.py compare A.s B.s` is generic: it compares the
 instruction lines of any two AMDGCN listings (no directives, labels, comments or debug lines), e.g.
 to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ. Listings that differ
