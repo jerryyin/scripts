@@ -202,6 +202,132 @@ def test_petit_launch_asm_dir_writes_every_launch(tmp_path, monkeypatch, capsys)
     assert capsys.readouterr().out == "kernel=petit_launch launch_compile_s=MegaMoEStage1:1.0,MegaMoECombine:0.1\n"
 
 
+def test_force_decode_mode_parses_mode_rows_words():
+    """DECODE_MODES_FORCED_RULE's words: MODE=ROWS, MODE one of the four, ROWS a non-negative integer, once each."""
+    assert pcc.parse_forced_decode_modes(None) == {} and pcc.parse_forced_decode_modes([]) == {}
+    assert pcc.parse_forced_decode_modes(["logical_inter=0", "fused_stage2=512"]) == {"logical_inter": 0,
+                                                                                    "fused_stage2": 512}
+    assert pcc.forced_decode_modes_label({"logical_inter": 0, "fused_stage2": 512}) == "fused_stage2=512;logical_inter=0"
+    assert pcc.forced_decode_modes_label({}) == pcc.forced_decode_modes_label(None) == ""
+    for words, msg in ((["fused_stage2"], "expected MODE=ROWS"), (["fuse_stage2=4"], "MODE is one of"),
+                       (["fused_stage2=-1"], "non-negative integer"), (["fused_stage2=x"], "non-negative integer"),
+                       (["fused_stage2=1.5"], "non-negative integer"), (["fused_stage2="], "non-negative integer"),
+                       (["fused_stage2=1", "fused_stage2=2"], "given twice")):
+        with pytest.raises(ValueError, match=msg):
+            pcc.parse_forced_decode_modes(words)
+
+
+def test_force_decode_mode_applies_to_petit_launch_only(tmp_path, monkeypatch):
+    """--force-decode-mode reaches compile_kernel's petit_launch keywords as forced_decode_modes, only when given;
+    it is refused on another kernel and for a malformed word."""
+    seen = []
+
+    def fake_compile(ts_src, kernel, *args, **kw):
+        seen.append(kw["petit_launch"])
+        return ASM_A, {"kernel": kernel}
+    monkeypatch.setattr(pcc, "compile_kernel", fake_compile)
+    base = ["compile", "--ts-src", str(tmp_path), "--kernel"]
+    assert pcc.main(base + ["petit_launch", "--rows", "466", "--force-decode-mode", "fused_stage2=512",
+                            "--force-decode-mode", "logical_inter=0"]) == 0
+    assert pcc.main(base + ["petit_launch", "--rows", "466"]) == 0
+    assert seen == [{"rows": 466, "input_bf16": False, "forced_decode_modes": {"fused_stage2": 512, "logical_inter": 0}},
+                    {"rows": 466, "input_bf16": False}]
+    for argv in (["stage1", "--force-decode-mode", "fused_stage2=1"],
+                 ["petit_launch", "--rows", "466", "--force-decode-mode", "fused_stage2=-1"],
+                 ["petit_launch", "--rows", "466", "--force-decode-mode", "hot=1"],
+                 ["petit_launch", "--rows", "466", "--force-decode-mode", "fused_stage2"]):
+        with pytest.raises(SystemExit):
+            pcc.main(base + argv)
+    assert len(seen) == 2
+
+
+def _fake_petit_launch_tree(monkeypatch, hook=True):
+    """compile_kernel's petit_launch imports over stand-ins (no TokenSpeed): the owner test, the lib.moe.rocm.mega_moe
+    package and its sibling module that defines MegaMoESolutionAdapter (with kDecodeModesForced when ``hook``);
+    megamoe_config and _compile_petit_launch record the hook's contents when they run."""
+    impl = types.ModuleType("lib.moe.rocm.mega_moe_impl")
+    impl.__file__ = "/tree/lib/moe/rocm/mega_moe.py"
+    impl.MegaMoESolutionAdapter = type("MegaMoESolutionAdapter", (), {"__module__": impl.__name__})
+    if hook:
+        impl.kDecodeModesForced = {"logical_inter": 4096}  # the tree's own entry, restored after the compile
+    package = types.ModuleType("lib.moe.rocm.mega_moe")
+    package.MegaMoESolutionAdapter = impl.MegaMoESolutionAdapter
+    package.mega_moe_two_stage_kernel = types.ModuleType("mega_moe_two_stage_kernel")
+    owner = types.ModuleType("test_gluon_petit")
+    owner._import_petit_kernel = lambda: "pk"
+    owner._DSV41_FLASH_PROFILE = "prof"
+    for name, mod in {"lib": types.ModuleType("lib"), "lib.moe": types.ModuleType("lib.moe"),
+                      "lib.moe.rocm": types.ModuleType("lib.moe.rocm"), package.__name__: package,
+                      impl.__name__: impl, "test_gluon_petit": owner}.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    seen = {}
+    monkeypatch.setattr(pcc, "_load_tree", lambda ts_src: None)
+    monkeypatch.setattr(pcc, "require_megamoe_config", lambda t: None)
+    monkeypatch.setattr(pcc, "megamoe_config",
+                        lambda t, pk, prof, ep, cap: seen.update(config=dict(getattr(impl, "kDecodeModesForced", {}))) or "config")
+
+    def fake_launch(mod, config, ep, capacity, rows, input_bf16=False):
+        seen.update(mod=mod, launch=dict(getattr(mod, "kDecodeModesForced", {})), rows=rows, input_bf16=input_bf16)
+        return ASM_A, {"kernel": "petit_launch", "ep": ep, "rows": rows, "listings": {}}
+    monkeypatch.setattr(pcc, "_compile_petit_launch", fake_launch)
+    return impl, seen
+
+
+def test_petit_launch_forces_decode_modes_through_the_trees_hook(tmp_path, monkeypatch, capsys):
+    """DECODE_MODES_FORCED_RULE: compile_kernel sets kDecodeModesForced on the module that defines
+    MegaMoESolutionAdapter before the config and the launch objects are built, restores it after, and the info line
+    names the forced set; without the option the hook is untouched and the line unchanged."""
+    import torch  # noqa: F401  (compile_kernel imports it before Petit)
+    impl, seen = _fake_petit_launch_tree(monkeypatch)
+    monkeypatch.setenv("PYTORCH_NVML_BASED_CUDA_CHECK", "1")
+    assert pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "petit_launch", "--ep", "8", "--rows", "466",
+                     "--force-decode-mode", "fused_stage2=512", "--force-decode-mode", "logical_inter=0"]) == 0
+    forced = {"logical_inter": 0, "fused_stage2": 512}
+    assert seen["config"] == forced and seen["launch"] == forced and seen["mod"] is impl
+    assert (seen["rows"], seen["input_bf16"]) == (466, False)
+    assert impl.kDecodeModesForced == {"logical_inter": 4096}  # restored
+    assert capsys.readouterr().out == ("kernel=petit_launch ep=8 rows=466 "
+                                       "forced_decode_modes=fused_stage2=512;logical_inter=0\n")
+    seen.clear()
+    assert pcc.main(["compile", "--ts-src", str(tmp_path), "--kernel", "petit_launch", "--ep", "8",
+                     "--rows", "466"]) == 0
+    assert seen["launch"] == {"logical_inter": 4096}
+    assert capsys.readouterr().out == "kernel=petit_launch ep=8 rows=466\n"
+
+
+def test_petit_launch_refuses_to_force_on_a_tree_without_the_hook(tmp_path, monkeypatch):
+    """A tree before the hook (ed1e16ac and earlier): --force-decode-mode exits naming the tree and the
+    TOKENSPEED_PETIT_* way, before anything is compiled; without the option it compiles as before."""
+    import torch  # noqa: F401
+    _, seen = _fake_petit_launch_tree(monkeypatch, hook=False)
+    with pytest.raises(SystemExit) as refused:
+        pcc.compile_kernel(tmp_path, "petit_launch", ep=8, petit_launch={"rows": 466, "input_bf16": False,
+                                                                        "forced_decode_modes": {"fused_stage2": 1}})
+    assert str(tmp_path) in str(refused.value) and "kDecodeModesForced" in str(refused.value)
+    assert "TOKENSPEED_PETIT_<MODE>=N" in str(refused.value) and not seen
+    seen_ok = pcc.compile_kernel(tmp_path, "petit_launch", ep=8, petit_launch={"rows": 466, "input_bf16": False})
+    assert seen_ok[1]["kernel"] == "petit_launch" and "forced_decode_modes" not in seen_ok[1]
+
+
+def test_force_decode_modes_refuses_a_mode_the_tree_never_names(tmp_path):
+    """A mode the hook's module file never names in quotes is refused (the tree reads no such key: e.g. a rewrite
+    whose logical width is unconditional reads only "fused_stage2"); a named one is set and restored."""
+    src = tmp_path / "mega_moe.py"
+    src.write_text('kDecodeModesForced: dict[str, int] = {}\nforced = kDecodeModesForced.get("fused_stage2")\n')
+    mod = types.ModuleType("mega_moe")
+    mod.__file__, mod.kDecodeModesForced = str(src), {}
+    with pytest.raises(SystemExit, match="never names logical_inter, split_hot_experts"):
+        pcc.force_decode_modes(mod, {"fused_stage2": 1, "logical_inter": 0, "split_hot_experts": 0}, "/tree")
+    assert mod.kDecodeModesForced == {}
+    before = pcc.force_decode_modes(mod, {"fused_stage2": 512}, "/tree")
+    assert mod.kDecodeModesForced == {"fused_stage2": 512} and before == {}
+    pcc.restore_decode_modes(mod, before, {"fused_stage2": 512})
+    assert mod.kDecodeModesForced == {}
+    src.write_text("MODES = ('fused_stage2', 'logical_inter')\nkDecodeModesForced = {}\n")  # either quote
+    pcc.force_decode_modes(mod, {"logical_inter": 0}, "/tree")
+    assert mod.kDecodeModesForced == {"logical_inter": 0}
+
+
 def test_asm_field_reads_amdhsa_metadata():
     asm = "\t.sgpr_count:     40\n\t.vgpr_count:     104\n\t.vgpr_spill_count: 0\n"
     assert pcc._asm_field(asm, ".vgpr_count:") == "104"
