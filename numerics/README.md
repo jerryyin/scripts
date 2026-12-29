@@ -84,7 +84,10 @@ several configurations and the question is which is faster.
   `[lo1/hi2, hi1/lo2]` and `higher`/`lower` only when they exclude 1; `--spread NAME=A/B,C/D` appends the largest
   \|r - 1\| over those ratios (each configuration's second run against its first) and marks every other ratio
   `even` when \|r - 1\| <= 2 x that spread, else `apart` (`EVEN_RULE`; test
-  `test_ratio_of_and_spread_mark_even_and_apart`). `fit` fits, per group of a
+  `test_ratio_of_and_spread_mark_even_and_apart`). A `--ratio-of` may name an earlier `--ratio-of` (a carry-over
+  factor's second run over its first); `--even-by NAME=S` (repeatable) judges the ratio NAME by its own spread S
+  instead, `even` when \|NAME - 1\| <= 2 x \|S - 1\| (`OWN_EVEN_RULE`; JSON `own_spread`), e.g. S = NAME's
+  second pass over its first (test `test_even_by_judges_a_ratio_by_its_own_spread_and_ratio_of_chains`). `fit` fits, per group of a
   summary's rows (`--group FIELD~REGEX`), the least-squares line of a metric's median against a
   number read from a field (`--x FIELD~REGEX`, e.g. a prefill chunk's start position in a case
   id): n, intercept, slope, r2, the largest residual and the line's value at each `--predict X`;
