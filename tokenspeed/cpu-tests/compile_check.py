@@ -3,7 +3,7 @@
 device opened, nothing launched), compare two AMDGCN listings' instruction streams, and print one listing's
 resources and instruction mix per source region.
 
-  compile_check.py compile --ts-src TREE --kernel KERNEL [--profile dsv41_flash|dsv41_flash_dspark|dsv41_flash_r32]
+  compile_check.py compile --ts-src TREE --kernel KERNEL [--profile dsv41_flash|dsv41_flash_dspark|dsv41_flash_r32|gpt_oss_120b]
                            [--asm-out FILE]   (dsv41_flash_r32: the 416-slot replicated geometry, --ep 8, where
                                               the tree registers it)
                            [--ep 4|8] [--capacity N]   (Petit kernels only)
@@ -419,7 +419,9 @@ TOPK_KERNELS = ("sqrt_softplus_topk", "gluon_sqrt_softplus_topk")
 # --profile: the owner test's profile constants by name (dsv41_flash_r32, the target's 416 slots with 32 redundant
 # experts at EP8, where the tree registers it)
 PROFILES = {"dsv41_flash": "_DSV41_FLASH_PROFILE", "dsv41_flash_dspark": "_DSV41_FLASH_DSPARK_PROFILE",
-            "dsv41_flash_r32": "_DSV41_FLASH_R32_PROFILE"}
+            "dsv41_flash_r32": "_DSV41_FLASH_R32_PROFILE",
+            # gpt-oss-120b: the one owner profile with biases (has_bias=True), EP8 only
+            "gpt_oss_120b": "_GPT_OSS_120B_PROFILE"}
 PETIT_KERNELS = KERNELS[:11]  # Gluon Petit's: built by MegaMoESolutionAdapter.Kernels for _megamoe_config's workspace
 # Gluon Petit's launches as Invoke makes them (compile_kernel's petit_launch keywords: rows, input_bf16);
 # MegaMoEStage1Early is the stage-1 launch with the prompt rows' early stage two (TOKENSPEED_PETIT_PROMPT_EARLY_STAGE2,
