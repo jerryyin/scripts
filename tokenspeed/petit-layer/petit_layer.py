@@ -3321,7 +3321,8 @@ def common_run(a, mod, test_info, profile, plan, rank, device, gpus):
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    if any(a.split("=", 1)[0] == "--joint" for a in argv) or (argv and argv[0] in ("--read-joint", "--joint-export")):
+    if (any(a.split("=", 1)[0] in ("--joint", "--residual") for a in argv)
+            or (argv and argv[0] in ("--read-joint", "--read-residual", "--joint-export"))):
         import petit_joint
         return petit_joint.main(sys.modules[__name__], argv)
     if argv and argv[0] == "--read-common":

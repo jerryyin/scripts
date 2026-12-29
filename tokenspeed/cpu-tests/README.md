@@ -301,6 +301,8 @@ and `gather_swa_f32` (into FP32); on CPU tensors `cache_gather` takes the byte-w
 the compiled kernel (`name=`), its grid and resources (test `test_dsv41_attention_and_codec_compile_on_the_tree_given`). `--kv-fp8 --qo-rope` compiles that kernel as the fused-RoPE call launches it (positions and the 64-dim
 query and output tables: the query rotated in the prologue, the output rotated back in the epilogue; a tree whose
 `gluon_dsv41_dense_prefill_fp8_gfx950` lacks `rotate_output` says so and exits; the line adds `qo_rope=True`).
+For the residual reader EXPERIMENT, `mhc_mega` at 468 rows and `mhc_shifted` at 32768 rows compile the first prepared gfx950 join launch via the real launcher with 256 compute units and available counters. Use `--consumer attention` for FP8 or `ffn` for BF16. Append `_reader` for the second local term or `_probe` for the additional diagnostic rounded store. Compare unsuffixed assembly against the starting tree with `compare-dirs`. This checks compilation, not device arithmetic or the finish launch.
+
 Also not MoE, `mhc_post`, `mhc_mixes_project`, `mhc_mixes_reduce` and `mhc_apply_pre` are DeepSeek V4.1's served
 four-kernel hc=4 mHC seam on gfx950 (`ops/gfx950/mhc.py`), `mhc_post_apply_pre` its post and apply-pre in one
 launch (`launch_gluon_mhc_post_apply_pre_gfx950`, `TOKENSPEED_DSV41_MHC_POST_APPLY_PRE`) and `mhc_seam` its
