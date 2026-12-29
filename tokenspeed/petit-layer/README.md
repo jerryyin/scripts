@@ -535,3 +535,84 @@ Each timing repetition rotates the first arm, starting at (case index + repetiti
 `--diagnostic` records a separate single call per arm and repetition after warmup. `device_ms` gives local event offsets from a synchronized anchor, including router completion, projection and combine launches, routed completion, shared gate/up and down ends, join, addition and consumption. The fused launch exposes only its outside edges. Separate combine start is a proxy for arrival, not a publication timestamp. Use `anchor_before_ns` and `anchor_after_ns` on the shared host monotonic clock to bracket the origin of each rank's offsets. Alignment is approximate and includes calibration uncertainty, event overhead and clock drift. Use a correlated kernel trace for fine cross-device order. The reader preserves source-to-slot counts and reports destination routes, hottest slot, 32-row blocks and 128-row tiles, with rounding per slot. Only the fused path uses the 128-row scheduling unit here.
 
 Record command and admission verdicts, foreign processes, sampler gaps and per-GPU KFD evictions for every window. Enable `GPU_JOB_GPU_METRICS_EVERY_S=1 GPU_JOB_LEASE_STATUS_EVERY_S=5 GPU_JOB_HOST_CPU_EVERY_S=5` on the lease owner. Use `profiling/gpu_activity.py gpu-window` for sclk, mclk, power, temperature and busy samples by PCI bus, plus its eviction timeline and host memory records. Block `start_utc_ns` and `end_utc_ns` are rank-zero host brackets for correlation, not device durations. Missing samples cannot establish equal clocks. Compare unchanged dispatches first. Trace waits to the work or arrival that caused them and give them no separate credit.
+
+## Joint decode and prompt EXPERIMENT
+
+Use `--joint decode` or `--joint prompt` on an integrated TokenSpeed tree with the distributed joint tests and the two model contexts. The control keeps the served local policy. Decode compares off, routed schedule only, shared projections only and joint. Prompt compares unchanged local fusion, prologue only, shared projections with rounded down and fused add, and both. There is no comparison against common selection. The sole Petit environment variable must be `TOKENSPEED_PETIT_SHARE_INPUT=0`. Leave dense selectors, layout and timing variables unset. Only the selected context may pack the exclusive shared weights. Its layout is restored between synchronized arms. This experiment fixes the routing inputs and map within each comparison. It does not run attention, a router prediction, a complete decoder or a server.
+
+### Inputs and qualification
+
+Use the Flash-1017 snapshot and two-objective 416-slot plan identified in `petit_joint.INPUTS`. The eight DP0–7 expert-load records are the first set of the rebuild campaign's placed drift run. `python3 "$PL" --joint-export "${records[@]}" > "$COUNTS"` converts them once to a portable JSON with per-source decode and prefill histograms for all 40 layers. Use either this one JSON or the eight ordered files as `--petit-counts`. The reader of the inputs checks the int64 payload digest as well as the map, model index and configuration file hashes. Supply a clean checkpoint from the named revision. The driver does not hash hundreds of GB of shard contents at startup.
+
+For layer i and source r, seed 1009i + r draws six distinct logical experts per row from that source's histogram with the owner's 1e-6 floor. Random positive scores from the same generator are normalized to 1.5. TokenSpeed hashes the logical IDs onto physical replicas and counts live slots. The predetermined IDs and scores replace top-k selection only. Input rows come from checkpoint embeddings at (32768r + row) modulo vocabulary size, repeated over four residual copies. Each step runs the checkpoint's FFN mixing, the actual placed routed and shared branches, rounded addition, post-mix and, when consumed, the next input mix and norm. Decode feeds that output to the next expert step. The attention between expert layers is outside this experiment.
+
+* Decode uses all 40 target layers (2 + 18 + 20), the 12 six-row buckets 432 through 498 and bypasses 426 and 504. Each vector in `DECODE` gives the eight source request counts before multiplying by six. All ranks launch at the largest extent. Only the live prefix dispatches and counts. Repeat 468 after exchanging all 52 slots between neighboring ranks in place.
+* Prompt uses the 24 `common_vectors()` cases and equal 26933, 26934, 26935, 32767 and 32768, on each map. Full calls use layer 9. The two narrowed upper bounds use layer 29, original total and maximum, and no trusted minimum. The short and long roles rotate together. In the idle case exclude the union of destination 0's experts across both maps. Rank 7 has no input but receives work. The adjacent exchange keeps that possible. The distributed owner additionally exercises delayed peers, concentrated and refreshed traffic, a cyclic one-rank move and replays without recapture.
+
+Before timing, require all eight distributed passes and a separate complete check file. Every phase rechecks each case. Inspect actual eager and capture submissions including schedule, grid, return precision and stream. Compare canonical source/route keys, dispatched and intermediate bytes, weighted returns, ordered FP32 sum rounded to BF16, filler zeros, shared input and activated codes and scales, gate/up, down, sum, post and next input. Only the diagnostic eager comparison exposes the prompt kernel's extra down store. Unmodified eager and poisoned graph replays must also match. Verify progress counters and actual live slot loads. Require the same checks across phases and the same logical data and results across movement. An error, timeout, skip or mismatch stops the screen. Start diagnosis with identical inputs on the unchanged arm.
+
+### Campaign wrapper interface
+
+The campaign screen owns lease, admission, test receipts and telemetry. The block below prints its complete command plan by default. For execution extend the campaign's `inputs/r2-pmoe/screen.sh` in the granted campaign checkout first. Put these calls inside its single eight-GPU `locked-job.sh` lease. Set `GPU_LEASE_COUNT=8`, `GPU_JOB_ROCR_VISIBLE=1`, the request's sole-lease file and the telemetry settings above. Use the wrapper's port checks and absolute paths. TK is this clean toolkit, T the clean integrated TokenSpeed clone, CT the campaign tools directory, REC a fresh absolute output directory, CHECKPOINT the snapshot directory, PLAN the plan file, COUNTS the portable JSON, DL the UTC deadline and PORT_T and PORT_P two reserved ports. KIND is decode or prompt. Use a fresh REC per KIND.
+
+In live mode the screen must supply its `test_passed` and `experiment_window` functions adapted to the joint node names and the single switch, with the same controls as common. Require one attempt and one matching PASSED line for each rank, no skips, the correct imported tree, selection and port, one clean toolkit and TokenSpeed revision, the same lease group, all eight devices, successful command and admissible window before continuing. Use the screen's window reader, rejudge and telemetry for each step. Neither the toolkit reader nor a dry plan grants admission. The distributed prompt test also internally checks common eligibility as a correctness stress. It does not time it.
+
+```bash
+set -euo pipefail
+: "${TK:?}" "${CT:?}" "${T:?}" "${REC:?}" "${DL:?}" "${PORT_T:?}" "${PORT_P:?}" "${COUNTS:?}" "${CHECKPOINT:?}" "${PLAN:?}"
+case "${KIND:?}" in decode|prompt) ;; *) exit 2 ;; esac
+PL="$TK/tokenspeed/petit-layer/petit_layer.py"
+F=test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py
+control=TOKENSPEED_PETIT_SHARE_INPUT=0
+case_name="joint_${KIND}_ep8"
+node="test_distributed_petit_$case_name"
+driver=(python3 "$CT/bench-lease.py" --toolkit "$TK" --deadline-utc "$DL" --heartbeat 30)
+if [[ ${DRY:-1} == 1 ]]; then
+    driver+=(--dry-run)
+else
+    [[ $DRY == 0 ]]
+    declare -F test_passed experiment_window
+    touch "${GPU_LEASE_GRACE_FILE:?}"
+fi
+d="$REC/$case_name"
+extra=()
+if [[ $KIND == prompt ]]; then
+    vectors=$(PYTHONPATH="$TK/tokenspeed/petit-layer" python3 -c 'import json,petit_layer; print(json.dumps(list(petit_layer.common_vectors())))')
+    printf '%s\n' "$vectors" | sha256sum
+    extra+=(--tests-step-env "$case_name=EXPERIMENT_PROMPT_VECTORS=$vectors")
+fi
+"${driver[@]}" --out "$d" --tests "$case_name" "$T" "$F" --tests-select "$case_name=$node" \
+    --tests-torchrun "$case_name=8" --tests-cap "$case_name=14700" --tests-step-env "$case_name=$control" \
+    --tests-step-env "$case_name=TESTS_JOB_MASTER_PORT=$PORT_T" --tests-step-env "$case_name=TESTS_JOB_TIMEOUT=14400" \
+    --tests-step-env "$case_name=PYTEST_ADDOPTS=--color=no" --tests-step-env "$case_name=PET_TEE=3" \
+    --tests-step-env "$case_name=PET_LOG_DIR=$d/ranks" "${extra[@]}"
+if [[ ${DRY:-1} == 0 ]]; then
+    python3 "$TK/serving/gpu_admission.py" rejudge --window "$d/win/tests-$case_name"
+    experiment_window "tests-$case_name"
+    test_passed
+fi
+files=()
+name="joint_$KIND"
+for phase in check timed diagnostic; do
+    case_name="$name-$phase"
+    d="$REC/$case_name"
+    printf -v args '%s %s %s %q %s %s' --joint "$KIND" --checkpoint "$CHECKPOINT" --phase "$phase"
+    if [[ $phase != check ]]; then
+        printf -v args '%s --joint-check %q' "$args" "${files[0]}"
+    fi
+    if [[ ${DRY:-1} == 0 ]]; then touch "$GPU_LEASE_GRACE_FILE"; fi
+    "${driver[@]}" --out "$d" --petit "$name" "$T" "$control" --petit-layers 9 --petit-counts "$COUNTS" \
+        --petit-placement "$PLAN" --petit-tokens 32768 --petit-port "$PORT_P" --petit-nproc 8 \
+        --petit-reps 1 --petit-timeout 21600 --petit-unmarked --petit-args "$args"
+    files+=("$d/petit-rep1/L9-$name.json")
+    if [[ ${DRY:-1} == 0 ]]; then
+        python3 "$TK/serving/gpu_admission.py" rejudge --window "$d/win/petit-rep1-L9-$name"
+        experiment_window "petit-rep1-L9-$name"
+        python3 "$PL" --read-joint "${files[@]}"
+    fi
+done
+```
+
+Layer 9 and 32768 in the runner arguments identify one invocation per phase. The toolkit expands the complete matrix described above. Each phase produces one EXPERIMENT JSON. The reader accepts cumulative prefixes of check, timed, diagnostic in that order. It requires all cases, rank checks, arm order and endpoints, matched input and output digests, exact repetition counts and complete separate marks. It prints the repetition rows and conservative arm/control ratios. It flags resolution only for disjoint ranges and a relative change exceeding twice the larger sample relative SD.
+
+Each timed block warms ten times then takes 50 unmarked device-event samples. Decode replays one 40-layer graph per sample for four repetitions. Prompt uses four eager calls to the same fixed layer per sample for three repetitions. The first arm rotates with case and repetition. The order of the two intervals alternates. Post stops at the last residual update and next includes its consumption. Divide each sample by its call count, then take the maximum across ranks before the repetition median. Exact comparisons, progress reads, packing and synchronization checks sit outside the timer. Separate diagnostic runs use a new marked graph for decode and eager events for prompt. Each rank brackets a synchronized origin with monotonic before_ns and after_ns. Interpret device_ms within that uncertainty. The shared mark includes any split reduction. An inseparable launch exposes only its boundaries. Check whether the benefit survives consumption across the mixed cases and original placements, including negative results and unchanged dispatches. Give waits no independent credit. No layer result is a score.
