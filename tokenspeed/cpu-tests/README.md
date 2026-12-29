@@ -366,7 +366,8 @@ pairs two calls' launches by name (tests `test_petit_launch_needs_rows_and_takes
 and restored after; MODE is `fused_stage2`, `logical_inter`, `pipelined_dispatch` or `split_hot_experts`, on for calls
 of 1..ROWS rows a rank, `0` off, a mode not given left to the tree; ROWS a non-negative integer, each mode once. A tree
 without the hook (TokenSpeed ed1e16ac and earlier) is refused, naming the tree: force `TOKENSPEED_PETIT_<MODE>=N` in
-the environment there. The info line ends with `forced_decode_modes=MODE=ROWS;...` (sorted by mode) when a mode is
+the environment there; so is a MODE the hook's module file never names in quotes (the tree reads no such key, e.g. a
+tree whose logical width is unconditional; test `test_force_decode_modes_refuses_a_mode_the_tree_never_names`). The info line ends with `forced_decode_modes=MODE=ROWS;...` (sorted by mode) when a mode is
 forced, and is unchanged otherwise. The parse, label and setter are shared with `../petit-layer/petit_layer.py
 --force-decode-mode` (tests `test_force_decode_mode_parses_mode_rows_words`,
 `test_force_decode_mode_applies_to_petit_launch_only`, `test_petit_launch_forces_decode_modes_through_the_trees_hook`,

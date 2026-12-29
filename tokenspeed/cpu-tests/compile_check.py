@@ -406,8 +406,10 @@ DECODE_MODES_FORCED_RULE = (
     "MegaMoESolutionAdapter (Gluon Petit's lib/moe/rocm/mega_moe.py) in each process before Petit's first call and "
     "its warm-up: MODE (fused_stage2, logical_inter, pipelined_dispatch, split_hot_experts) on for calls of 1..ROWS "
     "rows a rank, 0 off; a mode not given is left to the tree's own data. A tree without the attribute (TokenSpeed "
-    "ed1e16ac and earlier) is refused: there a mode is forced by TOKENSPEED_PETIT_<MODE>=N in the environment. The "
-    "forced set is recorded as 'MODE=ROWS;...' (sorted by mode, '' when none)")
+    "ed1e16ac and earlier) is refused: there a mode is forced by TOKENSPEED_PETIT_<MODE>=N in the environment. A MODE "
+    "the module's source file never names in quotes (\"MODE\" or 'MODE') is refused too: the tree reads no such key, "
+    "it has no choice of that mode left to force. The forced set is recorded as 'MODE=ROWS;...' (sorted by mode, '' "
+    "when none)")
 
 
 def parse_forced_decode_modes(words) -> dict:
@@ -436,7 +438,8 @@ def forced_decode_modes_label(forced) -> str:
 def force_decode_modes(mod, forced: dict, tree="") -> dict:
     """Set ``forced`` ({MODE: ROWS}) on ``mod.kDecodeModesForced`` (``mod``: the module that defines
     MegaMoESolutionAdapter) and return the dict's earlier contents (for restore_decode_modes); nothing for an empty
-    ``forced``. A tree whose module has no hook exits, naming ``tree`` (DECODE_MODES_FORCED_RULE)."""
+    ``forced``. A tree whose module has no hook exits, naming ``tree``, and so does a mode its source file never names
+    in quotes (DECODE_MODES_FORCED_RULE)."""
     if not forced:
         return {}
     hook = getattr(mod, DECODE_MODES_FORCED, None)
@@ -445,6 +448,14 @@ def force_decode_modes(mod, forced: dict, tree="") -> dict:
         raise SystemExit(f"--force-decode-mode: {tree or 'this TokenSpeed tree'} has no {DECODE_MODES_FORCED} in "
                          f"{where} (a tree before the forcing hook); force its decode modes with "
                          f"TOKENSPEED_PETIT_<MODE>=N in the environment there")
+    source = Path(getattr(mod, "__file__", None) or "/nonexistent")
+    if source.is_file():
+        text = source.read_text()
+        unread = [mode for mode in forced if f'"{mode}"' not in text and f"'{mode}'" not in text]
+        if unread:
+            raise SystemExit(f"--force-decode-mode: {tree or 'this TokenSpeed tree'}'s {source} never names "
+                             f"{', '.join(unread)}: its {DECODE_MODES_FORCED} reads no such key (the tree has no "
+                             f"choice of that mode to force)")
     before = dict(hook)
     hook.update(forced)
     return before

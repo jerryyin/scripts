@@ -309,6 +309,25 @@ def test_petit_launch_refuses_to_force_on_a_tree_without_the_hook(tmp_path, monk
     assert seen_ok[1]["kernel"] == "petit_launch" and "forced_decode_modes" not in seen_ok[1]
 
 
+def test_force_decode_modes_refuses_a_mode_the_tree_never_names(tmp_path):
+    """A mode the hook's module file never names in quotes is refused (the tree reads no such key: e.g. a rewrite
+    whose logical width is unconditional reads only "fused_stage2"); a named one is set and restored."""
+    src = tmp_path / "mega_moe.py"
+    src.write_text('kDecodeModesForced: dict[str, int] = {}\nforced = kDecodeModesForced.get("fused_stage2")\n')
+    mod = types.ModuleType("mega_moe")
+    mod.__file__, mod.kDecodeModesForced = str(src), {}
+    with pytest.raises(SystemExit, match="never names logical_inter, split_hot_experts"):
+        pcc.force_decode_modes(mod, {"fused_stage2": 1, "logical_inter": 0, "split_hot_experts": 0}, "/tree")
+    assert mod.kDecodeModesForced == {}
+    before = pcc.force_decode_modes(mod, {"fused_stage2": 512}, "/tree")
+    assert mod.kDecodeModesForced == {"fused_stage2": 512} and before == {}
+    pcc.restore_decode_modes(mod, before, {"fused_stage2": 512})
+    assert mod.kDecodeModesForced == {}
+    src.write_text("MODES = ('fused_stage2', 'logical_inter')\nkDecodeModesForced = {}\n")  # either quote
+    pcc.force_decode_modes(mod, {"logical_inter": 0}, "/tree")
+    assert mod.kDecodeModesForced == {"logical_inter": 0}
+
+
 def test_asm_field_reads_amdhsa_metadata():
     asm = "\t.sgpr_count:     40\n\t.vgpr_count:     104\n\t.vgpr_spill_count: 0\n"
     assert pcc._asm_field(asm, ".vgpr_count:") == "104"

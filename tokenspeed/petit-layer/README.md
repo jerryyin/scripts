@@ -72,7 +72,8 @@ import, before the layer, its weights (the warm-up) and the first call. MODE is 
 `pipelined_dispatch` or `split_hot_experts` (the last two only where the tree still chooses them); the mode is on for
 calls of 1..ROWS rows a rank, `0` off; a mode not given is left to the tree's own data. ROWS must be a non-negative
 integer and a mode is given once. A tree without the hook (TokenSpeed ed1e16ac and earlier) is refused, naming the
-tree: force its modes with `TOKENSPEED_PETIT_<MODE>=N` in the environment there, as before. The JSON records the
+tree: force its modes with `TOKENSPEED_PETIT_<MODE>=N` in the environment there, as before; so is a MODE the
+hook's module file never names in quotes (the tree has no choice of that mode left to force). The JSON records the
 forced set as `forced_decode_modes` (`{}` none) beside `petit_switches` and each result's `decode_modes`; `--rows`
 writes it as the column `forced_decode_modes` (`MODE=ROWS;...` sorted by mode, empty when none or for an older JSON)
 and adds `force:MODE=ROWS` items to the `petit_switches` label, so a forced run keeps its own key. The parse, label and
