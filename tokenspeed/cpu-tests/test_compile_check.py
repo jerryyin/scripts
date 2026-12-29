@@ -3,6 +3,7 @@ import os
 import re
 import subprocess
 import sys
+import types
 from pathlib import Path
 
 import pytest
@@ -834,6 +835,94 @@ def test_pipelined_dispatch_compiles_on_the_tree_given(tmp_path):
     assert " pipelined_dispatch=True " in done.stdout
     assert "MegaMoEStage1" in (tmp_path / "pd.s").read_text()
 
+
+
+def test_petit_kernels_passes_required_modes_off_and_names_every_argument():
+    """PETIT_NAMED_CONSTEXPR_RULE: a Kernels parameter without a default that the variant leaves unset is passed off
+    (0 for compute_inter, False otherwise); an older Kernels gets exactly the call it got before."""
+    calls = []
+
+    class Decode:  # the decode modes' Kernels (TokenSpeed ed1e16acc): every parameter positional, no default
+        def Kernels(self, external, m64, w8, reduce_routes, fuse_stage2, split_hot_experts, pipelined_dispatch,
+                    compute_inter):
+            calls.append(("decode", external, m64, w8, reduce_routes, fuse_stage2, split_hot_experts,
+                          pipelined_dispatch, compute_inter))
+            return "s1", "s2", "comb"
+
+    class Old:  # an older Kernels with an optional keyword
+        def Kernels(self, external, m64, w8, reduce_routes, n128=False):
+            calls.append(("old", external, m64, w8, reduce_routes, n128))
+            return "s1", "s2", "comb"
+
+    kernels, args = pcc.petit_kernels(Decode(), (True, True, True, True), {"pipelined_dispatch": True})
+    assert kernels == ("s1", "s2", "comb")
+    assert calls[-1] == ("decode", True, True, True, True, False, False, True, 0)
+    assert args == {"external": True, "m64": True, "w8": True, "reduce_routes": True, "pipelined_dispatch": True,
+                    "fuse_stage2": False, "split_hot_experts": False, "compute_inter": 0}
+    assert isinstance(args["compute_inter"], int) and args["compute_inter"] is not False
+    _, args = pcc.petit_kernels(Old(), (True, False, False, True), {})
+    assert calls[-1] == ("old", True, False, False, True, False) and args == {
+        "external": True, "m64": False, "w8": False, "reduce_routes": True}
+
+
+def test_petit_named_constexprs_by_the_jits_argument_names():
+    """PETIT_NAMED_CONSTEXPR_RULE: a jit with SOLUTION_ID (#5023 on) takes its upper-case arguments by name, from the
+    solution, the tree's source_key and the Kernels arguments; a jit without it gets None (the configuration object
+    stays its last argument, and neither callable is called); an upper-case argument no Kernels argument names is
+    refused."""
+    jit = types.SimpleNamespace(__name__="MegaMoEStage1", arg_names=[
+        "w13", "num_tokens", "live_rows", "SOLUTION_ID", "SOURCES", "EXTERNAL", "M64", "W8", "SPLIT_HOT_EXPERTS",
+        "PIPELINED_DISPATCH", "COMPUTE_INTER"])
+    args = {"external": True, "m64": True, "w8": False, "reduce_routes": True, "split_hot_experts": False,
+            "pipelined_dispatch": True, "compute_inter": 2304}
+    assert pcc.petit_named_constexprs(jit, lambda: "SOL", lambda: "SRC", args) == {
+        "SOLUTION_ID": "SOL", "SOURCES": "SRC", "EXTERNAL": True, "M64": True, "W8": False,
+        "SPLIT_HOT_EXPERTS": False, "PIPELINED_DISPATCH": True, "COMPUTE_INTER": 2304}
+
+    def never():
+        raise AssertionError("called for a jit from before #5023")
+    old = types.SimpleNamespace(arg_names=["w13", "num_tokens", "Kernel"])
+    assert pcc.petit_named_constexprs(old, never, never, args) is None
+    odd = types.SimpleNamespace(__name__="MegaMoEStage2", arg_names=["SOLUTION_ID", "SOURCES", "NEW_MODE"])
+    with pytest.raises(SystemExit, match="NEW_MODE"):
+        pcc.petit_named_constexprs(odd, lambda: "SOL", lambda: "SRC", args)
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its "
+                    "per-stage Petit kernels")
+@pytest.mark.parametrize("argv", [["--kernel", "stage1"], ["--kernel", "stage1", "--stage1-tile", "m64w8"],
+                                  ["--kernel", "stage2"], ["--kernel", "combine"]])
+def test_petit_stages_compile_on_the_tree_given(tmp_path, argv):
+    """The per-stage Petit kernels at --ep 8 on the tree COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run,
+    on a tree before #5023 (the configuration object) and from it on (PETIT_NAMED_CONSTEXPR_RULE: the named
+    constexprs, listed on the info line, and the stages' LDS request as Invoke passes it, which the listing then
+    reserves); before this rule TokenSpeed 5bee7b92 and later failed with "missing ... 'SOURCES', 'EXTERNAL', 'M64',
+    and 'W8'" and the decode-modes branch with "Kernels() missing ... 'fuse_stage2'"."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), "--ep", "8", *argv, "--asm-out", str(tmp_path / "k.s")],
+                          env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "TRITON_CACHE_DIR": str(tmp_path / "tc")},
+                          capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr[-2000:]
+    listing = (tmp_path / "k.s").read_text()
+    stage = {"stage1": "MegaMoEStage1", "stage2": "MegaMoEStage2", "combine": "MegaMoECombine"}[argv[1]]
+    assert stage in listing
+    info = dict(kv.split("=", 1) for kv in done.stdout.split() if "=" in kv)
+    kernel_py = tree / ("tokenspeed-kernel/python/tokenspeed_kernel/thirdparty/gluon_petit/lib/moe/rocm/mega_moe/"
+                        "mega_moe_two_stage_kernel.py")
+    named = "SOLUTION_ID: l.constexpr" in kernel_py.read_text()  # #5023 on (1c3bf6495)
+    assert ("constexprs" in info) == named, done.stdout
+    if named:
+        assert info["constexprs"].startswith("SOLUTION_ID="), done.stdout
+        if argv[1] == "combine":
+            assert "lds" not in info and "REDUCE_ROUTES=True" in info["constexprs"]
+        else:
+            assert info["lds"] == pcc._asm_field(listing, ".amdhsa_group_segment_fixed_size"), done.stdout
+            assert "EXTERNAL=True" in info["constexprs"]
+        if argv[1] == "stage1":
+            tile = "M64=True,W8=True" if "m64w8" in argv else "M64=False,W8=False"
+            assert tile in info["constexprs"]
 
 
 @pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its MXFP8 "
