@@ -58,6 +58,8 @@ resources and instruction mix per source region.
                            --rows R [--ep 4|8] [--capacity N] [--input-bf16] [--asm-dir DIR]   (petit_launch only:
                                                 the call of R rows a rank; --input-bf16 the BF16 rows Stage1
                                                 quantizes itself; --asm-dir: every launch's listing, DIR/<launch>.s)
+                           [--force-decode-mode MODE=ROWS ...]   (petit_launch only: the tree's kDecodeModesForced
+                                                hook, DECODE_MODES_FORCED_RULE)
                            [--rows R] [--consumer attention|ffn]   (the mhc_* kernels only)
                            [--rows R] [--width W] [--index-topk K] [--index-candidates] [--index-no-limits]
                            [--index-path auto|radix|two-pass]   (dsv41_index_select only; --rows: dsv41_index_qpack too)
@@ -155,7 +157,11 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                none) and its listing's .amdhsa_group_segment_fixed_size (group_segment=), and
                                launch_compile_s= each launch's warmup seconds (a Triton cache hit compiles
                                nothing); the listing written to --asm-out is the first launch's; --asm-dir DIR
-                               writes every launch's listing as DIR/<launch name>.s (PETIT_LAUNCH_LISTING_RULE)
+                               writes every launch's listing as DIR/<launch name>.s (PETIT_LAUNCH_LISTING_RULE);
+                               --force-decode-mode MODE=ROWS (repeatable) sets the tree's kDecodeModesForced[MODE]
+                               before the launch objects are built (a tree without the hook refused: force
+                               TOKENSPEED_PETIT_<MODE>=N there) and adds forced_decode_modes=MODE=ROWS;... to the
+                               info line (DECODE_MODES_FORCED_RULE)
   a4w4_ep_finalize             not Petit: the A4W4 EP registration's ep_route_finalize kernel
                                (TOKENSPEED_A4W4_EP_FUSED_FINALIZE) at the DeepSeek V4.1 target shape, top-6, or
                                with --profile dsv41_flash_dspark the draft's top-3
@@ -392,6 +398,64 @@ PETIT_LAUNCH_LISTING_RULE = ("petit_launch --asm-dir DIR: each launch Invoke mak
                              "(MegaMoEStage1.s, MegaMoEStage2.s, MegaMoECombine.s, ...); a name the call launches again "
                              "is numbered from its second launch on (<name>-2.s), so compare-dirs pairs two calls' "
                              "launches by name and order")
+# Gluon Petit's decode-mode forcing hook (DECODE_MODES_FORCED_RULE), shared with ../petit-layer/petit_layer.py.
+DECODE_MODES_FORCED = "kDecodeModesForced"
+DECODE_MODES_FORCEABLE = ("fused_stage2", "logical_inter", "pipelined_dispatch", "split_hot_experts")
+DECODE_MODES_FORCED_RULE = (
+    "--force-decode-mode MODE=ROWS (repeatable) sets kDecodeModesForced[MODE] = ROWS on the module that defines "
+    "MegaMoESolutionAdapter (Gluon Petit's lib/moe/rocm/mega_moe.py) in each process before Petit's first call and "
+    "its warm-up: MODE (fused_stage2, logical_inter, pipelined_dispatch, split_hot_experts) on for calls of 1..ROWS "
+    "rows a rank, 0 off; a mode not given is left to the tree's own data. A tree without the attribute (TokenSpeed "
+    "ed1e16ac and earlier) is refused: there a mode is forced by TOKENSPEED_PETIT_<MODE>=N in the environment. The "
+    "forced set is recorded as 'MODE=ROWS;...' (sorted by mode, '' when none)")
+
+
+def parse_forced_decode_modes(words) -> dict:
+    """--force-decode-mode words (MODE=ROWS) as {MODE: ROWS} (DECODE_MODES_FORCED_RULE); ValueError for a word not
+    MODE=ROWS, a MODE outside DECODE_MODES_FORCEABLE or given twice, or ROWS not a non-negative integer."""
+    forced = {}
+    for word in words or ():
+        mode, sep, rows = str(word).partition("=")
+        if not sep:
+            raise ValueError(f"--force-decode-mode {word!r}: expected MODE=ROWS")
+        if mode not in DECODE_MODES_FORCEABLE:
+            raise ValueError(f"--force-decode-mode {word!r}: MODE is one of {', '.join(DECODE_MODES_FORCEABLE)}")
+        if mode in forced:
+            raise ValueError(f"--force-decode-mode {word!r}: {mode} given twice")
+        if not re.fullmatch(r"[0-9]+", rows):
+            raise ValueError(f"--force-decode-mode {word!r}: ROWS must be a non-negative integer (0: off)")
+        forced[mode] = int(rows)
+    return forced
+
+
+def forced_decode_modes_label(forced) -> str:
+    """The forced set as recorded: 'MODE=ROWS;...' sorted by mode, '' when none (DECODE_MODES_FORCED_RULE)."""
+    return ";".join(f"{mode}={rows}" for mode, rows in sorted((forced or {}).items()))
+
+
+def force_decode_modes(mod, forced: dict, tree="") -> dict:
+    """Set ``forced`` ({MODE: ROWS}) on ``mod.kDecodeModesForced`` (``mod``: the module that defines
+    MegaMoESolutionAdapter) and return the dict's earlier contents (for restore_decode_modes); nothing for an empty
+    ``forced``. A tree whose module has no hook exits, naming ``tree`` (DECODE_MODES_FORCED_RULE)."""
+    if not forced:
+        return {}
+    hook = getattr(mod, DECODE_MODES_FORCED, None)
+    if not isinstance(hook, dict):
+        where = getattr(mod, "__file__", None) or getattr(mod, "__name__", "the Petit module")
+        raise SystemExit(f"--force-decode-mode: {tree or 'this TokenSpeed tree'} has no {DECODE_MODES_FORCED} in "
+                         f"{where} (a tree before the forcing hook); force its decode modes with "
+                         f"TOKENSPEED_PETIT_<MODE>=N in the environment there")
+    before = dict(hook)
+    hook.update(forced)
+    return before
+
+
+def restore_decode_modes(mod, before: dict, forced: dict) -> None:
+    """Undo force_decode_modes(mod, forced): the hook holds ``before`` again."""
+    if forced:
+        hook = getattr(mod, DECODE_MODES_FORCED)
+        hook.clear()
+        hook.update(before)
 # A Petit variant's keyword to MegaMoESolutionAdapter.Kernels (each is TokenSpeed's switch of that kernel: the
 # header's KERNEL list); the plain stage1, stage2 and combine take none
 PETIT_VARIANTS = {"stage1_n128": {"n128": True}, "stage1_bf16": {"input_bf16": True},
@@ -816,9 +880,18 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         raise SystemExit(f"{ts_src} has no {profile} profile ({PROFILES[profile]} in the owner test)")
     prof = getattr(t, PROFILES[profile])
     require_megamoe_config(t)
-    config = megamoe_config(t, pk, prof, ep, capacity)
     if kernel == "petit_launch":
-        return _compile_petit_launch(mod, config, ep, capacity, **(petit_launch or {}))
+        launch = dict(petit_launch or {})
+        forced = launch.pop("forced_decode_modes", None) or {}
+        before = force_decode_modes(mod, forced, ts_src)  # before the config and the launch objects are built
+        try:
+            asm, info = _compile_petit_launch(mod, megamoe_config(t, pk, prof, ep, capacity), ep, capacity, **launch)
+        finally:
+            restore_decode_modes(mod, before, forced)
+        if forced:
+            info["forced_decode_modes"] = forced_decode_modes_label(forced)
+        return asm, info
+    config = megamoe_config(t, pk, prof, ep, capacity)
     adapter = mod._MegaMoESolution(config._solution_id_for_tokens(1))
     hidden = adapter.Config.kHiddenSize
     u8 = lambda n: torch.empty(n, dtype=torch.uint8)  # noqa: E731
@@ -2358,6 +2431,11 @@ def main(argv=None) -> int:
                    help="dsv41_selected: query rows (default 768); dsv41_dense_prefill: query tokens (default 2560); "
                         "the mhc_* kernels: decode rows (default 450; mhc_seam at most 1024); router_splitk_gemm: "
                         "the gate's rows (default 470); petit_launch: the call's rows a rank (required)")
+    c.add_argument("--force-decode-mode", action="append", default=None, metavar="MODE=ROWS",
+                   help="petit_launch: force Gluon Petit's decode mode MODE on for calls of 1..ROWS rows a rank (0 "
+                        "off) through the tree's kDecodeModesForced hook, set before the launch objects are built "
+                        "(repeatable; DECODE_MODES_FORCED_RULE); a tree without the hook is refused (force "
+                        "TOKENSPEED_PETIT_<MODE>=N there)")
     c.add_argument("--input-bf16", action="store_true",
                    help="petit_launch: the call hands Stage1 BF16 rows to quantize (MegaMoEParams.input_bf16, "
                         "TOKENSPEED_PETIT_FUSED_QUANT's calls)")
@@ -2558,6 +2636,12 @@ def main(argv=None) -> int:
         ap.error(f"--asm-dir applies to --kernel petit_launch only, not {a.kernel}")
     if a.input_bf16 and a.kernel != "petit_launch":
         ap.error(f"--input-bf16 applies to --kernel petit_launch only, not {a.kernel}")
+    if a.force_decode_mode is not None and a.kernel != "petit_launch":
+        ap.error(f"--force-decode-mode applies to --kernel petit_launch only, not {a.kernel}")
+    try:
+        forced = parse_forced_decode_modes(a.force_decode_mode)
+    except ValueError as error:
+        ap.error(str(error))
     index_only = (a.index_topk is not None or a.index_candidates or a.index_no_limits or a.index_path is not None)
     if a.kernel != "dsv41_index_select" and index_only:
         ap.error(f"--index-topk, --index-candidates, --index-no-limits and --index-path apply to --kernel "
@@ -2660,7 +2744,8 @@ def main(argv=None) -> int:
                                **({"mhc": mhc} if mhc is not None else {}),
                                **({"router": router} if router is not None else {}),
                                **({"index_select": index_select} if index_select is not None else {}),
-                               **({"petit_launch": {"rows": a.rows, "input_bf16": a.input_bf16}}
+                               **({"petit_launch": {"rows": a.rows, "input_bf16": a.input_bf16,
+                                                    **({"forced_decode_modes": forced} if forced else {})}}
                                   if a.kernel == "petit_launch" else {}),
                                **({"b_preshuffled": True} if a.b_preshuffled else {}),
                                **({"shuffled_scales": True} if a.shuffled_scales else {}),

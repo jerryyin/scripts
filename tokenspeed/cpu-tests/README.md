@@ -360,6 +360,17 @@ written to `--asm-out` is the first launch's; `--asm-dir DIR` writes every launc
 (a name launched again numbered from its second launch, `<name>-2.s`: `PETIT_LAUNCH_LISTING_RULE`), so `compare-dirs`
 pairs two calls' launches by name (tests `test_petit_launch_needs_rows_and_takes_input_bf16_alone`,
 `test_petit_launch_asm_dir_writes_every_launch`, `test_petit_launch_compiles_every_stage_with_its_lds`).
+`--force-decode-mode MODE=ROWS` (repeatable, `petit_launch` only) forces a decode mode through the tree's
+`kDecodeModesForced` hook instead of a `TOKENSPEED_PETIT_*` variable (`DECODE_MODES_FORCED_RULE`): `kDecodeModesForced[MODE]
+= ROWS` on the module that defines `MegaMoESolutionAdapter`, set before the config and the launch objects are built
+and restored after; MODE is `fused_stage2`, `logical_inter`, `pipelined_dispatch` or `split_hot_experts`, on for calls
+of 1..ROWS rows a rank, `0` off, a mode not given left to the tree; ROWS a non-negative integer, each mode once. A tree
+without the hook (TokenSpeed ed1e16ac and earlier) is refused, naming the tree: force `TOKENSPEED_PETIT_<MODE>=N` in
+the environment there. The info line ends with `forced_decode_modes=MODE=ROWS;...` (sorted by mode) when a mode is
+forced, and is unchanged otherwise. The parse, label and setter are shared with `../petit-layer/petit_layer.py
+--force-decode-mode` (tests `test_force_decode_mode_parses_mode_rows_words`,
+`test_force_decode_mode_applies_to_petit_launch_only`, `test_petit_launch_forces_decode_modes_through_the_trees_hook`,
+`test_petit_launch_refuses_to_force_on_a_tree_without_the_hook`).
 `compile_check.py compare A.s B.s` is generic: it compares the
 instruction lines of any two AMDGCN listings (no directives, labels, comments or debug lines), e.g.
 to show a switch-off kernel is unchanged between two trees, and exits 1 when they differ. Listings that differ
