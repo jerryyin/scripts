@@ -36,7 +36,10 @@ list of objects is one row (ONE_ROW_RULE), such as vllm/amd-kernels/amd_kernels_
              --spread NAME=A/B,C/D appends a column NAME, the largest |r - 1| over those --ratio columns (e.g. each
              configuration's second run against its first), and marks every other ratio and --ratio-of cell
              'even' when |r - 1| <= 2 x NAME, else 'apart' (EVEN_RULE: a difference within twice the run-to-run
-             spread is not told apart from none)
+             spread is not told apart from none). A --ratio-of may name an earlier --ratio-of (e.g. a carry-over
+             factor's second run over its first). --even-by NAME=S (repeatable) judges the --ratio or --ratio-of
+             column NAME by its own spread instead: 'even' when |NAME - 1| <= 2 x |S - 1|, S another such column
+             (e.g. NAME's second run over its first; OWN_EVEN_RULE), overriding --spread's mark of NAME
 
   pivot      lay out compare --format json output as grids (pivot_tables): each row's key gives a (group, row,
              column) cell, the key's three fields or --split REGEX's three groups on the key's fields joined by
@@ -406,6 +409,24 @@ EVEN_RULE = ("a ratio r is 'even' when |r - 1| <= 2 x the spread (the largest |s
              "its row, e.g. each configuration's second run against its first), else 'apart'")
 
 
+OWN_EVEN_RULE = ("--even-by NAME=S: the ratio NAME is 'even' when |NAME - 1| <= 2 x |S - 1|, S its own spread (e.g. "
+                 "NAME's second run over its first), else 'apart'")
+
+
+def even_by_marks(ratios: dict[str, dict | None], even_by: dict[str, str]) -> None:
+    """--even-by: each named ratio present with its spread column gets "even" (OWN_EVEN_RULE) and "own_spread"
+    (|S - 1|) in place, overriding --spread's mark; a ratio whose spread column is missing loses any mark."""
+    for name, by in even_by.items():
+        c, s = ratios.get(name), ratios.get(by)
+        if not c:
+            continue
+        if not s:
+            c.pop("even", None)
+            continue
+        c["own_spread"] = abs(s["ratio"] - 1)
+        c["even"] = abs(c["ratio"] - 1) <= 2 * c["own_spread"]
+
+
 def spread_marks(ratios: dict[str, dict | None], names: list[str]) -> float | None:
     """--spread: the largest |r - 1| over the ratios named (None when none is present); every other present ratio
     gets "even" (EVEN_RULE) in place."""
@@ -423,10 +444,12 @@ def compare_tables(tables: dict[str, dict[tuple, dict]], metric: str, ratios: li
                    scales: dict[str, float] | None = None,
                    groups: dict[str, list[str]] | None = None,
                    ratios_of: dict[str, tuple[str, str]] | None = None,
-                   spread: tuple[str, list[str]] | None = None) -> list[dict]:
+                   spread: tuple[str, list[str]] | None = None,
+                   even_by: dict[str, str] | None = None) -> list[dict]:
     """Rows of values and ratios per key; groups ({name: ["A/B", ...]}) adds rec["consensus"][name]; ratios_of
-    ({name: ("A/B", "C/D")}) adds rec["ratios"][name] = ratio_of(...); spread ((name, ["A/B", ...])) adds
-    rec["spread"] = {name: value} and each other ratio's "even" (spread_marks)."""
+    ({name: ("A/B", "C/D")}, in order: a later one may name an earlier) adds rec["ratios"][name] = ratio_of(...);
+    spread ((name, ["A/B", ...])) adds rec["spread"] = {name: value} and each other ratio's "even" (spread_marks);
+    even_by ({name: spread column}) re-marks those ratios by their own spread (even_by_marks)."""
     scales = scales or {}
     keys = sorted({k for t in tables.values() for k in t},
                   key=lambda t: tuple((0, x) if isinstance(x, (int, float)) else (1, str(x)) for x in t))
@@ -444,6 +467,8 @@ def compare_tables(tables: dict[str, dict[tuple, dict]], metric: str, ratios: li
             rec["ratios"][name] = ratio_of(r1, r2) if r1 and r2 else None
         if spread:
             rec["spread"] = {spread[0]: spread_marks(rec["ratios"], spread[1])}
+        if even_by:
+            even_by_marks(rec["ratios"], even_by)
         if groups:
             rec["consensus"] = {name: consensus([rec["ratios"][q] for q in names]) for name, names in groups.items()}
         out.append(rec)
@@ -965,6 +990,10 @@ def main(argv: list[str] | None = None) -> int:
                         "[lo1/hi2, hi1/lo2] and 'higher'/'lower' only when they exclude 1 (repeatable)")
     c.add_argument("--spread", help="NAME=A/B,C/D: append column NAME, the largest |r - 1| over those --ratio "
                                     "columns, and mark every other ratio 'even' within 2 x NAME, else 'apart'")
+    c.add_argument("--even-by", action="append", default=[],
+                   help="NAME=S: mark the --ratio/--ratio-of column NAME 'even' when |NAME - 1| <= 2 x |S - 1|, S "
+                        "another such column (its own spread, e.g. its second run over its first), else 'apart', "
+                        "overriding --spread (repeatable)")
     c.add_argument("--format", choices=["md", "json"], default="md")
     a = ap.parse_args(argv)
     if a.cmd == "pivot":
@@ -1071,9 +1100,9 @@ def main(argv: list[str] | None = None) -> int:
             ap.error(f"--ratio-of {spec!r}: expected NAME=A/B:C/D")
         if name in ratios_of or name in ratio_names or name in groups:
             ap.error(f"--ratio-of {spec!r}: column {name!r} already exists")
-        unknown = [q for q in (q1, q2) if q not in ratio_names]
+        unknown = [q for q in (q1, q2) if q not in ratio_names and q not in ratios_of]
         if unknown:
-            ap.error(f"--ratio-of {spec!r}: {unknown[0]!r} is not a --ratio")
+            ap.error(f"--ratio-of {spec!r}: {unknown[0]!r} is not a --ratio or an earlier --ratio-of")
         ratios_of[name] = (q1, q2)
     spread = None
     if a.spread:
@@ -1087,6 +1116,17 @@ def main(argv: list[str] | None = None) -> int:
         if unknown:
             ap.error(f"--spread {a.spread!r}: {unknown[0]!r} is not a --ratio")
         spread = (name, listed)
+    even_by: dict[str, str] = {}
+    for spec in a.even_by:
+        name, sep, by = spec.partition("=")
+        if not sep or not name or not by or name == by:
+            ap.error(f"--even-by {spec!r}: expected NAME=S, two different columns")
+        if name in even_by:
+            ap.error(f"--even-by {spec!r}: {name!r} given twice")
+        unknown = [q for q in (name, by) if q not in ratio_names and q not in ratios_of]
+        if unknown:
+            ap.error(f"--even-by {spec!r}: {unknown[0]!r} is not a --ratio or --ratio-of")
+        even_by[name] = by
     results: dict[str, tuple[list[str], list[dict]]] = {}
     for metric in a.metric:
         # Tables are loaded per metric: pooling ("+" or --pool) writes only that metric's columns.
@@ -1103,7 +1143,8 @@ def main(argv: list[str] | None = None) -> int:
         for a_, b_ in ratios:
             if a_ not in tables or b_ not in tables:
                 ap.error(f"--ratio {a_}/{b_}: unknown label")
-        results[metric] = (list(tables), compare_tables(tables, metric, ratios, scales, groups, ratios_of, spread))
+        results[metric] = (list(tables),
+                           compare_tables(tables, metric, ratios, scales, groups, ratios_of, spread, even_by))
     write_compare(results, key, ratio_names + list(ratios_of), a.format, a.digits, a.ratio_digits, a.bounds,
                   sys.stdout, list(groups), spread[0] if spread else None)
     return 0

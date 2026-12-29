@@ -677,6 +677,43 @@ def test_bound_refuses_unknown_groups_and_bad_checks() -> None:
         rc.parse_bounds(["x:a<=b*1", "x:c<=d*1"])
 
 
+def test_even_by_judges_a_ratio_by_its_own_spread_and_ratio_of_chains() -> None:
+    """--even-by NAME=S: NAME 'even' when |NAME - 1| <= 2 x |S - 1| (OWN_EVEN_RULE), over --spread's mark; S here is
+    a --ratio-of of the two runs' ratios, and a --ratio-of may name an earlier --ratio-of."""
+    a1 = write("ea1.csv", "k,v\nx,10\nx,10\nx,10\ny,10\ny,10\ny,10\n")
+    a2 = write("ea2.csv", "k,v\nx,10\nx,10\nx,10\ny,10\ny,10\ny,10\n")
+    b1 = write("eb1.csv", "k,v\nx,9.0\nx,9.0\nx,9.0\ny,9.9\ny,9.9\ny,9.9\n")
+    b2 = write("eb2.csv", "k,v\nx,9.1\nx,9.1\nx,9.1\ny,9.0\ny,9.0\ny,9.0\n")
+    argv = ["compare", "--key", "k", "--metric", "v", "--pool", "--table", f"A1={a1}", "--table", f"A2={a2}",
+            "--table", f"B1={b1}", "--table", f"B2={b2}", "--table", f"A={a1}+{a2}", "--table", f"B={b1}+{b2}",
+            "--ratio", "A2/A1", "--ratio", "B1/A1", "--ratio", "B2/A2", "--ratio", "B/A",
+            "--ratio-of", "own=B2/A2:B1/A1", "--ratio-of", "chain=own:B/A", "--spread", "spread=A2/A1",
+            "--even-by", "B/A=own", "--ratio-digits", "3"]
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert rc.main(argv + ["--format", "json"]) == 0
+    x, y = json.loads(buf.getvalue())
+    assert abs(x["ratios"]["own"]["ratio"] - 9.1 / 9.0) < 1e-12 and abs(y["ratios"]["own"]["ratio"] - 9.0 / 9.9) < 1e-12
+    assert abs(x["ratios"]["B/A"]["ratio"] - 0.905) < 1e-12 and abs(y["ratios"]["B/A"]["ratio"] - 0.945) < 1e-12
+    # x: |0.905 - 1| = 0.095 > 2 x 0.0111 apart; y: 0.055 <= 2 x 0.0909 even, though --spread (0) alone says apart
+    assert x["ratios"]["B/A"]["even"] is False and y["ratios"]["B/A"]["even"] is True
+    assert abs(y["ratios"]["B/A"]["own_spread"] - (1 - 9.0 / 9.9)) < 1e-12
+    assert y["ratios"]["B1/A1"]["even"] is False  # the others keep --spread's mark
+    assert abs(x["ratios"]["chain"]["ratio"] - (9.1 / 9.0) / 0.905) < 1e-12
+    buf = io.StringIO()
+    with redirect_stdout(buf):
+        assert rc.main(argv) == 0
+    lines = buf.getvalue().splitlines()
+    assert lines[3].split(" | ")[10] == "0.945 lower even", lines[3]
+    for bad in (["--even-by", "B/A=X/Y"], ["--even-by", "B/A=B/A"], ["--even-by", "B/A"],
+                ["--even-by", "B/A=own", "--even-by", "B/A=chain"], ["--ratio-of", "c=nope:B/A"]):
+        try:
+            rc.main(argv + bad)
+        except SystemExit:
+            continue
+        raise AssertionError(bad)
+
+
 def test_ratio_of_and_spread_mark_even_and_apart() -> None:
     """--ratio-of: (A/B)/(C/D) with quotient bounds; --spread: the largest |r - 1| of the listed ratios, and every
     other ratio 'even' within twice it (EVEN_RULE), else 'apart'."""
