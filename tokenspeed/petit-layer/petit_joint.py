@@ -1,4 +1,4 @@
-"""Checkpoint-backed joint EXPERIMENT mode of petit_layer.py. No serving defaults."""
+"""Checkpoint-backed joint and residual EXPERIMENT mode of petit_layer.py. No serving defaults."""
 
 import argparse
 import hashlib
@@ -8,7 +8,7 @@ import math
 import os
 import re
 import time
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
@@ -47,18 +47,27 @@ FIXED = dict(policy="local", capacity=32768, ranks=8, seed=0, warmup=10, iters=5
              switches={"TOKENSPEED_PETIT_SHARE_INPUT": "0"}, inputs=INPUTS)
 
 
+RESIDUAL = "EXPERIMENT residual"
+PAIR = ("off", "reader")
+# Before Engram, the CED split, after its source, and before final norm.
+STOPS = (0, 13, 19, 20, 39)
+RESIDUAL_FIELDS = (*FIELDS, "mixes", "quantized", "qkv")
+RESIDUAL_SETTINGS = dict(FIXED, stops=list(STOPS), arms=list(PAIR), ends=["boundary", "next"],
+                         delay_rank=3, delay_ms=50)
+
+
 def require(ok, message):
     if not ok:
         raise ValueError(f"EXPERIMENT {message}")
 
 
-def cases(pl, kind):
+def cases(pl, kind, *, residual=False):
     for moved in (False, True):
         if kind == "decode":
             for requests in DECODE:
                 live = [6 * b for b in requests]
                 n = max(live)
-                if not moved or n == 468:
+                if residual or not moved or n == 468:
                     yield dict(case=str(n), moved=moved, rows=[n] * 8, counts=[n] * 8,
                                live=live, layers=list(range(40)))
         else:
@@ -69,13 +78,15 @@ def cases(pl, kind):
                            layers=[29 if rows != counts else 9])
 
 
-def schedule(kind, phase, index):
+def schedule(kind, phase, index, *, residual=False):
     if phase == "check":
         return
     for rep in range(FIXED["reps"][kind]):
-        offset = (index + rep) % 4
-        arms = ARMS[kind]
-        ends = ("post", "next") if offset % 2 == 0 else ("next", "post")
+        arms = PAIR if residual else ARMS[kind]
+        offset = (index + rep) % len(arms)
+        ends = ("boundary" if residual else "post", "next")
+        if (index + rep) % 2:
+            ends = ends[::-1]
         for end in (("diagnostic",) if phase == "diagnostic" else ends):
             for arm in arms[offset:] + arms[:offset]:
                 yield rep, end, arm
@@ -106,6 +117,25 @@ def expected(kind, arm, n, maximum):
     return dict(mode=mode, route=route, i8=n >= 4096, capable=maximum >= 4096,
                 launches=grids + dense if serial else dense + grids,
                 shared=("main" if serial else "aux") if n else "idle")
+
+
+def residual_launch(kind, arm, case, rank):
+    n = case["rows"][rank]
+    maximum = max(case["counts"])
+    launch = expected(kind, ARMS[kind][0], n, maximum)
+    eligible = (n in range(432, 499, 6) if kind == "decode" else
+                26934 <= n <= 32768 and case["rows"] == case["counts"])
+    readers = [i for i in case["layers"] if i not in STOPS and eligible and arm == "reader"]
+    posts = []
+    for i in case["layers"]:
+        if not n:
+            posts.append("idle")
+        elif i in STOPS or 1536 < n < 4096:
+            posts.append("post")
+        else:
+            posts.append("mega" if n <= 768 else "shifted")
+    return dict(launch, mode="reader" if readers else "off", readers=readers, posts=posts,
+                qkv=[i for i in case["layers"] if n and i != 39])
 
 
 def counts(pl, paths):
@@ -169,7 +199,25 @@ def load_expert(get, i, expert, layer, slot):
             dst.copy_(src.view(torch.uint8))
 
 
-def build_layer(pl, mod, rt, ckpt, i, rank, device, stream):
+def load_attention(pl, model, get, index, device):
+    """The following attention's real merged TP1 projection and checkpoint scales."""
+    import torch
+    from tokenspeed.runtime.layers.quantization import Fp8Config
+
+    quant = model.v41_mxfp8_config(Fp8Config.from_config(dict(pl.SHARED_EXPERT_QUANT)))
+    attn = model.DeepseekV41Attention.__new__(model.DeepseekV41Attention)
+    torch.nn.Module.__init__(attn)
+    prefix = f"layers.{index}.attn"
+    with torch.device(device):
+        linear = attn.wq_a_wkv = model._merged(5120, [1280, 512], torch.bfloat16, quant, f"model.{prefix}.wq_a_wkv")
+    for part, name in enumerate(("wq_a", "wkv")):
+        for param, suffix in ((linear.weight, "weight"), (linear.weight_scale_inv, "scale")):
+            param.weight_loader(param, get(f"{prefix}.{name}.{suffix}"), part)
+    linear.quant_method.process_weights_after_loading(linear)
+    return attn
+
+
+def build_layer(pl, mod, rt, ckpt, i, rank, device, stream, *, model=None):
     row, experts = pl.placement_row(ckpt.plan, i, 416)
     require(experts == 384, "wrong logical expert count")
     with ckpt.tensors() as get:
@@ -189,8 +237,18 @@ def build_layer(pl, mod, rt, ckpt, i, rank, device, stream):
         hc = [get(f"layers.{i}.hc_ffn_{key}").to(device) for key in ("fn", "scale", "base")]
         key = f"layers.{i + 1}.attn_norm.weight" if i < 39 else "norm.weight"
         norm = SimpleNamespace(weight=get(key).to(device), variance_epsilon=ckpt.config["rms_norm_eps"])
-        return SimpleNamespace(i=i, moe=moe, placement=placement, row=row, hc=hc, norm=norm,
-                               layer=moe.experts.layer)
+        layer = SimpleNamespace(i=i, moe=moe, placement=placement, row=row, hc=hc, norm=norm,
+                                layer=moe.experts.layer)
+        if model is not None:
+            layer.decoder = mod._residual_decoder(rt, model, moe, rank, i)
+            layer.attn = layer.join = None
+            if i != 39:
+                layer.attn = load_attention(pl, model, get, i + 1, device)
+                fn, scale, base = [get(f"layers.{i + 1}.hc_attn_{k}").to(device) for k in ("fn", "scale", "base")]
+                layer.join = model.prepare_mhc_shifted_weight(fn), scale, base
+                require(layer.join[0] is not None and model._quantize_attention_input(
+                    layer.attn.wq_a_wkv.quant_method, layer.join[0], None), "missing prepared FP8 join")
+        return layer
 
 
 def shifted(row):
@@ -325,6 +383,9 @@ def observe(run, layer, launch, snapshot, mark):
 
     def submit(name):
         def call(fn, grid, args, kw):
+            if "join" in values and "posts" in launch:
+                # The following QKV projection uses the dense owners too.
+                return fn(*args, **kw)
             stream = torch.cuda.current_stream().cuda_stream
             require(len(grid) == 1 and grid[0] > 0, "wrong launch dimensions")
             if name[0].isupper():
@@ -433,7 +494,8 @@ class Progress:
         import torch
         import torch.distributed as dist
         run, layout = self.run, self.layout
-        run.mod._wait_or_hang(torch.cuda.current_stream().record_event(), 180, "EXPERIMENT joint")
+        run.mod._wait_or_hang(torch.cuda.current_stream().record_event(), 180,
+                              RESIDUAL if run.residual else "EXPERIMENT joint")
         calls = len(layers) * repeats
         self.epoch += calls
         self.d += 256 * calls * (launch["route"] == "JointDecode")
@@ -496,25 +558,89 @@ def details(run, layer, values, x, residual, added, mixed, consumed):
     down = values.get("down")
     require(not run.n or down is not None, "missing rounded down projection")
     check_rows(run, layer, slots, routed)
-    exact(run, layer, "ordered sum", routed[:live], ordered_sum(run.mod, wire, run.n >= 4096))
+    ordered = ordered_sum(run.mod, wire, run.n >= 4096)
+    if run.residual:
+        exact(run, layer, "ordered sum bytes", routed[:live].view(torch.uint8), ordered.view(torch.uint8))
+    else:
+        exact(run, layer, "ordered sum", routed[:live], ordered)
     if run.n:
-        exact(run, layer, "BF16 add", added, routed + down)
+        want = routed + down
+        if run.residual:
+            added_bytes, want_bytes = added.view(torch.uint8), want.view(torch.uint8)
+            exact(run, layer, "BF16 add bytes", added_bytes, want_bytes)
+        else:
+            exact(run, layer, "BF16 add", added, want)
     tensors = dict(input=(x, residual, layer.route.ids, layer.route.weights), slots=(slots,), sends=(layer.route.sends,),
                    incoming=received[:2], intermediate=received[2:], wire=(wire,), routed=(routed,),
                    codec=values.get("codec", ()), down=() if down is None else (down,),
                    add=(added,), post=(mixed,), next=(consumed,))
+    if "mixes" in values:
+        tensors.update({key: values[key] for key in ("mixes", "quantized", "qkv")})
     return {key: [v.contiguous().clone() for v in ts] for key, ts in tensors.items()}
 
 
-def step(run, layer, residual, x, consume, mark=None):
+def residual_step(run, layer, residual, x, mixes, project, mark, launch, snapshot, values):
+    result = layer.decoder._forward_ffn(x, None, layer.context, defer_reduce=False, staging=None,
+                                        allow_local_post=layer.i not in STOPS)
+    split = isinstance(result, tuple)
+    a, b = result if split else (result, None)
+    if launch is not None:
+        require(split == (layer.i in launch["readers"]) and split == (b is not None), "wrong local split")
+        if split:
+            require(a is values["routed"] and b is values["down"], "reader replaced local terms")
+    if mark:
+        mark("terms", layer.i)
+    if not run.n:
+        if mark:
+            mark("post", layer.i)
+            mark("next", layer.i)
+        return a, residual, residual[:, 0, :], (), (), ()
+    pre, post, comb = mixes
+    pending = run.model.V41HCPost(a, post, comb, None, b)
+    check = (run.mod._residual_dispatch(launch["posts"][run.case["layers"].index(layer.i)], pending, probe=snapshot)
+             if launch is not None else nullcontext())
+    with check as rounded:
+        mixed, y, next_mixes, quant = run.mod._residual_post(
+            run.model, pending, residual, pre, layer.join, layer.norm, boundary=layer.i in STOPS,
+            final=layer.i == 39, config=run.ckpt.config)
+    if mark:
+        mark("post", layer.i)
+    qkv = ()
+    if quant is not None and project:
+        if launch is None:
+            projected = layer.attn._project_qkv(y, quant)
+        else:
+            linear = layer.attn.wq_a_wkv
+            original = linear.forward
+            used = []
+
+            def checked(codes, **kw):
+                require(codes is quant.codes and kw["block_scale"] is quant.scales, "QKV replaced the FP8 input")
+                used.append(True)
+                return original(codes, **kw)
+
+            with patch.object(linear, "forward", checked):
+                projected = layer.attn._project_qkv(y, quant)
+            require(used == [True] and projected.shape == (run.n, 1792) and projected.dtype == y.dtype,
+                    "wrong QKV projection")
+        qkv = (projected,)
+    if mark:
+        mark("next", layer.i)
+    return rounded if split else a, mixed, y, next_mixes, (() if quant is None else (quant.codes, quant.scales)), qkv
+
+
+def step(run, layer, residual, x, consume, mark=None, launch=None, snapshot=False, values=None):
     if mark:
         mark("begin", layer.i)
+    mixes = None
     if run.n:
         c = run.ckpt.config
-        pre, post, comb = run.model.v41_hc_mixes(residual, *layer.hc, c["rms_norm_eps"], c["hc_eps"],
+        mixes = pre, post, comb = run.model.v41_hc_mixes(residual, *layer.hc, c["rms_norm_eps"], c["hc_eps"],
                                                   c["hc_sinkhorn_iters"])
     if mark:
         mark("experts", layer.i)
+    if run.residual:
+        return residual_step(run, layer, residual, x, mixes, consume, mark, launch, snapshot, values)
     added, _ = layer.moe._forward_normal(
         x, None, run.total, run.maximum, False, None, None, min_num_tokens_per_gpu=run.minimum)
     if mark:
@@ -535,31 +661,43 @@ def chain(run, end, launch=None, mark=None, snapshots=None, reference=None):
     import torch.distributed as dist
     residual, x = run.inputs
     outputs = []
+    reader = getattr(run, "residual", False)
     for layer in run.layers:
         consume = end != "post" or layer is not run.layers[-1]
+        if reader:
+            consume = end == "next"
         if launch is None:
-            added, mixed, following = step(run, layer, residual, x, consume)
+            added, mixed, following, *extra = step(run, layer, residual, x, consume)
         else:
             if snapshots is not None and reference:
                 old = reference[layer.i]["wire"][0]
                 torch.bitwise_not(old, out=run.progress.wire[:len(old), :, :old.size(-1)])
                 dist.barrier()
             with observe(run, layer, launch, snapshots is not None, mark) as values:
-                added, mixed, following = step(run, layer, residual, x, consume, mark)
+                added, mixed, following, *extra = step(run, layer, residual, x, consume, mark, launch,
+                                                        snapshots is not None, values)
+                if reader:
+                    values["mixes"], values["quantized"], values["qkv"] = extra
+                    require(bool(extra[2]) == (consume and layer.i in launch["qkv"]), "missing QKV")
             if snapshots is not None:
                 run.progress.check(launch, [layer], 1)
                 data = details(run, layer, values, x, residual, added, mixed, following)
                 if reference:
-                    for key in FIELDS:
+                    for key in data:
                         check_bytes(run, data[key], reference[layer.i][key], key, layer)
                 else:
                     snapshots[layer.i] = data
                 dist.barrier()
             if run.kind == "decode":
                 outputs.append(values["routed"])
-        outputs.extend((added, mixed))
-        if consume:
-            outputs.append(following)
+                if reader:
+                    outputs.append(values["down"])
+        if reader:
+            outputs.extend((mixed, following, *extra[0], *extra[1], *extra[2]))
+        else:
+            outputs.extend((added, mixed))
+            if consume:
+                outputs.append(following)
         residual, x = mixed, following
     return outputs
 
@@ -572,11 +710,17 @@ def arm_scope(run, arm):
     dist.barrier()
     shared = [layer.moe.shared_experts for layer in run.layers]
     v4 = run.rt.v4
-    scope = (v4.joint_decode_experiment(arm, run.n, shared) if run.kind == "decode" else
-             v4.joint_prompt_experiment(arm, run.workspace.config, run.n, run.minimum, max(run.counts),
-                                        shared, common=False))
-    launch = expected(run.kind, arm, run.n, max(run.counts))
+    if run.residual:
+        launch = residual_launch(run.kind, arm, run.case, run.rank)
+        scope = run.model.petit_residual_experiment() if arm == "reader" else nullcontext()
+    else:
+        scope = (v4.joint_decode_experiment(arm, run.n, shared) if run.kind == "decode" else
+                 v4.joint_prompt_experiment(arm, run.workspace.config, run.n, run.minimum, max(run.counts),
+                                            shared, common=False))
+        launch = expected(run.kind, arm, run.n, max(run.counts))
     with scope as mode, ExitStack() as stack:
+        if run.residual:
+            mode = launch["mode"]
         require(mode == launch["mode"], f"rank={run.rank} requested={arm} selected={mode} "
                 f"expected={launch['mode']} live={run.live} rows={run.n}")
         run.arm, run.mode, run.route = arm, mode, launch["route"]
@@ -594,7 +738,7 @@ def arm_scope(run, arm):
             pair.fill_(1)
 
 
-def capture(run, launch, end, markers=None):
+def capture(run, launch, end, markers=None, *, wire=None):
     import torch
     import torch.distributed as dist
     graph = torch.cuda.CUDAGraph()
@@ -607,9 +751,22 @@ def capture(run, launch, end, markers=None):
     if markers:
         markers.capture_end(graph, bs=run.n)
     for value in outputs:
-        value.fill_(float("nan"))
+        if run.residual:
+            value.view(torch.uint8).fill_(255)
+        else:
+            value.fill_(float("nan"))
+    if wire is not None:
+        actual = run.progress.wire[:len(wire), :, :wire.size(-1)]
+        torch.bitwise_not(wire, out=actual)
+    if run.residual:
+        torch.cuda.synchronize()
+        dist.barrier()
+        if run.rank == RESIDUAL_SETTINGS["delay_rank"]:
+            time.sleep(RESIDUAL_SETTINGS["delay_ms"] / 1000)
     graph.replay()
     run.progress.check(launch, run.layers, 1)
+    if wire is not None:
+        exact(run, run.layers[-1], "replay wire", actual, wire)
     return graph, outputs
 
 
@@ -626,7 +783,9 @@ def check_bytes(run, outputs, want, where, layer=None):
         if run.kind != "decode":
             raise
         for i, (got, ref) in enumerate(zip(outputs, want)):
-            if layer is None:
+            if layer is None and getattr(run, "residual", False):
+                owner, name = run.layers[0], f"chain output {i}"
+            elif layer is None:
                 keys = OUTPUTS["decode"]
                 owner, name = run.layers[i // len(keys)], keys[i % len(keys)]
             else:
@@ -642,30 +801,46 @@ def check_call(run, launch, outputs, repeats, want):
     check_inputs(run)
 
 
+def residual_outputs(reference, *, decode):
+    import torch
+    want = {}
+    for end in ("boundary", "next"):
+        keys = ("routed", "down") if decode else ()
+        keys += ("post", "next", "mixes", "quantized") + (("qkv",) if end == "next" else ())
+        want[end] = [t for s in reference.values() for key in keys for t in s[key]]
+    require(all(torch.isfinite(t.float()).all() for t in want["next"]), "nonfinite residual reference")
+    return want
+
+
 def qualify(run):
     import torch
     reference, graphs, arms = {}, {}, {}
-    for index, arm in enumerate(ARMS[run.kind]):
+    ends = ("boundary", "next") if run.residual else ("post", "next")
+    for index, arm in enumerate(PAIR if run.residual else ARMS[run.kind]):
         with arm_scope(run, arm) as launch:
-            # Only this eager invocation may request the diagnostic rounded down store.
+            # Only this eager invocation requests a diagnostic down or rounded sum store.
             chain(run, "next", launch, snapshots={} if index else reference,
                   reference=reference if index else None)
-            if not index:
+            if not index and run.residual:
+                run.want = residual_outputs(reference, decode=run.kind == "decode")
+            elif not index:
                 outputs = [t for s in reference.values() for key in OUTPUTS[run.kind] for t in s[key]]
                 require(all(t.dtype == torch.bfloat16 and torch.isfinite(t).all() for t in outputs),
                         "nonfinite or non-BF16 reference")
                 run.want = dict(next=outputs, post=outputs[:-1])
             check_inputs(run)
-            for end in ("post", "next"):
+            for end in ends:
                 eager = chain(run, end, launch)
                 check_call(run, launch, eager, 1, run.want[end])
-                graph, replay = capture(run, launch, end)
+                wire = reference[run.layers[-1].i]["wire"][0] if run.residual else None
+                graph, replay = capture(run, launch, end, wire=wire)
                 check_bytes(run, replay, run.want[end], f"joint {arm} {end} replay")
                 check_inputs(run)
                 if run.kind == "decode":
                     graphs[arm, end] = graph, replay
             arms[arm] = dict(eager=launch, capture=launch, exact=True, replay=True, progress=True)
-    hashes = {key: run.pl.output_digest(t for layer in reference.values() for t in layer[key]) for key in FIELDS}
+    hashes = {key: run.pl.output_digest(t for layer in reference.values() for t in layer[key])
+              for key in (RESIDUAL_FIELDS if run.residual else FIELDS)}
     evidence = dict(rank=run.rank, arms=arms, sha256=hashes, sends=[l.route.sends.tolist() for l in run.layers])
     return graphs, run.pl.common_gather(evidence)
 
@@ -741,11 +916,16 @@ def measure(run, graphs, arm, end):
 def run_case(run, layers, data, index, case, baseline):
     import torch
     r = run.rank
+    run.case = case
     run.layers = [layers[i] for i in case["layers"]]
     run.n, run.live, run.counts = case["rows"][r], case["live"][r], case["counts"]
     run.total, run.maximum = sum(run.counts), max(run.counts)
     run.minimum = min(run.counts) if run.counts == case["rows"] else None
     for layer in run.layers:
+        if run.residual:
+            layer.context = run.mod._residual_context(
+                run.model, run.counts, run.n, decode=run.kind == "decode", decoder=layer.i >= 20,
+                mixed=not case["case"].startswith("equal"))
         exclude = None
         if case["case"] == "idle":
             exclude = run.pl.common_excluded("idle", dict(a=layer.row, b=shifted(layer.row)))
@@ -757,11 +937,11 @@ def run_case(run, layers, data, index, case, baseline):
     run.inputs = x[:, None].repeat(1, 4, 1), x
     run.frozen = [v.clone() for v in (*run.inputs, *(t for l in run.layers for t in (l.route.ids, l.route.weights)))]
     graphs, checks = qualify(run)
-    validate_checks(run.pl, run.kind, case, checks)
+    validate_checks(run.pl, run.kind, case, checks, residual=run.residual)
     if baseline is not None:
         require(checks == baseline["checks"], f"{case['case']} precheck drift before measurement")
     blocks = []
-    for rep, end, arm in schedule(run.kind, run.args.phase, index):
+    for rep, end, arm in schedule(run.kind, run.args.phase, index, residual=run.residual):
         blocks.append(dict(rep=rep, end=end, arm=arm, **measure(run, graphs, arm, end)))
     run.want = None
     return dict(**case, checks=checks, blocks=blocks)
@@ -784,6 +964,12 @@ def device_run(pl, args):
     rt = mod._rebalance_runtime()
     module = mod._petit_launch_module()
     providers = (mod, module, model, rt.v4, mod.petit, mm, decode, joint_decode, joint_prompt)
+    residual = args.residual is not None
+    kind = args.residual or args.joint
+    if residual:
+        from tokenspeed_kernel.ops import residual as joins
+        from tokenspeed_kernel_amd.ops.gfx950 import mhc
+        providers += (joins, mhc)
     require(all(Path(inspect.getfile(m)).resolve().is_relative_to(root) for m in providers),
             "wrong TokenSpeed provider")
     require(module.kFusedPromptForced is None and module.kCommonPrompt is False
@@ -791,23 +977,25 @@ def device_run(pl, args):
             "require local defaults and canonical shared weights")
     ckpt = Checkpoint(pl, args.checkpoint, args.placement)
     data = counts(pl, args.counts)
-    record = dict(experiment="EXPERIMENT joint", phase=args.phase, kind=args.joint, settings=FIXED,
+    record = dict(experiment=RESIDUAL if residual else "EXPERIMENT joint", phase=args.phase, kind=kind,
+                  settings=RESIDUAL_SETTINGS if residual else FIXED,
                   toolkit=pl.dist_timing.git_head(pl.HERE), tokenspeed=pl.dist_timing.git_head(root),
                   test=info["sha256"], runtime=pl.dist_timing.runtime_versions(), results=[])
-    baseline = json.loads(Path(args.joint_check).read_text()) if args.joint_check else None
+    check = args.residual_check or args.joint_check
+    baseline = json.loads(Path(check).read_text()) if check else None
     if baseline is not None:
         validate(pl, baseline, "check")
     header(record, args.phase, baseline)
-    run = SimpleNamespace(pl=pl, mod=mod, rt=rt, model=model, ckpt=ckpt, kind=args.joint, args=args,
+    run = SimpleNamespace(pl=pl, mod=mod, rt=rt, model=model, ckpt=ckpt, kind=kind, args=args, residual=residual,
                           rank=rank, device=device, module=module)
     stream = torch.cuda.Stream(device)
     with torch.no_grad():
-        sequence = list(cases(pl, args.joint))
+        sequence = list(cases(pl, kind, residual=residual))
         layers = {}
         for i in sorted({i for case in sequence for i in case["layers"]}):
             if rank == 0:
-                print(f"EXPERIMENT {args.joint} checkpoint layer {i}", flush=True)
-            layers[i] = build_layer(pl, mod, rt, ckpt, i, rank, device, stream)
+                print(f"{record['experiment']} {kind} checkpoint layer {i}", flush=True)
+            layers[i] = build_layer(pl, mod, rt, ckpt, i, rank, device, stream, model=model if residual else None)
         profile = next(iter(layers.values())).layer._moe_backend_state.profile
         run.workspace = mod.petit._get_workspace(device, profile)
         cfg = run.workspace.config
@@ -818,7 +1006,7 @@ def device_run(pl, args):
             if case["moved"] and not sequence[index - 1]["moved"]:
                 move(rt, layers.values(), rank)
             if rank == 0:
-                print(f"EXPERIMENT {args.joint} {args.phase} {case['case']} moved={case['moved']}", flush=True)
+                print(f"{record['experiment']} {kind} {args.phase} {case['case']} moved={case['moved']}", flush=True)
             prior = baseline["results"][index] if baseline else None
             record["results"].append(run_case(run, layers, data, index, case, prior))
         validate(pl, record, args.phase, baseline)
@@ -829,8 +1017,9 @@ def device_run(pl, args):
 
 
 def header(record, phase, baseline):
-    require(record["experiment"] == "EXPERIMENT joint" and record["phase"] == phase and record["kind"] in ARMS
-            and record["settings"] == FIXED and re.fullmatch("[0-9a-f]{64}", record["test"]), "wrong header")
+    settings = RESIDUAL_SETTINGS if record["experiment"] == RESIDUAL else FIXED
+    require(record["experiment"] in (RESIDUAL, "EXPERIMENT joint") and record["phase"] == phase and record["kind"] in ARMS
+            and record["settings"] == settings and re.fullmatch("[0-9a-f]{64}", record["test"]), "wrong header")
     require((phase == "check") == (baseline is None), "missing or unexpected precheck")
     for key in ("tokenspeed", "toolkit"):
         require(record[key]["dirty_paths"] == 0 and re.fullmatch("[0-9a-f]{40}", record[key]["commit"]),
@@ -839,22 +1028,23 @@ def header(record, phase, baseline):
     require(runtime["torch"] and runtime["hip"] and len(runtime["devices"]) == 8
             and all(d.split(":")[0] == "gfx950" for d in runtime["devices"]), "wrong runtime")
     if baseline is not None:
-        for key in ("kind", "toolkit", "tokenspeed", "test", "runtime"):
+        for key in ("experiment", "kind", "toolkit", "tokenspeed", "test", "runtime"):
             require(record[key] == baseline[key], f"precheck {key} drift")
 
 
-def validate_checks(pl, kind, case, checks):
+def validate_checks(pl, kind, case, checks, *, residual=False):
     import struct
     require(len(checks) == 8, "missing rank")
     for rank, check in enumerate(checks):
         n = case["rows"][rank]
-        require(check["rank"] == rank and set(check["arms"]) == set(ARMS[kind]), "missing arm or wrong rank")
+        require(check["rank"] == rank and set(check["arms"]) == set(PAIR if residual else ARMS[kind]), "missing arm or wrong rank")
         for arm, actual in check["arms"].items():
-            launch = expected(kind, arm, n, max(case["counts"]))
+            launch = (residual_launch(kind, arm, case, rank) if residual else
+                      expected(kind, arm, n, max(case["counts"])))
             require(actual["eager"] == actual["capture"] == launch and actual["exact"] is True
                     and actual["progress"] is True and actual["replay"] is True, f"rank {rank} {arm} check failed")
         hashes = check["sha256"]
-        require(set(hashes) == set(FIELDS) and all(re.fullmatch("[0-9a-f]{64}", h) for h in hashes.values()),
+        require(set(hashes) == set(RESIDUAL_FIELDS if residual else FIELDS) and all(re.fullmatch("[0-9a-f]{64}", h) for h in hashes.values()),
                 "missing exact evidence")
         require(len(check["sends"]) == len(case["layers"]) and all(len(row) == 416 for row in check["sends"]),
                 "missing layer sends")
@@ -876,7 +1066,7 @@ def check_marks(record, launch, layers):
         for kernel, _ in launch["launches"]:
             if kernel[0].isupper():
                 main.extend([kernel + ".start", kernel + ".end"])
-        main.extend(["routed", "join", "add", "post", "next"])
+        main.extend(["routed", "join", "terms" if "posts" in launch else "add", "post", "next"])
         paths = [main]
         if launch["shared"] != "idle":
             paths.append(["routed" if launch["shared"] == "main" else "experts",
@@ -894,22 +1084,25 @@ def validate(pl, record, phase, baseline=None):
     header(record, phase, baseline)
     kind = record["kind"]
     originals = {}
-    for index, (case, result) in enumerate(zip(cases(pl, kind), record["results"], strict=True)):
+    residual = record["experiment"] == RESIDUAL
+    sequence = cases(pl, kind, residual=True) if residual else cases(pl, kind)
+    for index, (case, result) in enumerate(zip(sequence, record["results"], strict=True)):
         require(all(result[k] == v for k, v in case.items()), "missing or reordered case")
         checks = result["checks"]
-        validate_checks(pl, kind, case, checks)
+        validate_checks(pl, kind, case, checks, residual=residual)
         if baseline:
             require(checks == baseline["results"][index]["checks"], "checks drifted")
         if case["moved"]:
             changed = False
             for old, new in zip(originals[case["case"]], checks, strict=True):
-                for key in ("input", "wire", "routed", "codec", "down", "add", "post", "next"):
+                keys = ("input", "wire", "routed", "codec", "down", "add", "post", "next")
+                for key in keys + (("mixes", "quantized", "qkv") if residual else ()):
                     require(old["sha256"][key] == new["sha256"][key], f"move changed {key}")
                 changed |= old["sha256"]["slots"] != new["sha256"]["slots"]
             require(changed, "no physical change after move")
         else:
             originals[case["case"]] = checks
-        for block, wanted in zip(result["blocks"], schedule(kind, phase, index), strict=True):
+        for block, wanted in zip(result["blocks"], schedule(kind, phase, index, residual=residual), strict=True):
             require((block["rep"], block["end"], block["arm"]) == wanted, "wrong block order")
             require(block["exact"] is True and block["progress"] is True and len(block["per_rank"]) == 8
                     and 0 < block["start_utc_ns"] < block["end_utc_ns"], "bad block")
@@ -922,16 +1115,17 @@ def validate(pl, record, phase, baseline=None):
                             "bad unmarked timing")
 
 
-def read(pl, paths):
+def read(pl, paths, *, residual=False):
     import statistics
-    require(1 <= len(paths) <= 3, "use --read-joint CHECK [TIMED [DIAGNOSTIC]]")
+    require(1 <= len(paths) <= 3, "expected CHECK [TIMED [DIAGNOSTIC]]")
     records = []
     for phase, path in zip(PHASES, paths):
         record = json.loads(Path(path).read_text())
+        require(record["experiment"] == (RESIDUAL if residual else "EXPERIMENT joint"), "wrong experiment")
         validate(pl, record, phase, records[0] if records else None)
         records.append(record)
     kind = records[0]["kind"]
-    label = dict(experiment="EXPERIMENT joint", kind=kind)
+    label = dict(experiment=records[0]["experiment"], kind=kind)
     print(json.dumps(dict(**label, phases=list(PHASES[:len(records)]), cases=len(record["results"]), exact=True)))
     compare = pl._range_compare().compare
     for record in records[1:]:
@@ -945,7 +1139,7 @@ def read(pl, paths):
                 stats = pl.dist_timing.reduce_repetition(block["per_rank"])
                 times.setdefault((block["end"], block["arm"]), []).append(stats["max_over_ranks_median_ms"])
             for (end, arm), rows in times.items():
-                base = times[end, ARMS[kind][0]]
+                base = times[end, PAIR[0] if residual else ARMS[kind][0]]
 
                 def summary(values):
                     return statistics.median(values), min(values), max(values)
@@ -959,7 +1153,10 @@ def read(pl, paths):
 
 def parse(argv):
     ap = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
-    ap.add_argument("--joint", choices=ARMS, required=True)
+    group = ap.add_mutually_exclusive_group(required=True)
+    group.add_argument("--joint", choices=ARMS)
+    group.add_argument("--residual", choices=ARMS)
+    ap.add_argument("--residual-check")
     ap.add_argument("--phase", choices=PHASES, required=True)
     ap.add_argument("--joint-check")
     ap.add_argument("--checkpoint", required=True)
@@ -970,14 +1167,16 @@ def parse(argv):
     ap.add_argument("--tokens", choices=["32768"], required=True, help="bench-lease placeholder")
     ap.add_argument("--count-layer", choices=["9"], required=True, help="bench-lease placeholder")
     args = ap.parse_args(argv)
-    if bool(args.joint_check) != (args.phase != "check"):
-        ap.error("--joint-check required exactly for timed and diagnostic phases")
+    check, wrong = ((args.residual_check, args.joint_check) if args.residual else
+                    (args.joint_check, args.residual_check))
+    if wrong is not None or bool(check) != (args.phase != "check"):
+        ap.error("supply the matching experiment check only for timed and diagnostic phases")
     return args
 
 
 def main(pl, argv):
-    if argv[0] == "--read-joint":
-        read(pl, argv[1:])
+    if argv[0] in ("--read-joint", "--read-residual"):
+        read(pl, argv[1:], residual=argv[0] == "--read-residual")
     elif argv[0] == "--joint-export":
         data = counts(pl, argv[1:])
         print(json.dumps(dict(experiment="EXPERIMENT joint", kinds=["decode", "prefill"], counts=data.tolist()),

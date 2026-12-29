@@ -122,6 +122,9 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                launches it for DeepSeek V4.1 Flash's gate (BF16 x [R, 5120] by [384, 5120], FP32
                                partials) at --rows R (default 470) with its row bucket's config or --config
                                BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES[,XCD_SLABS]], where the tree has it
+  mhc_mega, mhc_shifted        Prepared gfx950 join on a 256-CU MI355X, selecting the named first launch.
+                               Append _reader for the local BF16 addend, _probe for its diagnostic store.
+                               A different dispatch is an error. The shifted finish also compiles.
   mhc_post, mhc_mixes_project, mhc_mixes_reduce, mhc_apply_pre, mhc_seam, mhc_post_apply_pre, mhc_fold, mhc_input_norm,
   mhc_fold_streams, mhc_input_norm_reduce, mhc_split_weight
                                not MoE: DeepSeek V4.1's hc=4 mHC seam on gfx950 (tokenspeed_kernel_amd/ops/gfx950/
@@ -370,6 +373,10 @@ MHC_KERNELS = {"mhc_post": "gluon_mhc_post_gfx950", "mhc_mixes_project": "gluon_
                "mhc_fold_streams": "gluon_mhc_post_apply_pre_mixes_streams_gfx950",
                "mhc_input_norm_reduce": "gluon_mhc_input_norm_reduce_gfx950",
                "mhc_split_weight": "gluon_mhc_mixes_split_weight_gfx950"}
+MHC_PREPARED = {key + suffix: name for key, name in (
+    ("mhc_mega", "gluon_mega_mhc_gfx950"), ("mhc_shifted", "gluon_mhc_shifted_post_pre_norm_gfx950"))
+    for suffix in ("", "_reader", "_probe")}
+MHC_KERNELS.update(MHC_PREPARED)
 # the folded seam's launches (launch_gluon_mhc_post_apply_pre_mixes_gfx950, an opt-in TokenSpeed build, not on every
 # tree: refused on a tree without it) and its opt-in forms: kernel -> (the module switch the form's environment
 # variable sets at import, its value, what it is); a form is refused on a tree without its kernel or switch
@@ -1342,12 +1349,35 @@ def _compile_mhc(ts_src: Path, kernel: str, rows: int = 450, consumer: str = "at
     pre, post, comb = f32(rows, 4), f32(rows, 4, 1), f32(rows, 4, 4)
     fn, scale, base = f32(24, 4 * hidden), f32(3), f32(24)
     saved = {n: getattr(mod, n) for n in MHC_KERNELS.values() if hasattr(mod, n)}
+    if kernel in MHC_PREPARED:
+        for name in ("gluon_mhc_shifted_post_pre_norm_finish_gfx950", "gluon_mhc_shifted_finish_decode_gfx950"):
+            saved[name] = getattr(mod, name)
     switch = getattr(mod, form[0]) if form else None
     for n, jit in saved.items():
         setattr(mod, n, _WarmupLaunch(jit, compiled, n))
     t0 = time.time()
     try:
-        if kernel == "mhc_post":
+        if kernel in MHC_PREPARED:
+            from types import SimpleNamespace
+            from unittest.mock import patch
+
+            launcher = mod.launch_gluon_mhc_shifted_post_pre_norm_gfx950
+            extra = {}
+            if kernel.endswith(("_reader", "_probe")):
+                extra["addend"] = torch.empty_like(x)
+            if kernel.endswith("_probe"):
+                target = getattr(mod, MHC_KERNELS[kernel])
+                warmup = target.kernel.warmup
+                target.kernel = SimpleNamespace(warmup=lambda *args, **kw: warmup(
+                    *args, rounded=torch.empty_like(x), **kw))
+            with patch.object(torch.cuda, "get_device_properties", return_value=SimpleNamespace(
+                    multi_processor_count=256)), patch.object(mod, "_mega_mhc_counters",
+                                                             return_value=torch.zeros(1536, dtype=torch.int32)):
+                launcher(x, residual, pre, post.view(rows, 4), comb, bf(4, 24, 4 * hidden), scale, base,
+                         1e-20, 1e-6, 20, weight, 1e-20, quant, **extra)
+            if MHC_KERNELS[kernel] not in compiled:
+                raise SystemExit(f"expected {kernel} at {rows} rows, saw {list(compiled)}")
+        elif kernel == "mhc_post":
             mod.launch_gluon_mhc_post_gfx950(x, residual, post, comb)
         elif kernel in ("mhc_mixes_project", "mhc_mixes_reduce"):
             mod.launch_gluon_mhc_mixes_gfx950(residual, fn, scale, base, 1e-20, 1e-6, 20)

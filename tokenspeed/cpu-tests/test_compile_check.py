@@ -2515,3 +2515,22 @@ def test_mxfp8_decode_compiles_mains_launch(monkeypatch):
     with pytest.raises(SystemExit) as refused:
         pcc._compile_mxfp8_decode(600, 1792, 5120, b_preshuffled=True)
     assert "_choose_preshuffled_config has no config" in str(refused.value)
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a tree with prepared mHC")
+@pytest.mark.parametrize("name,rows", [("mhc_mega", 468), ("mhc_shifted", 32768)])
+def test_mhc_prepared_reader(tmp_path, name, rows):
+    guard = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    grids = []
+    listings = []
+    for suffix in ("", "_reader", "_probe"):
+        key = name + suffix
+        out = tmp_path / f"{key}.s"
+        result = subprocess.run([str(guard), "--", sys.executable, str(HERE / "compile_check.py"), "compile",
+                                 "--ts-src", SELECTED_TREE, "--kernel", key, "--rows", str(rows),
+                                 "--asm-out", str(out)], capture_output=True, text=True, check=True)
+        assert f"name={pcc.MHC_KERNELS[key]} " in result.stdout
+        grids.append(result.stdout.split(" grid=")[1].split()[0])
+        listings.append(pcc.instructions(out.read_text()))
+    assert len(set(grids)) == 1
+    assert listings[0] != listings[1] != listings[2]

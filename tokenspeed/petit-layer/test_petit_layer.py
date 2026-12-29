@@ -2954,31 +2954,31 @@ def test_joint_return_order(petit_cpu):
         j.check_inputs(run)
 
 
-def joint_records(monkeypatch):
+def joint_records(monkeypatch, *, residual=False):
     import petit_joint as j
     import hashlib
     import struct
     case = next(c for c in j.cases(petit_layer, "prompt") if c["case"] == "mix7")
-    monkeypatch.setattr(j, "cases", lambda pl, kind: iter([case]))
+    monkeypatch.setattr(j, "cases", lambda pl, kind, **kw: iter([case]))
     checks = []
     for rank, n in enumerate(case["rows"]):
         sends = [n] * 6 + [0] * 410
-        hashes = dict.fromkeys(j.FIELDS, "2" * 64)
+        hashes = dict.fromkeys(j.RESIDUAL_FIELDS if residual else j.FIELDS, "2" * 64)
         hashes["sends"] = hashlib.sha256(struct.pack("<416i", *sends)).hexdigest()
         arms = {}
-        for arm in j.ARMS["prompt"]:
-            spec = j.expected("prompt", arm, n, 32768)
+        for arm in (j.PAIR if residual else j.ARMS["prompt"]):
+            spec = j.residual_launch("prompt", arm, case, rank) if residual else j.expected("prompt", arm, n, 32768)
             arms[arm] = dict(eager=spec, capture=copy.deepcopy(spec), exact=True, replay=True, progress=True)
         checks.append(dict(rank=rank, sha256=hashes, sends=[sends], arms=arms))
     records = []
     for phase in j.PHASES:
         blocks = []
-        for rep, end, arm in j.schedule("prompt", phase, 0):
+        for rep, end, arm in j.schedule("prompt", phase, 0, residual=residual):
             per_rank = []
             for rank, row in enumerate(checks):
                 if phase == "diagnostic":
                     route = row["arms"][arm]["eager"]["launches"]
-                    points = ["begin", "experts", "routed", "join", "add", "post", "next"]
+                    points = ["begin", "experts", "routed", "join", "terms" if residual else "add", "post", "next"]
                     points += [name + s for name, _ in route if name.startswith(("Stage", "Combine"))
                                for s in (".start", ".end")]
                     points += ["gate.start", "gate.end", "down.start", "down.end", "shared"]
@@ -2989,7 +2989,8 @@ def joint_records(monkeypatch):
             blocks.append(dict(rep=rep, end=end, arm=arm, exact=True, progress=True,
                                start_utc_ns=1, end_utc_ns=2, per_rank=per_rank))
         commit = dict(commit="1" * 40, dirty_paths=0)
-        records.append(dict(experiment="EXPERIMENT joint", kind="prompt", phase=phase, settings=copy.deepcopy(j.FIXED),
+        records.append(dict(experiment=j.RESIDUAL if residual else "EXPERIMENT joint", kind="prompt", phase=phase,
+                            settings=copy.deepcopy(j.RESIDUAL_SETTINGS if residual else j.FIXED),
                             toolkit=commit, tokenspeed=commit, runtime=dict(torch="torch", hip="hip",
                             devices=["gfx950"] * 8), test="3" * 64,
                             results=[dict(**case, checks=copy.deepcopy(checks), blocks=blocks)]))
@@ -3130,7 +3131,8 @@ def test_joint_checkpoint(petit_cpu):
 
 
 @pytest.mark.parametrize("kind,calls", [("decode", 1), ("prompt", 4)])
-def test_joint_interval(petit_cpu, monkeypatch, kind, calls):
+@pytest.mark.parametrize("arm,end", [("joint", "next"), ("reader", "boundary"), ("reader", "next")])
+def test_joint_interval(petit_cpu, monkeypatch, kind, calls, arm, end):
     import contextlib
     import torch.distributed as dist
     import petit_joint as j
@@ -3158,8 +3160,179 @@ def test_joint_interval(petit_cpu, monkeypatch, kind, calls):
     monkeypatch.setattr(j, "chain", lambda run, end: invoke())
     monkeypatch.setattr(petit_layer.dist_timing, "time_calls", timer)
     monkeypatch.setattr(petit_layer, "common_gather", lambda sample: [sample] * 8)
-    run = types.SimpleNamespace(kind=kind, want={"next": ["out"]}, pl=petit_layer)
-    graphs = {("joint", "next"): (types.SimpleNamespace(replay=invoke), ["out"])}
-    block = j.measure(run, graphs, "joint", "next")
+    run = types.SimpleNamespace(kind=kind, want={end: ["out"]}, pl=petit_layer)
+    graphs = {(arm, end): (types.SimpleNamespace(replay=invoke), ["out"])}
+    block = j.measure(run, graphs, arm, end)
     assert events == ["launch"] * (10 * calls) + [10 * calls, "start"] + ["launch"] * (50 * calls) + ["end", 50 * calls]
     assert block["per_rank"] == [[1.] * 50] * 8
+
+
+def test_residual_matrix_and_boundaries():
+    import petit_joint as j
+
+    decode = list(j.cases(petit_layer, "decode", residual=True))
+    assert len(decode) == 28
+    for i, case in enumerate(decode):
+        n = 426 + i % 14 * 6
+        assert case["moved"] == (i >= 14) and max(case["live"]) == n
+        assert case["rows"] == case["counts"] == [n] * 8
+        assert case["layers"] == list(range(40))
+        for rank in range(8):
+            off, on = [j.residual_launch("decode", arm, case, rank) for arm in ("off", "reader")]
+            assert off["readers"] == [] and off["posts"] == on["posts"]
+            stops = [0, 13, 19, 20, 39]
+            assert [i for i, name in enumerate(on["posts"]) if name == "post"] == stops
+            assert on["posts"].count("mega") == 35 and on["qkv"] == list(range(39))
+            assert on["readers"] == ([] if n in (426, 504) else [i for i in range(40) if i not in stops])
+            for launch in (off, on):
+                assert launch["route"] == "ordinary" and launch["shared"] == "aux"
+                assert launch["launches"] == [["Stage12", 256], ["Combine", 128]]
+    prompt = list(j.cases(petit_layer, "prompt", residual=True))
+    assert len(prompt) == 58
+    for case in prompt:
+        for rank, n in enumerate(case["rows"]):
+            off, on = [j.residual_launch("prompt", arm, case, rank) for arm in ("off", "reader")]
+            assert off["readers"] == [] and off["route"] == on["route"]
+            assert on["readers"] == ([9] if n >= 26934 and not case["case"].endswith("-short") else [])
+            assert on["shared"] == ("aux" if n else "idle")
+            assert off["posts"] == on["posts"]
+            if not n:
+                assert on["posts"] == ["idle"] and not on["qkv"]
+            elif n >= 4096:
+                assert on["posts"] == ["shifted"]
+            elif 1536 < n < 4096:
+                assert on["posts"] == ["post"]
+    assert list(j.schedule("decode", "timed", 0, residual=True))[:8] == [
+        (0, "boundary", "off"), (0, "boundary", "reader"), (0, "next", "off"), (0, "next", "reader"),
+        (1, "next", "reader"), (1, "next", "off"), (1, "boundary", "reader"), (1, "boundary", "off")]
+    assert not list(j.schedule("prompt", "check", 0, residual=True))
+
+
+def test_residual_cli_and_reader(monkeypatch, tmp_path, capsys):
+    import petit_joint as j
+
+    for kind in ("prompt", "decode"):
+        cmd = ["--ts-src", "/ts", "--tokens", "32768", "--count-layer", "9", "--counts", "counts.json",
+               "--placement", "plan.pt", "--residual", kind, "--checkpoint", "model", "--out", "o"]
+        assert j.parse([*cmd, "--phase", "check"]).residual == kind
+        for phase in ("timed", "diagnostic"):
+            assert j.parse([*cmd, "--phase", phase, "--residual-check", "c"]).residual_check == "c"
+            for bad in ([], ["--joint-check", "c"], ["--joint", kind, "--joint-check", "c"]):
+                with pytest.raises(SystemExit):
+                    j.parse([*cmd, "--phase", phase, *bad])
+    records = joint_records(monkeypatch, residual=True)
+    files = []
+    for record in records:
+        path = tmp_path / record["phase"]
+        path.write_text(json.dumps(record))
+        files.append(str(path))
+    assert petit_layer.main(["--read-residual", *files]) == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert rows[0]["experiment"] == "EXPERIMENT residual"
+    assert {(r["end"], r["arm"]) for r in rows if "repetition_ms" in r} == {
+        (end, arm) for end in ("next", "boundary") for arm in ("off", "reader")}
+    assert all(r["repetition_ms"] == [8.] * 3 and not r["resolved"] for r in rows if "repetition_ms" in r)
+    with pytest.raises(ValueError, match="wrong experiment"):
+        petit_layer.main(["--read-joint", files[0]])
+    check, timed, diag = records
+    for change in (
+        lambda r: r["checks"][0]["arms"]["reader"]["capture"].update(posts=["post"]),
+        lambda r: r["checks"][0]["arms"]["reader"]["eager"].update(readers=[]),
+        lambda r: r["checks"][0]["arms"]["reader"]["capture"].update(qkv=[]),
+        lambda r: r["checks"][0]["sha256"].pop("quantized"),
+        lambda r: r["checks"][0]["sha256"].pop("qkv"),
+        lambda r: r["checks"][0]["arms"]["reader"].update(progress=False),
+    ):
+        wrong = copy.deepcopy(check)
+        change(wrong["results"][0])
+        with pytest.raises(ValueError):
+            j.validate(petit_layer, wrong, "check")
+    timed["results"][0]["blocks"][0]["arm"] = "joint"
+    with pytest.raises(ValueError, match="order"):
+        j.validate(petit_layer, timed, "timed", check)
+    diag["results"][0]["blocks"][0]["per_rank"][0]["device_ms"].pop("9:terms")
+    with pytest.raises(KeyError):
+        j.validate(petit_layer, diag, "diagnostic", check)
+
+
+def test_residual_checkpoint_next_projection(petit_cpu):
+    import torch
+    import petit_joint as j
+    from tokenspeed.runtime.models import deepseek_v41 as model
+
+    if "PETIT_JOINT_CHECKPOINT" not in os.environ:
+        pytest.skip("optional pinned checkpoint")
+    ck = j.Checkpoint(petit_layer, os.environ["PETIT_JOINT_CHECKPOINT"], os.environ["PETIT_JOINT_PLAN"])
+    config = types.SimpleNamespace(**ck.config)
+    start = model._ced_decoder_start(config)
+    assert sorted([i - 1 for i in config.engram_layer_ids] +
+                  [start - 1, start, config.num_hidden_layers - 1]) == list(j.STOPS)
+    with torch.no_grad(), ck.tensors() as get:
+        attn = j.load_attention(petit_layer, model, get, 10, "cpu")
+        linear = attn.wq_a_wkv
+        for name, sl in (("wq_a", slice(0, 1280)), ("wkv", slice(1280, 1792))):
+            prefix = f"layers.10.attn.{name}"
+            assert torch.equal(linear.weight[sl].view(torch.uint8), get(prefix + ".weight").view(torch.uint8))
+            scales = get(prefix + ".scale").view(torch.uint8).repeat_interleave(32, dim=0)
+            assert torch.equal(linear.weight_scale_inv[sl], scales)
+        assert model._quantize_attention_input(linear.quant_method, torch.empty(0, dtype=torch.bfloat16), None)
+        for i in range(1, 40):
+            for name in ("hc_attn_fn", "hc_attn_base", "hc_attn_scale", "attn.wq_a.weight", "attn.wkv.scale"):
+                assert f"layers.{i}.{name}" in ck.files
+
+
+def test_residual_exact_endpoints():
+    import torch
+    import petit_joint as j
+    tensors = dict(post=[torch.zeros(1, dtype=torch.bfloat16)], next=[torch.ones(1, dtype=torch.bfloat16)],
+                   mixes=[torch.zeros(1)] * 3, quantized=[torch.zeros(1, dtype=torch.float8_e4m3fn),
+                                                         torch.ones(1, dtype=torch.uint8)],
+                   qkv=[torch.ones(1, dtype=torch.bfloat16)])
+    want = j.residual_outputs({9: tensors}, decode=False)
+    assert len(want["boundary"]) == 7 and len(want["next"]) == 8
+    for i in range(8):
+        got = [t.clone() for t in want["next"]]
+        got[i].view(torch.uint8)[0] ^= 1
+        with pytest.raises(ValueError, match="byte mismatch"):
+            petit_layer.common_equal(got, want["next"], "chain")
+
+
+def test_residual_projection_consumes_join(petit_cpu, monkeypatch):
+    import contextlib
+    import torch
+    import petit_joint as j
+    from tokenspeed.runtime.models import deepseek_v41 as model
+
+    mod, _, _ = petit_cpu
+    rows = torch.ones(2, 5120, dtype=torch.bfloat16)
+    shared = rows.clone()
+    quant = model.MXFP8Rows(rows.to(torch.float8_e4m3fn), torch.ones(2, 160, dtype=torch.uint8), "rowwise")
+    residual = rows[:, None].repeat(1, 4, 1)
+    attn = model.DeepseekV41Attention.__new__(model.DeepseekV41Attention)
+    torch.nn.Module.__init__(attn)
+    calls = []
+
+    class Projection(torch.nn.Module):
+        def forward(self, codes, *, block_scale, output_dtype):
+            calls.append((codes, block_scale))
+            return rows[:, :1792].contiguous().to(output_dtype), None
+
+    attn.wq_a_wkv = Projection()
+    layer = types.SimpleNamespace(i=9, context=None, attn=attn, join=None, norm=None,
+                                  decoder=types.SimpleNamespace(_forward_ffn=lambda *a, **kw: (rows, shared)))
+    run = types.SimpleNamespace(n=2, mod=mod, model=model, case={"layers": [9]}, ckpt=types.SimpleNamespace(config={}))
+    launch = dict(posts=["shifted"], readers=[9])
+    monkeypatch.setattr(mod, "_residual_dispatch", lambda *a, **kw: contextlib.nullcontext(None))
+    monkeypatch.setattr(mod, "_residual_post", lambda *a, **kw: (residual, rows, (), quant))
+
+    def step(project):
+        return j.residual_step(run, layer, residual, rows, (None,) * 3, project, None, launch, False,
+                               dict(routed=rows, down=shared))
+
+    assert step(False)[-1] == () and not calls
+    assert step(True)[-1][0].shape == (2, 1792)
+    assert len(calls) == 1 and calls[0][0] is quant.codes and calls[0][1] is quant.scales
+    monkeypatch.setattr(attn, "_project_qkv", lambda y, q: attn.wq_a_wkv(
+        q.codes.clone(), block_scale=q.scales, output_dtype=y.dtype)[0])
+    with pytest.raises(ValueError, match="replaced"):
+        step(True)
