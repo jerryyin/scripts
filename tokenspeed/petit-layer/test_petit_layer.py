@@ -2814,6 +2814,128 @@ def test_joint_real_launches(petit_cpu, monkeypatch):
                             j.verify_route(mm, [(["Stage12", 1], actual[0][1]), *actual[1:]], wanted, n)
 
 
+def test_joint_eager_padding(petit_cpu, monkeypatch):
+    import torch
+    import petit_joint as j
+    from tokenspeed_kernel.ops.moe._triton import row_mask
+    from tokenspeed_kernel.ops.tuning import is_warming_up
+
+    mod, _, config = petit_cpu
+    run = types.SimpleNamespace(kind="decode", mod=mod, live=372, n=426)
+    pair = torch.tensor([372, 426], dtype=torch.int32)
+    out = torch.full((426, 2), -0., dtype=torch.bfloat16)
+    calls = []
+
+    def clear(rows, n, sizes):
+        calls.append(is_warming_up())
+        assert sizes is pair and n == 426
+        rows[n * sizes[0] // sizes[1]:].zero_()
+
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(mod.petit, "gluon_petit_live_requests", lambda device: pair)
+    monkeypatch.setattr(row_mask, "zero_padded_rows", clear)
+    ordinary = j.expected("decode", "joint", 426, 426)
+    assert not config.decode_combine(426, round_rows=426)
+    original = mod.petit._zero_filler_rows
+    original(out, 426)
+    assert not calls and out[372, :1].view(torch.uint8).tolist() == [0, 128]
+    with j.eager_padding(run, ordinary):
+        assert not is_warming_up()
+        mod.petit._zero_filler_rows(out, 426)
+        assert not is_warming_up()
+    assert calls == [True] and mod.petit._zero_filler_rows is original
+    assert out[371, :1].view(torch.uint8).tolist() == [0, 128]
+    assert not torch.count_nonzero(out[372:].view(torch.uint8))
+    with pytest.raises(ValueError, match="ordinary padded eager clear"):
+        with j.eager_padding(run, ordinary):
+            pass
+    for run.n, run.live, arm, capture in ((426, 426, "off", False), (468, 372, "routed", False),
+                                        (468, 372, "joint", False), (426, 372, "off", True)):
+        monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: capture)
+        with j.eager_padding(run, j.expected("decode", arm, run.n, run.n)):
+            assert mod.petit._zero_filler_rows is original
+
+
+def test_joint_decode_rows(monkeypatch):
+    from contextlib import nullcontext
+    import torch
+    import petit_joint as j
+    run = types.SimpleNamespace(kind="decode", rank=0, arm="joint", mode="off", route="ordinary",
+                                live=372, n=426, pl=petit_layer)
+    slots = torch.arange(426 * 6).view(426, 6).int() % 416
+    row = torch.arange(416) % 384
+    layer = types.SimpleNamespace(i=9, placement=types.SimpleNamespace(physical_to_logical_map=row[None]),
+                                  route=types.SimpleNamespace(slots=slots.clone(), ids=row[slots].int()))
+    run.layers = [layer]
+    routed = torch.zeros((426, 2), dtype=torch.bfloat16)
+    routed[:372] = 1
+    j.check_rows(run, layer, slots, routed)
+    for name, tensor, pos, bad in (
+        ("physical slots", slots, (0, 3), -1),
+        ("physical slots", slots, (372, 2), 416),
+        ("logical ids", layer.route.ids, (371, 0), 383),
+        ("logical ids", layer.route.ids, (425, 5), 382),
+        ("routed filler bytes", routed.view(torch.uint8), (372, 1), 128),
+    ):
+        old = tensor[pos].item()
+        tensor[pos] = bad
+        with pytest.raises(ValueError) as exc:
+            j.check_rows(run, layer, slots, routed)
+        actual, expected = (old, bad) if name == "logical ids" else (bad, old)
+        assert str(exc.value) == (f"EXPERIMENT {name} rank=0 layer=9 requested=joint selected=off "
+                                  f"route=ordinary live=372 rows=426 index={pos} actual={actual} expected={expected}")
+        tensor[pos] = old
+    wire = torch.zeros((2, 6, 4), dtype=torch.uint8)
+    changed = wire.clone()
+    changed[1, 5, 2] = 128
+    with pytest.raises(ValueError, match="wire 0 bytes rank=0 layer=9 .*actual=128 expected=0"):
+        j.check_bytes(run, [changed], [wire], "wire", layer)
+    run.inputs = (None, None)
+    monkeypatch.setattr(j, "observe", lambda *_: nullcontext({"routed": routed}))
+    monkeypatch.setattr(j, "step", lambda *_: (routed + 1, routed + 2, routed + 3))
+    for end, size in (("post", 3), ("next", 4)):
+        outputs = j.chain(run, end, launch={})
+        assert len(outputs) == size and outputs[0] is routed
+        want = [t.clone() for t in outputs]
+        routed[372, 0] = -0.
+        with pytest.raises(ValueError, match="replay routed bytes rank=0 layer=9 .*actual=128 expected=0"):
+            j.check_bytes(run, outputs, want, "replay")
+        routed[372, 0] = 0.
+
+
+def test_joint_decode_checkpoint_routes(petit_cpu):
+    import torch
+    import petit_joint as j
+    if "PETIT_JOINT_COUNTS" not in os.environ:
+        pytest.skip("optional pinned joint counts and placement")
+    data = j.counts(petit_layer, [os.environ["PETIT_JOINT_COUNTS"]])
+    rt = petit_cpu[0]._rebalance_runtime()
+    case = next(j.cases(petit_layer, "decode"))
+    for i in case["layers"]:
+        row, _ = petit_layer.placement_row(os.environ["PETIT_JOINT_PLAN"], i, 416)
+        for rank, live in enumerate(case["live"]):
+            n = case["rows"][rank]
+            run = types.SimpleNamespace(rank=rank, live=live, n=n, arm="off", mode="off", route="ordinary")
+            p = rt.ExpertLocationMetadata.from_physical_to_logical_map(
+                row[None], 384, ep_size=8, ep_rank=rank, ep_rank_nodes=(0,) * 8)
+            p.enable_load_recording(rt.Mapping(rank=rank, world_size=8, moe_ep_size=8),
+                                    local_rows=True, windowed=False)
+            p.reserve_load_rows(n)
+            dispatch = rt.EplbDispatch(p.logical_to_all_physical_map[0], p.logical_to_all_physical_map_num_valid[0],
+                                       p.physical_load[0], p.load_rows.recording_enabled, rank)
+            moe = types.SimpleNamespace(eplb_route_hash=rt.v4.petit_eplb_route_hash(dispatch, p.load_rows, layer_index=i),
+                                        experts=lambda **kw: kw["topk_output"].topk_ids)
+            layer = types.SimpleNamespace(i=i, row=row, placement=p, moe=moe)
+            layer.route = j.draw(petit_layer, rt, data, layer, rank, n, live, "decode", "cpu")
+            with p.load_rows.local_replay(n, live):
+                slots = rt.v4.DeepseekV4MoE._forward_routed_experts(
+                    moe, None, moe._compute_topk_output(), 8 * n, n, True, min_num_tokens_per_gpu=n,
+                    low_latency=None, x_quantized=None, routing_staged=False)
+            j.check_rows(run, layer, slots, torch.zeros((n, 1), dtype=torch.bfloat16))
+            assert torch.equal(p.physical_load[0], layer.route.sends)
+            assert p.physical_load.sum() == live * 6
+
+
 def test_joint_return_order(petit_cpu):
     import torch
     import petit_joint as j
