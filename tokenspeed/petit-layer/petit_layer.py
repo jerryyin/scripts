@@ -9,7 +9,9 @@ Run one rank per GPU under torchrun; rank 0 writes one JSON per run:
 The layer, its reference and its tolerance come from TokenSpeed's distributed test
 (tokenspeed-kernel/test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py in --ts-src), imported by
 path, never copied. Every token count passes the test's check before it is timed, and records the decode
-modes its launches took (decode_modes: the truthy mode arguments Petit's Kernels received). --candidates,
+modes its launches took (decode_modes: the truthy mode arguments Petit's Kernels received) and each rank's SHA-256
+of its outputs on the timed inputs (timed_out_sha256, TIMED_OUT_RULE: equal between two trees' runs exactly when
+the outputs are bit for bit equal). --candidates,
 --stage2-tile, --post, --stages, --hops, --placement (a permutation, or redundant experts with
 --replica-dispatch hash|static|row) and --switch-to PLAN2 (main's live rebalancing move between two placements,
 timed and checked on the layer) are described in --help and in README.md.
@@ -97,7 +99,7 @@ ROW_FIELDS = ("profile", "routing", "seed", "mode", "tokens_per_gpu", "active_ra
               "prep_net_ms", "s1_net_ms", "s2_net_ms", "comb_net_ms", "post_net_ms", "stage_sum_net_ms",
               "closure_ratio", "petit_switches", "post", "stage2_tile", "shared_expert",
               "count_layer", "count_kind", "placement_sha256", "per_rank_spread", "shared_out_sha256",
-              "decode_modes")
+              "decode_modes", "timed_out_sha256")
 # Environment switches of TokenSpeed's Petit path (TOKENSPEED_PETIT_*), recorded per run so one
 # commit's switch-off and switch-on runs stay apart in --rows / range_compare keys.
 SWITCH_PREFIX = "TOKENSPEED_PETIT_"
@@ -182,18 +184,30 @@ def record_rows(record: dict, source: str = "") -> list[dict]:
                     "shared_expert": args.get("shared_expert") or "none",
                     "post": (args.get("post") or "none").removeprefix("fused-"),
                     **counts_columns(record), "per_rank_spread": rank_spread(rep["per_rank_median_ms"]),
-                    "shared_out_sha256": shared_out_digest(r), "decode_modes": r.get("decode_modes", "")})
+                    "shared_out_sha256": shared_out_digest(r), "decode_modes": r.get("decode_modes", ""),
+                    "timed_out_sha256": timed_out_digest(r)})
     return rows
+
+
+def ranks_digest(digests: list) -> str:
+    """SHA-256 of per-rank SHA-256 digests in rank order (space-joined), equal between two runs exactly when every
+    rank's digest is; '' when a rank recorded none."""
+    if not digests or not all(digests):
+        return ""
+    return hashlib.sha256(" ".join(digests).encode()).hexdigest()
 
 
 def shared_out_digest(result: dict) -> str:
     """--shared-expert runs: SHA-256 of the ranks' out_sha256 in rank order (the replay's routed + shared rows of
     every rank), equal between two runs exactly when every rank's output is bit for bit equal; '' when a rank
     recorded none (no --shared-expert, or a JSON from before out_sha256)."""
-    digests = [(v.get("shared_expert_check") or {}).get("out_sha256") for v in result.get("per_rank", [])]
-    if not digests or not all(digests):
-        return ""
-    return hashlib.sha256(" ".join(digests).encode()).hexdigest()
+    return ranks_digest([(v.get("shared_expert_check") or {}).get("out_sha256") for v in result.get("per_rank", [])])
+
+
+def timed_out_digest(result: dict) -> str:
+    """TIMED_OUT_RULE's --rows column: the result's timed_out_sha256 (the ranks' per-rank timed_out_sha256 in rank
+    order, ranks_digest), recomputed from per_rank; '' for a JSON from before the digest."""
+    return ranks_digest([v.get("timed_out_sha256") for v in result.get("per_rank", [])])
 
 
 def counts_columns(record: dict) -> dict:
@@ -1016,6 +1030,16 @@ def with_shared_expert(fn, mode: str, mlp, x, out, fork=None, router=None):
         torch.add(routed, shared, out=out)
         return routed
     return call
+
+
+TIMED_OUT_RULE = (
+    "Every result records, per rank, timed_out_sha256: output_digest of what the timed graph's first replay returned "
+    "on the timed inputs (the --routing draw, the test's refresh(0) rows, the --weights layers), every timed layer in "
+    "order (--post: after the post op; --shared-expert: the routed rows, shared_out_sha256 covers routed + shared), "
+    "taken before the eager check; the result's timed_out_sha256 and the --rows column timed_out_sha256 are the "
+    "SHA-256 of the ranks' digests in rank order. Two runs (two trees, two switch sets) of the same profile, EP, "
+    "seed, routing, weights, --layers and rows give equal digests exactly when every rank's outputs are bit for bit "
+    "equal.")
 
 
 def output_digest(outs) -> str:
@@ -2623,6 +2647,7 @@ def main(argv=None) -> int:
                 timed_out = [fn() for fn in runs]
             timed_graph.replay()
             torch.cuda.synchronize()
+            timed_digest = output_digest(timed_out)  # TIMED_OUT_RULE: before any eager call
             timed_check = None
             if a.weights in ("test", "same"):  # the test's weights: its reference holds
                 timed_check = check(timed_out[0].clone(), mod._reference(x, ids, weights, profile))
@@ -2647,7 +2672,8 @@ def main(argv=None) -> int:
             if Forcing.stage2 is not None and any(("s2n128" in t) != (Forcing.stage2 == "n128") for t in launched):
                 raise RuntimeError(f"--stage2-tile {Forcing.stage2} launched {launched}")
             per[name] = {"graph": timed_graph, "steps": steps, "timed_check": timed_check, "first": first,
-                         "launched": launched, "decode_modes": sorted(Forcing.modes), "shared_check": shared_check}
+                         "launched": launched, "decode_modes": sorted(Forcing.modes), "shared_check": shared_check,
+                         "timed_digest": timed_digest}
             if a.stages and "graph" in modes:  # a second graph of the same calls with the timing points
                 torch.cuda.synchronize()
                 dist.barrier()
@@ -2772,6 +2798,7 @@ def main(argv=None) -> int:
             dist.all_gather_object(verdicts, {"check_steps": mine["steps"], "timed_inputs_check": mine["timed_check"],
                                               "first_call": mine["first"], "launched": mine["launched"],
                                               "decode_modes": mine["decode_modes"],
+                                              "timed_out_sha256": mine["timed_digest"],
                                               **({"shared_expert_check": mine["shared_check"]}
                                                  if mine["shared_check"] else {})})
             checks = [s for v in verdicts for s in v["check_steps"] + ([v["timed_inputs_check"]]
@@ -2790,6 +2817,8 @@ def main(argv=None) -> int:
                 "max_abs_err": max(s["max_abs_err"] for s in checks),
                 "max_rel_err": max(s["max_rel_err"] for s in checks),
                 "graph_equals_eager": all(s["graph_equals_eager"] for s in checks),
+                # TIMED_OUT_RULE: the ranks' timed-input output digests in rank order
+                "timed_out_sha256": ranks_digest([v["timed_out_sha256"] for v in verdicts]),
                 "per_rank": verdicts,
                 "routing": {"routes_by_source_rank_to_destination_rank": dests,
                             "expert_load": dist_timing.summarize([float(c) for c in load_list]),
