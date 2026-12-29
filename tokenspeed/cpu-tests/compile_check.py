@@ -81,7 +81,11 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                one row, external inputs), for the workspace _megamoe_config sizes at --ep E (4 or
                                8, default 4) and per-rank capacity --capacity N tokens (default 1024); stage 1's
                                tile is --stage1-tile: m32 (default), m64w4 or m64w8 (Kernels' m64 and w8, the
-                               64-row tile with 4 or 8 warps)
+                               64-row tile with 4 or 8 warps). On a tree from TokenSpeed #5023 on (1c3bf6495, the
+                               jit takes SOLUTION_ID) these and the stage1_*/stage2_*/combine_* kernels below pass
+                               the named constexprs and the stages' LDS request as Invoke does (info line:
+                               constexprs=, lds=), and Kernels parameters without a default that no switch sets
+                               (the decode modes' fuse_stage2, ...) off (PETIT_NAMED_CONSTEXPR_RULE)
   stage1_n128, stage2_n128     Petit's 32x128 stage-1 / stage-2 tiles (Kernels(n128=True) of
                                TOKENSPEED_PETIT_STAGE1_N128, Kernels(stage2_n128=True) of TOKENSPEED_PETIT_STAGE2_N128)
   stage1_bf16                  Petit's stage 1 whose producer blocks quantize BF16 rows (Kernels(input_bf16=True)
@@ -1038,47 +1042,73 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
         raise SystemExit(f"{ts_src} cannot build {kernel}: its Kernels takes no "
                          f"{', '.join(unsupported)} (Kernels({unsupported[0]}=))")
     t0 = time.time()
+    named = {}  # PETIT_NAMED_CONSTEXPR_RULE: the jit's last arguments, by the kernel's own argument names
+
+    def tail(jit, cfg, lds: bool = True):
+        """The warmup's arguments after the runtime ones: the configuration object before #5023, or from #5023 on
+        the named constexprs (and the LDS request where Invoke passes one)."""
+        kw = petit_named_constexprs(jit, lambda: adapter.solution_id, lambda: mod.source_key(), kernel_args)
+        if kw is None:
+            return (cfg,), {}
+        if lds and hasattr(K, "raw_lds_attrs"):
+            kw["llvm_fn_attrs"] = K.raw_lds_attrs(cfg)
+        named.update(kw)
+        return (), kw
+
     if kernel.startswith("stage1"):
         # the fused launches, where the tree has them (checked before Kernels, which takes their switches only then)
         fused = {"stage1_fused": ("MegaMoEStage12", "TOKENSPEED_PETIT_FUSED_STAGE2"),
                  "stage1_fused_combine": ("MegaMoEStage12Combine", "TOKENSPEED_PETIT_FUSED_COMBINE")}.get(kernel)
         if fused and not hasattr(K, fused[0]):
             raise SystemExit(f"{ts_src} has no {fused[0]} ({fused[1]})")
-        s1, _, _ = adapter.Kernels(True, *STAGE1_TILES[stage1_tile], True, **variant)
+        (s1, _, _), kernel_args = petit_kernels(adapter, (True, *STAGE1_TILES[stage1_tile], True), variant)
         tokens = bf(4, hidden) if kernel == "stage1_bf16" else u8(64)  # stage1_bf16: the BF16 rows it quantizes
         if kernel == "stage1_fused":
             # MegaMoEStage1's arguments with MegaMoEStage2's weights after its own
+            a_, kw = tail(K.MegaMoEStage12, s1)
             k = K.MegaMoEStage12.warmup(u8(64), u8(64), 1, None, u8(64), u8(64), None, u8(64), 0, tokens, u8(64),
-                                        u8(64), *live(K.MegaMoEStage12), s1, num_warps=s1.kNumWarps,
-                                        enable_fp_fusion=False, grid=(s1.kNumSMs,))
+                                        u8(64), *live(K.MegaMoEStage12), *a_, num_warps=s1.kNumWarps,
+                                        enable_fp_fusion=False, grid=(s1.kNumSMs,), **kw)
         elif kernel == "stage1_fused_combine":
             # MegaMoEStage12's arguments with MegaMoECombine's output (4 rows) after the weights
+            a_, kw = tail(K.MegaMoEStage12Combine, s1)
             k = K.MegaMoEStage12Combine.warmup(u8(64), u8(64), 1, None, u8(64), u8(64), None, bf(4, hidden), hidden,
-                                               u8(64), 0, tokens, u8(64), u8(64), *live(K.MegaMoEStage12Combine), s1,
-                                               num_warps=s1.kNumWarps, enable_fp_fusion=False, grid=(s1.kNumSMs,))
+                                               u8(64), 0, tokens, u8(64), u8(64), *live(K.MegaMoEStage12Combine), *a_,
+                                               num_warps=s1.kNumWarps, enable_fp_fusion=False, grid=(s1.kNumSMs,),
+                                               **kw)
         else:
+            a_, kw = tail(K.MegaMoEStage1, s1)
             k = K.MegaMoEStage1.warmup(u8(64), u8(64), 1, None, u8(64), 0, tokens, u8(64), u8(64),
-                                       *live(K.MegaMoEStage1), s1, num_warps=s1.kNumWarps, enable_fp_fusion=False,
-                                       grid=(s1.kNumSMs,))
+                                       *live(K.MegaMoEStage1), *a_, num_warps=s1.kNumWarps, enable_fp_fusion=False,
+                                       grid=(s1.kNumSMs,), **kw)
     elif kernel == "trace_ping":  # TOKENSPEED_PETIT_TRACE's clock-alignment kernel
         ping = K.MegaMoETracePingKernel(adapter.Config)
         k = K.MegaMoETracePing.warmup(u8(64), 0, 0, 0, ping, num_warps=1, grid=(1,))
     elif kernel.startswith("stage2"):
-        _, s2, _ = adapter.Kernels(True, False, False, True, **variant)
-        k = K.MegaMoEStage2.warmup(u8(64), u8(64), None, u8(64), 0, s2, num_warps=s2.kNumWarps,
-                                   enable_fp_fusion=False, grid=(s2.kStage2GridBlocks,))
+        (_, s2, _), kernel_args = petit_kernels(adapter, (True, False, False, True), variant)
+        a_, kw = tail(K.MegaMoEStage2, s2)
+        k = K.MegaMoEStage2.warmup(u8(64), u8(64), None, u8(64), 0, *a_, num_warps=s2.kNumWarps,
+                                   enable_fp_fusion=False, grid=(s2.kStage2GridBlocks,), **kw)
     elif kernel == "combine_residual":
-        _, _, comb = adapter.Kernels(True, False, False, True, **variant)
-        k = K.MegaMoECombineResidual.warmup(bf(4, hidden), 4, hidden, bf(4, hidden), hidden, u8(64), 0, comb,
-                                            num_warps=comb.kNumWarps, enable_fp_fusion=False, grid=(comb.kNumSMs,))
+        (_, _, comb), kernel_args = petit_kernels(adapter, (True, False, False, True), variant)
+        a_, kw = tail(K.MegaMoECombineResidual, comb, lds=False)
+        k = K.MegaMoECombineResidual.warmup(bf(4, hidden), 4, hidden, bf(4, hidden), hidden, u8(64), 0, *a_,
+                                            num_warps=comb.kNumWarps, enable_fp_fusion=False, grid=(comb.kNumSMs,),
+                                            **kw)
     else:
-        _, _, comb = adapter.Kernels(True, False, False, True, **variant)
-        k = K.MegaMoECombine.warmup(bf(4, hidden), 4, hidden, u8(64), 0, *live(K.MegaMoECombine), comb,
-                                    num_warps=comb.kNumWarps, enable_fp_fusion=False, grid=(comb.kNumSMs,))
+        (_, _, comb), kernel_args = petit_kernels(adapter, (True, False, False, True), variant)
+        a_, kw = tail(K.MegaMoECombine, comb, lds=False)  # Invoke passes the combine no LDS request
+        k = K.MegaMoECombine.warmup(bf(4, hidden), 4, hidden, u8(64), 0, *live(K.MegaMoECombine), *a_,
+                                    num_warps=comb.kNumWarps, enable_fp_fusion=False, grid=(comb.kNumSMs,), **kw)
     asm = k.asm["amdgcn"]
     vgpr = next((l.split()[-1] for l in asm.splitlines() if ".vgpr_count" in l), "?")
+    lds = next((v for a_, v in named.get("llvm_fn_attrs", ()) if a_ == "amdgpu-lds-size"), None)
     return asm, {"kernel": kernel, "ep": ep, "capacity": capacity,
                  **({"stage1_tile": stage1_tile} if kernel.startswith("stage1") else {}), **on,
+                 **({"constexprs": ",".join(f"{n}={v}" for n, v in named.items() if n not in ("SOURCES",
+                                                                                                "llvm_fn_attrs"))}
+                    if named else {}),
+                 **({"lds": lds} if lds is not None else {}),
                  "compile_s": round(time.time() - t0, 1), "vgprs": vgpr,
                  "lds_bytes": getattr(k.metadata, "shared", None), "instructions": len(instructions(asm))}
 
@@ -1093,6 +1123,54 @@ def _petit_stage1_tile(kernel, warps):
     if prompt is not None:
         return f"m{rows}_w{warps}_fused_prompt"
     return "m32" if (rows, warps) == (32, 4) else f"m{rows}_w{warps}"
+
+
+PETIT_NAMED_CONSTEXPR_RULE = (
+    "the per-stage Petit kernels (stage1*, stage2*, combine*) on a tree from TokenSpeed #5023 on (1c3bf6495: the "
+    "jit's arguments include SOLUTION_ID) take, after the runtime arguments, the named constexprs Invoke passes: "
+    "SOLUTION_ID (the adapter's solution_id), SOURCES (the tree's source_key()) and each other upper-case argument "
+    "from the MegaMoESolutionAdapter.Kernels argument of the same name in lower case (EXTERNAL, M64, W8, "
+    "REDUCE_ROUTES, SPLIT_HOT_EXPERTS, PIPELINED_DISPATCH, COMPUTE_INTER, ...), and the stages' LDS request "
+    "(llvm_fn_attrs=raw_lds_attrs, not the combine's) as Invoke does; a constexpr with no such argument is refused. "
+    "A Kernels parameter without a default that the kernel and its switches do not set (the decode modes' "
+    "fuse_stage2, split_hot_experts, pipelined_dispatch, compute_inter) is passed off: 0 for a count, else False. "
+    "Before #5023 the configuration object is the last argument, as before.")
+
+
+def petit_kernels(adapter, first: tuple, variant: dict):
+    """adapter.Kernels(*first, **variant) with every further parameter that has no default and that variant leaves
+    unset passed off (PETIT_NAMED_CONSTEXPR_RULE): 0 for compute_inter and the COUNT_SWITCHES, else False. Returns
+    its (stage1, stage2, combine) and every argument by name."""
+    params = list(inspect.signature(adapter.Kernels).parameters.values())
+    rest = dict(variant)
+    for p in params[len(first):]:
+        if p.name not in rest and p.default is inspect.Parameter.empty and p.kind in (
+                p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY):
+            rest[p.name] = 0 if p.name in COUNT_SWITCHES else False
+    by_name = {**{p.name: v for p, v in zip(params, first)}, **rest}
+    return adapter.Kernels(*first, **rest), by_name
+
+
+def petit_named_constexprs(jit, solution_id, source_key, kernel_args: dict) -> dict | None:
+    """PETIT_NAMED_CONSTEXPR_RULE's keywords for one jit, or None for a jit from before #5023 (no SOLUTION_ID);
+    solution_id and source_key are callables, called only for a jit from #5023 on."""
+    names = list(getattr(jit, "arg_names", ()))
+    if "SOLUTION_ID" not in names:
+        return None
+    kw = {}
+    for name in names:
+        if not name.isupper():
+            continue
+        if name == "SOLUTION_ID":
+            kw[name] = solution_id()
+        elif name == "SOURCES":
+            kw[name] = source_key()
+        elif name.lower() in kernel_args:
+            kw[name] = kernel_args[name.lower()]
+        else:
+            raise SystemExit(f"compile_check.py: {getattr(jit, '__name__', jit)} takes the constexpr {name}, which "
+                             "no MegaMoESolutionAdapter.Kernels argument sets (PETIT_NAMED_CONSTEXPR_RULE)")
+    return kw
 
 
 def _compile_petit_launch(mod, config, ep: int, capacity: int, rows: int, input_bf16: bool = False):

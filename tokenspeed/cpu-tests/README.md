@@ -349,7 +349,18 @@ TokenSpeed's switches in the environment apply as at a server's import. The Peti
 or upstream main from #4071 (a04b9012) on (without it); the tool takes either form, and says so and exits on a tree
 with none. A tree whose `MegaMoEStage1` / `MegaMoECombine` take the `(live, padded)` row pair (`live_rows`, before
 the `Kernel` constexpr) gets it passed; without it those compiles failed with `missing 1 required
-positional argument: 'Kernel'`. `petit_launch` compiles Petit's launches as the tree's
+positional argument: 'Kernel'`. From TokenSpeed #5023 on (1c3bf6495, in `main` from 5bee7b92: the jit takes
+`SOLUTION_ID`) the per-stage kernels (`stage1*`, `stage2*`, `combine*`) take, after the runtime arguments, the named
+constexprs `Invoke` passes (`SOLUTION_ID`, `SOURCES`, and each other upper-case argument from the `Kernels` argument of
+that name in lower case: `EXTERNAL`, `M64`, `W8`, `REDUCE_ROUTES`, `SPLIT_HOT_EXPERTS`, `PIPELINED_DISPATCH`,
+`COMPUTE_INTER`) and the stages' `llvm_fn_attrs=raw_lds_attrs(...)` (not the combine's), listed on the info line as
+`constexprs=` and `lds=`; a `Kernels` parameter without a default that no switch sets (the decode modes'
+`fuse_stage2`, `split_hot_experts`, `pipelined_dispatch`, `compute_inter`) is passed off, 0 for a count and else
+`False` (`PETIT_NAMED_CONSTEXPR_RULE`; before it such trees failed with `missing ... 'SOURCES', 'EXTERNAL', 'M64',
+and 'W8'` and `Kernels() missing ... 'fuse_stage2'`); an older tree's compiles are unchanged (tests
+`test_petit_kernels_passes_required_modes_off_and_names_every_argument`,
+`test_petit_named_constexprs_by_the_jits_argument_names`, `test_petit_stages_compile_on_the_tree_given`).
+`petit_launch` compiles Petit's launches as the tree's
 `MegaMoESolutionAdapter.Invoke(params, compile_only=True)` makes them (`MegaMoEStage1Early`, the prompt rows' early
 stage two, among them where the tree has it) for one call of `--rows R` rows a rank (required;
 `--ep`, `--capacity`, `--profile` as for the Petit kernels): the call's own solution and tiles, the kernels the tree's
