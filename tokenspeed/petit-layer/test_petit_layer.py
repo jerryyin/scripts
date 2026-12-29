@@ -2510,3 +2510,252 @@ def test_switch_to_refuses_a_tree_without_the_mover_or_the_slot_accessor(tmp_pat
                 ["--ts-src", str(full), *base, "--replica-dispatch", "row", "--mode", "graph", "--stages"]):
         with pytest.raises(SystemExit):
             petit_layer.parse_args(bad)
+
+
+def common_args(monkeypatch, *extra):
+    for key in petit_layer.petit_switches():
+        monkeypatch.delenv(key)
+    monkeypatch.setenv(petit_layer.SHARE_INPUT, "0")
+    return ready_args("eager", "32768", "--common-prompt", "--unmarked-only", "--iters", "3", *extra)
+
+
+def test_common_prompt_modes(monkeypatch):
+    for flags, phase in (([], "timed"), (["--check-only"], "check"), (["--diagnostic"], "diagnostic")):
+        args = common_args(monkeypatch, *flags)
+        assert petit_layer.common_settings(vars(args), petit_layer.petit_switches()) == phase
+        for switches in ({}, {petit_layer.SHARE_INPUT: "1"},
+                         {petit_layer.SHARE_INPUT: "0", petit_layer.FUSED_PROMPT: "0"},
+                         {petit_layer.SHARE_INPUT: "0", petit_layer.READY_TILES: "0"}):
+            with pytest.raises(ValueError, match="only TOKENSPEED"):
+                petit_layer.common_settings(vars(args), switches)
+    for bad in (["--check-only", "--diagnostic"], ["--check-only", "--common-check", "c.json"],
+                ["--mode", "graph"], ["--count-layer", "8"],
+                ["--weights", "test"], ["--tokens", "26934"], ["--seed", "1"], ["--replica-dispatch", "row"]):
+        with pytest.raises(SystemExit):
+            common_args(monkeypatch, *bad)
+    with pytest.raises(SystemExit):
+        ready_args("eager", "32768", "--diagnostic")
+
+
+def test_common_prompt_shapes_and_roles():
+    vectors = {k: (rows, counts) for k, rows, counts in petit_layer.common_vectors()}
+    assert len(vectors) == 24
+    for eligible in range(4, 9):
+        rows, counts = vectors[f"mix{eligible}"]
+        assert rows == counts and len(set(rows)) > 1
+        assert sum(x >= 26934 for x in rows) == eligible
+    assert vectors["mix4-short"][0] == [1810, 1060, 1498, 1552, 1566, 1248, 1632, 2194]
+    for name in ("mix4", "mix8"):
+        rows, counts = vectors[name + "-short"]
+        assert max(rows) < 4096 and counts == vectors[name][0]
+        for n in rows:
+            launch = petit_layer.expected_common_launch("common", n, counts)
+            assert launch["capable"] and not launch["i8"] and not launch["fused"]
+    for rank in range(8):
+        low, high = (vectors[f"edge{e}-r{rank}"][0] for e in (26933, 26934))
+        assert [b - a for a, b in zip(low, high)] == [int(i == rank) for i in range(8)]
+        assert min(low) == 26933 and min(high) == 26934
+        for arm, nlo, nhi in (("off", 0, 0), ("local", 7, 8), ("common", 0, 8)):
+            for v, expected in ((low, nlo), (high, nhi)):
+                assert sum(petit_layer.expected_common_launch(arm, n, v)["fused"] for n in v) == expected
+    assert list(petit_layer.common_schedule("check", 3, 0)) == []
+    order = list(petit_layer.common_schedule("timed", 3, 0))
+    assert [order[i][2] for i in (0, 6, 12)] == ["off", "local", "common"]
+    assert [order[i][1] for i in (0, 3, 6, 9)] == ["add", "consumer", "consumer", "add"]
+
+
+def test_common_prompt_closure(petit_cpu, monkeypatch):
+    import torch
+    tree = Path(os.environ["TS_SRC"])
+    source = petit_layer.extract_closures((tree / petit_layer.TEST_REL).read_text())
+    adapted = petit_layer.common_closures(source)
+    assert petit_layer.common_closures(adapted) == adapted
+    with pytest.raises(ValueError, match="maximum"):
+        petit_layer.common_closures("def run(): pass")
+    mod, _ = petit_layer.load_test(tree, common_prompt=True)
+    monkeypatch.setattr(mod, "kernel_moe_apply", lambda *args, **kw: kw)
+    _, rows, counts = next(case for case in petit_layer.common_vectors() if case[0] == "mix8-short")
+    x = torch.zeros((rows[0], 2))
+    _, run = mod._closures(x, None, None, None, 0, 8, "cpu", len(x), counts, None, None)
+    kwargs = run()
+    assert kwargs["min_num_tokens_per_gpu"] == 29086
+    assert kwargs["max_num_tokens_per_gpu"] == 32768
+    assert kwargs["num_tokens_global"] == sum(counts)
+    assert len(x) == 2126
+
+
+def test_common_prompt_real_launches(petit_cpu, monkeypatch):
+    import runpy
+    from dataclasses import replace
+    mod, _, config = petit_cpu
+    source = Path(os.environ["TS_KERNEL_TEST"]) / "amd/ops/moe/test_gluon_petit_variants.py"
+    recorder = runpy.run_path(str(source))
+    mm = mod._petit_launch_module()
+    recorder["_record_grid_launches"](mm, monkeypatch, live_rows="pair", include_early=False)
+    monkeypatch.setattr(mm, "kFusedPromptForced", None)
+    monkeypatch.setattr(mm, "kCommonPrompt", False, raising=False)
+    for arm in ("off", "local"):
+        petit_layer.select_common_arm(mm, arm)
+        for name, rows, counts in petit_layer.common_vectors():
+            if name.startswith("edge") and not name.endswith("r0"):
+                continue
+            for rank, n in enumerate(rows):
+                adapter = mm._MegaMoESolution(config._solution_id_for_tokens(n))
+                params = recorder["_launch_params"](mm, adapter.Config, n, reduce_routes=True, round_rows=max(counts))
+                params = replace(params, logical_inter_dim=2304, rank=rank)
+                with petit_layer.observe_common_launch(mm, petit_layer.expected_common_launch(arm, n, counts)):
+                    assert adapter.Invoke(params, False) == 0
+    # Local code cannot silently stand in for the common arm in a mixed batch.
+    wrong = petit_layer.expected_common_launch("common", 32768, [26933, 32768])
+    with pytest.raises(ValueError, match="wrong launch"), petit_layer.observe_common_launch(mm, wrong):
+        full = mm._MegaMoESolution(config._solution_id_for_tokens(32768))
+        params = recorder["_launch_params"](mm, full.Config, 32768, reduce_routes=True, round_rows=32768)
+        assert full.Invoke(replace(params, logical_inter_dim=2304), False) == 0
+    with pytest.raises(ValueError, match="one Petit request"), petit_layer.observe_common_launch(mm, wrong):
+        pass
+    petit_layer.select_common_arm(mm, "common")
+    assert mm.kCommonPrompt and mm.kFusedPromptForced is None
+    monkeypatch.delattr(mm, "kCommonPrompt")
+    with pytest.raises(ValueError, match="integrated"):
+        petit_layer.select_common_arm(mm, "local")
+
+
+def test_common_prompt_byte_check():
+    import torch
+    expected = torch.tensor([0., 1.], dtype=torch.bfloat16)
+    for bad in (torch.tensor([-0., 1.], dtype=torch.bfloat16), expected.float(), expected[:1]):
+        with pytest.raises(ValueError, match="byte mismatch"):
+            petit_layer.common_equal([bad], [expected], "output")
+    original = torch.arange(12, dtype=torch.uint8).reshape(2, 6)[:, :4]
+    petit_layer.common_equal([original], [original.clone()], "wire")
+    damaged = original.clone()
+    damaged[-1, -1] ^= 1
+    with pytest.raises(ValueError, match="wire"):
+        petit_layer.common_equal([damaged], [original], "wire")
+
+
+def common_record(monkeypatch, phase):
+    extra = {"check": ["--check-only"], "diagnostic": ["--diagnostic"], "timed": []}
+    args = vars(common_args(monkeypatch, *extra[phase]))
+    if phase != "check":
+        args["common_check"] = "check.json"
+    source = dict(commit="a" * 40, dirty_paths=0)
+    record = dict(experiment="common_prompt", phase=phase, all_pass=True, args=args, toolkit=source,
+                  tokenspeed=source.copy(), plans=petit_layer.COMMON_PLANS, counts_sha256=petit_layer.COMMON_COUNTS,
+                  test=dict(path=petit_layer.TEST_REL, sha256="a" * 64, closures_sha256="b" * 64),
+                  runtime=dict(devices=["gfx950"] * 8, torch="test", hip="test"),
+                  petit_switches=petit_layer.petit_switches(), results=[])
+    for plan in record["plans"]:
+        for name, rows, counts in petit_layer.common_vectors():
+            checks, blocks = [], []
+            for rank, n in enumerate(rows):
+                arms = {}
+                for arm in petit_layer.COMMON_ARMS:
+                    launch = petit_layer.expected_common_launch(arm, n, counts)
+                    arms[arm] = dict(eager=launch, capture=copy.deepcopy(launch), eager_exact=True,
+                                     progress=True, replay_exact=True)
+                sends = [0] * 416
+                sends[52 * (7 if name == "idle" and rank == 0 else rank)] = n * 6
+                digests = dict.fromkeys(("input", "logical", "wire", "routed", "add", "consumer"), "b" * 64)
+                checks.append(dict(rank=rank, sha256=digests, sends=sends, arms=arms, reference=True, one_stream=True))
+            for rep, endpoint, arm in petit_layer.common_schedule(phase, args["reps"], len(record["results"])):
+                samples = []
+                for rank, n in enumerate(rows):
+                    if phase == "diagnostic":
+                        launch = checks[rank]["arms"][arm]["eager"]
+                        marks = ["begin", "router"] + (["gate_up", "down"] if n else [])
+                        marks += [k + s for k in launch["kernels"] for s in (".start", ".end")]
+                        marks += ["routed", "join", "add", "consumer"]
+                        samples.append(dict(anchor_before_ns=1, anchor_after_ns=2, finished_ns=50000000,
+                                            device_ms={k: j for j, k in enumerate(marks)}, launch=launch))
+                    else:
+                        samples.append([1.0, 2.0, 3.0] if rank else [5.0, 1.0, 1.0])
+                blocks.append(dict(rep=rep, endpoint=endpoint, arm=arm, exact=True, per_rank=samples,
+                                   start_utc_ns=1, end_utc_ns=2))
+            record["results"].append(dict(plan=plan, case=name, rows=rows, counts=counts, per_rank=checks,
+                                          load=petit_layer.common_load(checks, rows), blocks=blocks))
+    return record
+
+
+def test_common_prompt_reader(monkeypatch, tmp_path, capsys):
+    paths = []
+    for phase in ("check", "timed", "diagnostic"):
+        path = tmp_path / (phase + ".json")
+        path.write_text(json.dumps(common_record(monkeypatch, phase)))
+        paths.append(str(path))
+    assert petit_layer.main(["--read-common", *paths]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == "experiment=common_prompt exact_io=True phases=3 cases=48"
+    assert json.loads(lines[49])["max_over_ranks_median_ms"] == 3.0
+    assert json.loads(lines[-1])["verdict"] == "overlap"
+    with pytest.raises(SystemExit):
+        petit_layer.main(["--read-common", paths[1]])
+    with pytest.raises(SystemExit):
+        petit_layer.main(["--read-common", paths[0], paths[2]])
+
+
+def test_common_prompt_reader_rejects_drift(monkeypatch):
+    check = common_record(monkeypatch, "check")
+    timed = common_record(monkeypatch, "timed")
+    row = timed["results"][0]
+    timed["args"]["warmup"] += 1
+    with pytest.raises(ValueError, match="settings or revision drift"):
+        petit_layer.check_common_header(timed, "timed", check)
+    timed["args"]["warmup"] -= 1
+    rank = row["per_rank"][0]
+    arm = rank["arms"]["local"]
+    for target, key, bad in [
+            (timed, "all_pass", False), (timed, "results", timed["results"][:-1]), (timed["toolkit"], "dirty_paths", 1),
+            (row, "case", "mix5"), (row["load"], "routes", [0] * 8), (rank, "rank", 7), (rank, "reference", False),
+            (rank, "one_stream", False), (arm, "progress", False), (arm, "replay_exact", False),
+            (arm["eager"], "fused", False), (arm["capture"], "capable", False),
+            (arm["eager"], "kernels", ["Stage1", "Stage2", "Combine"]), (arm["eager"], "compute_inter", 0),
+            (row["blocks"][0], "arm", "local"), (row["blocks"][0], "exact", False),
+            (row["blocks"][0], "per_rank", [[1., 1., 1.]] * 7), (row["blocks"][0]["per_rank"], 0, [1., 2., float("nan")]),
+            (rank["sha256"], "wire", ""), (rank, "sends", [0] * 416)]:
+        original = target[key]
+        target[key] = bad
+        with pytest.raises(ValueError):
+            petit_layer.check_common_record(timed, "timed")
+        target[key] = original
+    for key in rank["sha256"]:
+        original = rank["sha256"][key]
+        rank["sha256"][key] = "c" * 64
+        with pytest.raises(ValueError, match="drift"):
+            petit_layer.check_common_record(timed, "timed", check)
+        rank["sha256"][key] = original
+    marked = common_record(monkeypatch, "diagnostic")
+    diag = marked["results"][0]["blocks"][0]["per_rank"][0]
+    del diag["device_ms"]["gate_up"]
+    with pytest.raises(ValueError, match="diagnostic"):
+        petit_layer.check_common_record(marked, "diagnostic", check)
+
+
+def test_common_prompt_input_refusals(monkeypatch, tmp_path):
+    import torch
+    args = common_args(monkeypatch)
+    path = tmp_path / "wrong.expert-load.pt"
+    torch.save(dict(logical_count=torch.ones(40, 384, dtype=torch.int64)), path)
+    args.counts = [str(path)] * 8
+    with pytest.raises(ValueError, match="layer 9 counts"):
+        petit_layer.common_inputs(args)
+    plans = dict(placed=torch.arange(416), replanned=torch.arange(416).roll(1))
+    assert petit_layer.common_excluded("mix4", plans) is None
+    assert petit_layer.common_excluded("idle", plans).tolist() == list(range(52)) + [415]
+    rows = [1] * 7 + [0]
+    sends = [dict(sends=[6 * n] + [0] * 415) for n in rows]
+    with pytest.raises(ValueError, match="empty destination"):
+        petit_layer.common_load(sends, rows)
+
+
+def test_common_prompt_diagnostic_fork():
+    import torch
+    from contextlib import nullcontext
+    marks = []
+    x = torch.ones((3, 2), dtype=torch.bfloat16)
+    out = torch.empty_like(x)
+    fork = types.SimpleNamespace(scope=lambda **kw: nullcontext(fork), branch=nullcontext)
+    call = petit_layer.with_shared_expert(lambda: 2 * x, "fork", lambda t: t, x, out, fork, lambda t: t, marks.append)
+    assert torch.equal(call(), 2 * x)
+    assert torch.equal(out, 3 * x)
+    assert marks == ["router", "down", "routed", "join"]

@@ -463,3 +463,75 @@ python3 "$TK/tokenspeed/petit-layer/petit_layer.py" --compare-exact "$D"/petit-r
 ```
 
 The JSON adds `"experiment": "fused_prompt"` and `results[].per_rank[].fused_prompt` (false off, true on). Both phases retain launch geometry, input, routed and final output digests and the three refreshes plus the timed-input reference. The weighted route-i8 check must pass exactly. BF16 remains diagnostic. Each precheck result has `timing_ms={}`, while a timed result has only `timing_ms.eager`. The CSV switch label includes `experiment=fused_prompt`. The campaign reader can keep calling `check_ready_record(record)` to validate each placed record and normalize its plan before comparing a timed side to its own precheck.
+
+## Common prompt experiment
+
+Use `--common-prompt` to compare three choices in **one EP8 process group per phase** on a prequalification build. The experiment holds each placement fixed, uses synthetic sparse expert weights and a router stand-in, and changes no production defaults. It cannot establish a served gain. Require the integrated distributed `-k common_prompt_ep8` test first, including live movement, mixed and empty peers, exact weighted returns and graph transitions. Require one pass and no skips on each rank.
+
+Only set `TOKENSPEED_PETIT_SHARE_INPUT=0` among Petit switches. Leave fusion and ready tiles absent. The driver uses the actual launch module returned by the distributed test. Between synchronized arms it sets `(kFusedPromptForced, kCommonPrompt)` to `(False, False)` for off, `(None, False)` for local and `(None, True)` for common. The integrated tree must default to local and accept `min_num_tokens_per_gpu` at `kernel_moe_apply`. The experiment adds this argument beside the maximum in its copy of the test closure if missing. Both come from the caller's counts. No collective is added to the layer. The harness synchronizes and gathers checks and samples outside the intervals.
+
+### Work and checks
+
+`common_vectors()` owns the cases. `COMMON_MIX` holds five complete Mix dispatches in a short slice of the admitted pipe-hour-H profile, 2026-12-28 at 19:02:41–53 UTC. Rank-zero timestamps identify each dispatch. The fields are logged input tokens including verification, new sequences, and running requests minus new sequences, in DP order. Four through eight ranks qualify at 26934–32768. These examples cover each eligibility count without weighting by frequency or selecting by duration. The two shortened cases retain the full caller counts and use upper bounds of 128 rows per new sequence plus six per decode request, clipped to the local extent. Completion flags are unavailable. The local extent still controls legal fusion and INT8 requests. A peer whose input shrinks below 4096 must still build an INT8-capable writer when the original maximum is large.
+
+The boundary pair replaces only the smallest mix7 input with 26933 or 26934, then rotates all eight roles. The idle stress case covers both return formats and excludes the union of experts on rank 0 in the two maps, giving a fused-eligible source no inbound work and an empty source inbound work. There is no uniform sweep. Each of the 24 vectors runs on both snapshots. The first is the placed screen's 416-slot two-objective map. The second runs TokenSpeed's vector LPT planner on the all-step layer 9 counts as a single objective. These are fixed models of placement, not recovered live maps. Both use layer 9 of the same eight all-step records from the placed screen, in DP0–7 order. The owner checks the int64 row digests, draws six distinct logical experts per token with seed equal to source rank, maps each route by TokenSpeed's per-route hash and installs the logical sparse weights at the corresponding slots.
+
+Before measurements each rank checks eager and captured launches and replays on the same heap. It checks the requested precision, capable writer, producer count, compute width, observed kernel sequence, dispatch and fused progress, and actual slot sends. The off result must pass the distributed test's exact weighted reference. Match the useful wire bytes (5280 for flagged rows, 10240 for BF16), BF16 routed output, shared sum against one stream, and the dependent V4.1 residual update byte for byte. The graph replay overwrites poisoned destinations. Check all four shared MLPs in eager mode and the first in capture. Each measured block checks progress and the final outputs again. The reader compares all per-rank digests and checks across phases, and logical inputs and outputs across plans. Any failure invalidates the comparison.
+
+### Wrapper interface
+
+Use the campaign's `SCREEN=common` wrapper in a single eight-GPU lease with separate admission windows for distributed qualification, precheck, timed and diagnostic runs. The following is the interface inside that wrapper once qualification passes. Set TK to this toolkit, CT to the campaign tools, T to the clean integrated tree, RECS to the input directory, PLAN to the 416-slot plan, REC to a fresh absolute run directory, PORT_P to the reserved rendezvous port and DL to the UTC deadline. The wrapper supplies the lease, process checks, grace renewals, admission and telemetry. A single `--petit` entry runs all three arms. Use the same arguments and paths in every phase. The runner requires `--petit-tokens` as a transport argument. Use 32768 (also accepts the older 32768,26934) without adding any uniform case.
+
+```bash
+set -euo pipefail
+: "${TK:?}" "${CT:?}" "${T:?}" "${RECS:?}" "${PLAN:?}" "${REC:?}" "${PORT_P:?}" "${DL:?}" "${GPU_LEASE_GRACE_FILE:?}"
+PL="$TK/tokenspeed/petit-layer/petit_layer.py"
+counts=("$RECS"/1798199021.961562-DP{0,1,2,3,4,5,6,7}-TP0.expert-load.pt)
+args="--common-prompt --profile dsv41_flash_r32 --active-ranks 8 --capacity 32768 --layers 4 --weights same --seed 0"
+args+=" --shared-expert fork --router-standin --exact-io --warmup 10 --iters 50 --reps 3"
+args+=" --routing counts --replica-dispatch hash --mode eager --count-kind all --reference route-i8"
+files=()
+for phase in check timed diagnostic; do
+    touch "$GPU_LEASE_GRACE_FILE"
+    dir="$REC/$phase"
+    extra=--check-only
+    if [[ $phase != check ]]; then
+        printf -v extra '%s %q' --common-check "${files[0]}"
+        if [[ $phase == diagnostic ]]; then extra+=" --diagnostic"; fi
+    fi
+    python3 "$CT/bench-lease.py" --toolkit "$TK" --deadline-utc "$DL" --heartbeat 30 --out "$dir" \
+        --petit common "$T" TOKENSPEED_PETIT_SHARE_INPUT=0 --petit-layers 9 --petit-counts "${counts[@]}" \
+        --petit-placement "$PLAN" --petit-tokens 32768 --petit-port "$PORT_P" --petit-nproc 8 \
+        --petit-reps 1 --petit-timeout 14400 --petit-unmarked --petit-args "$args $extra"
+    python3 "$TK/serving/gpu_admission.py" rejudge --window "$dir/win/petit-rep1-L9-common"
+    files+=("$dir/petit-rep1/L9-common.json")
+    nice -n 19 taskset -c 224-255 python3 "$PL" --read-common "${files[@]}"
+done
+```
+
+`--common-check CHECK.json` additionally binds each timed or diagnostic case to the prior precheck before sampling. Each invocation independently checks its own three arms. Use `--read-common CHECK.json [TIMED.json [DIAGNOSTIC.json]]` in that order, also after the lease. The reader refuses incomplete cases, settings or input drift, bad checks, fallback, order changes and invalid samples. It prints loads, repetition rows, diagnostic events if provided, and the median ratios and opposite-extreme ranges from `numerics/range_compare.py`. Only the timed phase contributes timing samples. Do not feed these multi-arm records to the uniform `--rows` or `--compare-exact` modes.
+
+For CPU inspection, use the guarded Python environment in “Declaring 8-bit prompt returns” with the same T and TK. Set the shell variables above for the input records and plan. No lease is needed for these checks.
+
+```bash
+set -euo pipefail
+: "${TK:?}" "${T:?}" "${RECS:?}" "${PLAN:?}" "${XDG_CACHE_HOME:?}"
+export TS_SRC="$T" TS_KERNEL_TEST="$T/tokenspeed-kernel/test" CPU_TESTS_PLATFORM_STANDIN=1
+export PYTHONPATH="$TK/tokenspeed/cpu-tests:$T/tokenspeed-kernel/python:$T/tokenspeed-kernel-amd/python:$T/python"
+export PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
+cpu=(nice -n 19 taskset -c 224-255 "$TK/board/no-gpu/no-gpu-run" --)
+"${cpu[@]}" python3 -m pytest -q -p no:cacheprovider "$TK/tokenspeed/petit-layer/test_petit_layer.py" -k 'common_prompt or route_i8_reference or compare_exact or test_ready or fused_prompt or extract_closures or shared_expert_fork or router_standin'
+TOKENSPEED_PETIT_SHARE_INPUT=0 "${cpu[@]}" python3 "$TK/tokenspeed/petit-layer/petit_layer.py" \
+    --common-prompt --route-summary --tokens 32768 --profile dsv41_flash_r32 --active-ranks 8 --capacity 32768 \
+    --mode eager --layers 4 --weights same --seed 0 --shared-expert fork --router-standin --exact-io \
+    --reference route-i8 --count-kind all --replica-dispatch hash --routing counts --count-layer 9 \
+    --placement "$PLAN" --counts "$RECS"/1798199021.961562-DP{0,1,2,3,4,5,6,7}-TP0.expert-load.pt --warmup 10 --iters 50 --reps 3
+```
+
+### Clocks and interpretation
+
+Each timing repetition rotates the first arm, starting at (case index + repetition) modulo three in off, local, common order. The endpoint order alternates. Two independent unmarked intervals end at the shared addition and at `v41_hc_post` respectively. Every call in the second interval consumes the sum with four copies of the input as residual, unit post coefficients and identity mixing. It measures one real dependent operation, not the next complete layer. The idle rank still runs Petit and skips empty arithmetic. After ten warmup blocks, each of 50 samples spans four calls using the same routed weights and four seeded shared MLPs. Divide by four and take the maximum of eight local elapsed times per sample before taking the repetition median. This is not the difference of absolute timestamps on different devices. There are no timing marks inside either interval.
+
+`--diagnostic` records a separate single call per arm and repetition after warmup. `device_ms` gives local event offsets from a synchronized anchor, including router completion, projection and combine launches, routed completion, shared gate/up and down ends, join, addition and consumption. The fused launch exposes only its outside edges. Separate combine start is a proxy for arrival, not a publication timestamp. Use `anchor_before_ns` and `anchor_after_ns` on the shared host monotonic clock to bracket the origin of each rank's offsets. Alignment is approximate and includes calibration uncertainty, event overhead and clock drift. Use a correlated kernel trace for fine cross-device order. The reader preserves source-to-slot counts and reports destination routes, hottest slot, 32-row blocks and 128-row tiles, with rounding per slot. Only the fused path uses the 128-row scheduling unit here.
+
+Record command and admission verdicts, foreign processes, sampler gaps and per-GPU KFD evictions for every window. Enable `GPU_JOB_GPU_METRICS_EVERY_S=1 GPU_JOB_LEASE_STATUS_EVERY_S=5 GPU_JOB_HOST_CPU_EVERY_S=5` on the lease owner. Use `profiling/gpu_activity.py gpu-window` for sclk, mclk, power, temperature and busy samples by PCI bus, plus its eviction timeline and host memory records. Block `start_utc_ns` and `end_utc_ns` are rank-zero host brackets for correlation, not device durations. Missing samples cannot establish equal clocks. Compare unchanged dispatches first. Trace waits to the work or arrival that caused them and give them no separate credit.

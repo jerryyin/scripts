@@ -16,6 +16,8 @@ timed and checked on the layer) are described in --help and in README.md.
 Analysis modes (no GPU):
   petit_layer.py --route-summary --profile dsv41_flash_r32 --tokens T,... --routing dest1|dest4|dest6|counts
                  EP8 physical route counts on CPU with the timed draw and optional placement (no --out)
+  petit_layer.py --read-common CHECK.json [TIMED.json [DIAGNOSTIC.json]]
+                 validate the matched --common-prompt experiment and reduce its unmarked repetitions
   petit_layer.py --compare-exact OFF.json ON.json [--switch NAME]
                  compare --exact-io records (input sharing by default, ready tiles or fused prompt with references)
   petit_layer.py --rows ROWS.csv OUT.json [OUT.json ...]   one CSV row per repetition of each result
@@ -62,6 +64,7 @@ import hashlib
 import importlib.util
 import inspect
 import json
+import math
 import os
 import random
 import re
@@ -70,6 +73,7 @@ import sys
 import textwrap
 import time
 import types
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -748,6 +752,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--check-only", action="store_true",
                     help="run --exact-io checks including capture and replay without timing repetitions "
                          "or stage marks (even when the runner adds --stages)")
+    ap.add_argument("--common-prompt", action="store_true",
+                    help="EXPERIMENT: matched off/local/common EP8 vectors and two placements (README)")
+    ap.add_argument("--common-check", metavar="CHECK.json",
+                    help="match each --common-prompt case to its prior precheck before measurement")
+    ap.add_argument("--diagnostic", "--common-diagnostic", action="store_true",
+                    help="separate marked --common-prompt run without timing repetitions")
     ap.add_argument("--unmarked-only", action="store_true",
                     help="time only the original whole call even when the runner adds --stages")
     ap.add_argument("--skew", type=float, default=0.5, help="exponent S of --routing skew")
@@ -854,6 +864,10 @@ def parse_args(argv=None) -> argparse.Namespace:
                          "the interpreter's teardown is still skipped")
     ap.add_argument("--out", help="output JSON (written by rank 0)")
     a = ap.parse_args(argv)
+    if a.common_check and (not a.common_prompt or a.check_only or a.route_summary):
+        ap.error("--common-check requires a common timing or diagnostic run")
+    if a.diagnostic and not a.common_prompt:
+        ap.error("--diagnostic needs --common-prompt")
     if a.check_only and (not a.exact_io or a.hops or a.weights == "random"):
         ap.error("--check-only needs --exact-io with a timed-input reference and no --hops")
     if a.check_only or a.unmarked_only:
@@ -863,7 +877,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     if a.capacity < 1 or a.capacity % 32:
         ap.error("--capacity must be a positive multiple of 32 (Petit rounds capacities to 32-row blocks)")
     if a.route_summary:
-        if a.routing not in (*DESTINATIONS, "counts") or a.switch_to or a.exact_io or a.out:
+        if a.routing not in (*DESTINATIONS, "counts") or a.switch_to or (a.exact_io and not a.common_prompt) or a.out:
             ap.error("--route-summary needs dest1/dest4/dest6 or counts, without --out, --switch-to or --exact-io")
     elif not a.out:
         ap.error("--out is required")
@@ -873,11 +887,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     if a.reference == "route-i8":
         if a.profile not in SHARED_EXPERT_PROFILES or a.active_ranks not in (None, 8):
             ap.error("--reference route-i8 needs dsv41_flash or dsv41_flash_r32 with eight active ranks")
-        if a.route_summary or a.switch_to or a.candidates or a.stage2_tile != "petit" or a.post != "none":
+        if ((a.route_summary and not a.common_prompt) or a.switch_to or a.candidates
+                or a.stage2_tile != "petit" or a.post != "none"):
             ap.error("--reference route-i8 needs the layer check with Petit's own tiles and no --post")
     if a.exact_io and a.shared_expert != "fork":
         ap.error("--exact-io needs --shared-expert fork")
-    if not a.route_summary and not a.ts_src:
+    if (not a.route_summary or a.common_prompt) and not a.ts_src:
         ap.error("--ts-src (or $TS_SRC) is required")
     if a.reps < 3:
         ap.error("--reps must be >= 3")
@@ -925,6 +940,10 @@ def parse_args(argv=None) -> argparse.Namespace:
             ap.error(f"--candidates {bad}: use GEOMETRY/TILE with {GEOMETRIES} and {tuple(STAGE1_TILES)}")
     try:
         a.tokens = check_tokens(dist_timing.parse_int_list(a.tokens), a.capacity)
+        if a.common_prompt:
+            common_settings(vars(a), petit_switches())
+        else:
+            del a.common_prompt, a.diagnostic, a.common_check
     except ValueError as error:
         ap.error(str(error))
     return a
@@ -1105,7 +1124,7 @@ def router_standin(hidden: int, device, seed: int = 0):
     return route
 
 
-def with_shared_expert(fn, mode: str, mlp, x, out, fork=None, router=None):
+def with_shared_expert(fn, mode: str, mlp, x, out, fork=None, router=None, mark=None):
     """fn (one Petit call, returning its routed rows) with the shared expert mlp(x) and the model's
     torch.add(routed, shared, out=out); returns the routed rows, so the test's checks still compare Petit's
     output with its reference (with_shared_expert_check compares out with one stream). fork: TokenSpeed's
@@ -1134,8 +1153,14 @@ def with_shared_expert(fn, mode: str, mlp, x, out, fork=None, router=None):
     def call():
         if router is not None and (mode not in ROUTER_INSIDE_MODES or x.shape[0] == 0):
             router(x)
+        if mark:
+            mark("router")
         if x.shape[0] == 0:
-            return fn()
+            result = fn()
+            if mark:
+                mark("routed")
+                mark("join")
+            return result
         if mode == "fork-before-router":
             with fork.scope(enable=True, fork_in_hip_graph=True) as f:
                 router(x)
@@ -1174,10 +1199,16 @@ def with_shared_expert(fn, mode: str, mlp, x, out, fork=None, router=None):
             if not branch_last:
                 with f.branch():
                     shared = mlp(x)
+                    if mark:
+                        mark("down")
             routed = fn()
+            if mark:
+                mark("routed")
             if branch_last:
                 with f.branch():
                     shared = mlp(x)
+        if mark:
+            mark("join")
         torch.add(routed, shared, out=out)
         return routed
     return call
@@ -1236,7 +1267,7 @@ def hop_module(module) -> None:
                          "(lib.moe.rocm.mega_moe.kPetitTrace / MegaMoETracePingRun)")
 
 
-def load_test(ts_src: Path):
+def load_test(ts_src: Path, *, common_prompt=False):
     path = ts_src / TEST_REL
     sys.path.insert(0, str(ts_src / "tokenspeed-kernel" / "test"))  # the test's `from utils import ...`
     spec = importlib.util.spec_from_file_location("petit_distributed_test", path)
@@ -1245,6 +1276,8 @@ def load_test(ts_src: Path):
     spec.loader.exec_module(module)
     source = path.read_text()
     closures = extract_closures(source)
+    if common_prompt:
+        closures = common_closures(closures)
     factory = ("def _closures(x, ids, weights, profile, rank, ws, device, count, counts, plan, layer):\n"
                + textwrap.indent(closures, "    ") + "    return refresh, run\n")
     exec(compile(factory, f"{path}:refresh/run", "exec"), module.__dict__)
@@ -1517,7 +1550,7 @@ def destination_ids(count: int, rank: int, routing: str, seed: int):
     return dest * 52 + (6 * row + torch.arange(6)) % 52
 
 
-def make_timed_routing(a, profile, ws, rank, device, mod=None):
+def make_timed_routing(a, profile, ws, rank, device, mod=None, *, placement_override=None):
     """Return the rank's draw function and input file digests for timing or CPU inspection."""
     import torch
     if a.routing in DESTINATIONS and (ws, profile.experts, profile.top_k) != (8, 416, 6):
@@ -1531,6 +1564,8 @@ def make_timed_routing(a, profile, ws, rank, device, mod=None):
         logical = profile.experts
         if a.placement is not None:
             row, logical = placement_row(a.placement, a.count_layer, profile.experts)
+            if placement_override is not None:
+                row = placement_override
             routing_inputs["placement"] = {a.placement: dist_timing.file_sha256(a.placement)}
             if logical == profile.experts:
                 slots = placement_slots(a.placement, a.count_layer, profile.experts)
@@ -1544,7 +1579,7 @@ def make_timed_routing(a, profile, ws, rank, device, mod=None):
         routing_inputs["counts"] = {str(f): dist_timing.file_sha256(f) for f in count_files(a.counts)}
         routing_inputs["count_kind"] = a.count_kind
 
-    def timed_routing(count):
+    def timed_routing(count, *, exclude=None):
         if a.routing == "test":
             return mod._routing(count, rank + a.seed, profile, ws, device)
         gen = torch.Generator(device="cpu").manual_seed(a.seed * 1009 + rank)
@@ -1559,7 +1594,8 @@ def make_timed_routing(a, profile, ws, rank, device, mod=None):
             weight[order] = torch.arange(1, profile.experts + 1, dtype=torch.float32) ** -a.skew
             new_ids = torch.multinomial(weight.expand(count, -1), profile.top_k, replacement=False, generator=gen)
         elif a.routing == "counts":
-            new_ids = draw_counts(recorded, slots, count, profile.top_k, gen)
+            weight = recorded if exclude is None else recorded.index_fill(0, exclude, 0)
+            new_ids = draw_counts(weight, slots, count, profile.top_k, gen)
             if to_slots is not None:
                 new_ids = to_slots(new_ids)
         else:
@@ -1609,6 +1645,17 @@ def destination_summary(dests, histograms, routing, tokens):
 def route_summary_main(a):
     """Inspect the same physical draws as the EP8 benchmark, one source at a time on CPU."""
     profile = types.SimpleNamespace(experts=416, top_k=6)
+    if getattr(a, "common_prompt", False):
+        plans = common_inputs(a)
+        for label, row in plans.items():
+            draws = [make_timed_routing(a, profile, 8, r, "cpu", placement_override=row)[0] for r in range(8)]
+            for name, rows, counts in common_vectors():
+                exclude = common_excluded(name, plans)
+                sends = [dict(sends=routing_summary(draw(n, exclude=exclude)[0], profile, 8)[1].tolist())
+                         for n, draw in zip(rows, draws)]
+                print(json.dumps(dict(experiment="common_prompt", plan=label, case=name, rows=rows, counts=counts,
+                                      load=common_load(sends, rows))))
+        return 0
     draws = [make_timed_routing(a, profile, 8, r, "cpu")[0] for r in range(8)]
     for tokens in a.tokens:
         dests, histograms, loads = [], [], []
@@ -2708,8 +2755,572 @@ def read_rows(paths: list[str], where: list[str]) -> list[dict]:
     return rows
 
 
+# EXPERIMENT. Rank-ordered Mix inputs from pipe-hour-H, 2026-12-28 UTC.
+# Times are rank zero's log stamps. The last two fields are new sequences
+# and concurrent decode requests, not decoder-tail measurements.
+COMMON_MIX = {
+    "mix4": ("19:02:45.584673", [32768, 32768, 21303, 7557, 32768, 25970, 26903, 32758],
+             [11, 5, 8, 8, 9, 6, 9, 14], [67, 70, 79, 88, 69, 80, 80, 67]),
+    "mix5": ("19:02:44.231586", [32649, 32768, 25391, 16409, 32768, 22254, 32768, 32768],
+             [14, 7, 7, 8, 7, 6, 13, 12], [60, 74, 82, 80, 73, 81, 78, 66]),
+    "mix6": ("19:02:41.619492", [32768, 32768, 32768, 25376, 29961, 32768, 16963, 32768],
+             [5, 13, 15, 8, 11, 9, 7, 9], [58, 65, 66, 82, 78, 80, 79, 65]),
+    "mix7": ("19:02:53.359313", [31763, 32768, 32768, 18317, 32768, 32768, 32768, 29727],
+             [8, 5, 6, 9, 6, 5, 8, 9], [81, 58, 80, 76, 68, 60, 67, 73]),
+    "mix8": ("19:02:50.773435", [32768, 32768, 32768, 31813, 32768, 32768, 32768, 29086],
+             [13, 12, 10, 12, 7, 8, 7, 12], [77, 66, 71, 75, 69, 63, 72, 76]),
+}
+COMMON_ARMS = ("off", "local", "common")
+COMMON_ENDPOINTS = ("add", "consumer")
+COMMON_PLANS = {"placed": "3ee25e70d7e6664ebe56b355c7288167f4c0d0f93f684b149e08b2c1d471fb8e",
+                "replanned": "aec6c9c7c361d0f7d91b4ac2311f056495916f1d8a80011cd5255da662a9a243"}
+COMMON_COUNTS = "76f69d31a7a44279cb41b67acc55387a15a8a783cf0d591b52cd1a411f97678f"
+
+
+def common_vectors():
+    """Local input extents and the counts available to the caller, in collective order."""
+    for name, (_, full, new, decode) in COMMON_MIX.items():
+        yield name, full, full
+        if name in ("mix4", "mix8"):
+            short = [min(n, 128 * p + 6 * d) for n, p, d in zip(full, new, decode)]
+            yield name + "-short", short, full
+    for shift in range(8):
+        for edge in (26933, 26934):
+            rows = COMMON_MIX["mix7"][1].copy()
+            rows[3] = edge
+            rows = rows[shift:] + rows[:shift]
+            yield f"edge{edge}-r{rows.index(edge)}", rows, rows
+    rows = [32768, 26934, 26933, 4096, 4095, 656, 1, 0]
+    yield "idle", rows, rows
+
+
+def common_settings(args, switches):
+    if switches != {SHARE_INPUT: "0"}:
+        raise ValueError(f"common prompt requires only {SHARE_INPUT}=0 among Petit switches")
+    required = dict(profile="dsv41_flash_r32", mode="eager", capacity=32768, routing="counts",
+                    count_kind="all", count_layer=9, replica_dispatch="hash", weights="same", seed=0,
+                    layers=4, reference="route-i8", shared_expert="fork", router_standin=True, exact_io=True,
+                    post="none", candidates=None, stage2_tile="petit", stages=False, hops=False, common_prompt=True)
+    if (any(args[k] != v for k, v in required.items()) or args["active_ranks"] not in (8, None)
+            or not args["placement"] or not args["counts"] or args["tokens"] not in ([32768], [32768, 26934])
+            or (args["check_only"] and args["diagnostic"]) or args["reps"] < 3
+            or args["iters"] < 1 or args["warmup"] < 1):
+        raise ValueError("common prompt needs placed layer 9 eager settings, separate check and diagnostic runs")
+    return "check" if args["check_only"] else "diagnostic" if args["diagnostic"] else "timed"
+
+
+def common_schedule(phase, reps, index):
+    if phase == "check":
+        return
+    for rep in range(reps):
+        offset = (index + rep) % 3
+        order = COMMON_ARMS[offset:] + COMMON_ARMS[:offset]
+        endpoints = COMMON_ENDPOINTS if (index + rep) % 2 == 0 else COMMON_ENDPOINTS[::-1]
+        for endpoint in (("diagnostic",) if phase == "diagnostic" else endpoints):
+            for arm in order:
+                yield rep, endpoint, arm
+
+
+def expected_common_launch(arm, rows, counts):
+    eligible = 26934 <= rows <= 32768
+    fused = eligible and (arm == "local" or arm == "common" and min(counts) >= 26934)
+    decode = 0 < rows <= 1024
+    kernels = (["Stage12Combine"] if fused else ["Stage12", "Combine"] if decode
+               else ["Stage1", "Stage2", "Combine"])
+    return dict(fused=fused, capable=max(counts) >= 4096, i8=rows >= 4096, kernels=kernels,
+                producers=192 if rows < 512 else 56, compute_inter=2304 if fused or decode else 0)
+
+
+def select_common_arm(module, arm):
+    if arm not in COMMON_ARMS or not hasattr(module, "kCommonPrompt") or not hasattr(module, "kFusedPromptForced"):
+        raise ValueError("common prompt needs the integrated Petit implementation and a known arm")
+    module.kFusedPromptForced = False if arm == "off" else None
+    module.kCommonPrompt = arm == "common"
+
+
+@contextmanager
+def observe_common_launch(module, expected, mark=None):
+    """Observe actual kernel[grid] calls and format requests outside unmarked repetitions."""
+    from unittest.mock import patch
+    seen = []
+    requests = []
+    cls = module.MegaMoESolutionAdapter
+    original = cls.Kernels
+
+    def request(adapter, external, m64, w8, reduce_routes, **kw):
+        if (not reduce_routes or kw.get("ready_tiles") or kw.get("share_input")
+                or kw.get("fused_prompt") and (kw.get("input_bf16") or not external)):
+            raise ValueError("unexpected common prompt input or reduction mode")
+        requests.append(dict(producers=adapter.Config.kProducerBlocks, fused=kw.get("fused_prompt", False),
+                             capable=kw.get("route_i8_capable", False),
+                             i8=kw.get("route_i8", False), compute_inter=kw.get("compute_inter", 0)))
+        return original(adapter, external, m64, w8, reduce_routes, **kw)
+
+    def observe(name):
+        if name.endswith(".start"):
+            seen.append(name.split(".")[0])
+        if mark:
+            mark(name)
+
+    with ExitStack() as stack:
+        stack.enter_context(patch.object(cls, "Kernels", request))
+        stack.enter_context(patch.object(Stages, "mark", observe))
+        for kernel in ("Stage1", "Stage2", "Stage12", "Stage12Combine", "Combine"):
+            name = "MegaMoE" + kernel
+            wrapper = _MarkedLaunch(getattr(module, name), kernel + ".start", kernel + ".end")
+            stack.enter_context(patch.object(module, name, wrapper))
+        yield requests
+    if len(requests) != 1:
+        raise ValueError(f"expected one Petit request, got {requests}")
+    requests[0]["kernels"] = seen
+    if requests[0] != expected:
+        raise ValueError(f"wrong launch: got {requests[0]}, expected {expected}")
+
+
+def common_inputs(a):
+    """Verify the logical load by source and both physical-to-logical rows, independent of torch.save metadata."""
+    import torch
+    files = count_files(a.counts)
+    sources = torch.stack([load_counts([str(f)])[9] for f in files])
+    if output_digest([sources]) != COMMON_COUNTS:
+        raise ValueError("wrong all-step layer 9 counts or source order")
+    row, logical = placement_row(a.placement, 9, 416)
+    fresh = vector_lpt_module(a.ts_src).rebalance_experts(sources.sum(0)[None, None, :], 416, 8)[0][0]
+    plans = dict(placed=row, replanned=fresh)
+    if logical != 384 or {k: output_digest([v]) for k, v in plans.items()} != COMMON_PLANS:
+        raise ValueError("wrong placement snapshot")
+    return plans
+
+
+def common_excluded(name, plans):
+    """In the idle stress case, rank zero receives nothing in either placement."""
+    import torch
+    if name == "idle":
+        return torch.cat([row[:52] for row in plans.values()]).unique()
+    return None
+
+
+def common_load(per_rank, rows):
+    """Destination work from the checked physical sends, preserving the full 8 by 416 matrix."""
+    if len(per_rank) != 8:
+        raise ValueError("incomplete EP8 record")
+    sends = [v["sends"] for v in per_rank]
+    for n, sent in zip(rows, sends):
+        if len(sent) != 416 or any(type(x) is not int or x < 0 for x in sent) or sum(sent) != n * 6:
+            raise ValueError("invalid per-slot sends")
+    slots = list(map(sum, zip(*sends)))
+    by_rank = [slots[i:i + 52] for i in range(0, 416, 52)]
+    if rows[-1] == 0 and (sum(by_rank[0]) or not sum(by_rank[-1])):
+        raise ValueError("need an empty destination and an idle source with inbound work")
+    return dict(routes=list(map(sum, by_rank)), hottest_slot=list(map(max, by_rank)),
+                blocks32=[sum((x + 31) // 32 for x in group) for group in by_rank],
+                tiles128=[sum((x + 127) // 128 for x in group) for group in by_rank])
+
+
+def common_rank_check(v, rank, rows, counts):
+    if v["rank"] != rank or v["reference"] is not True or v["one_stream"] is not True:
+        raise ValueError(f"rank {rank}: unsuccessful independent check")
+    keys = {"input", "wire", "routed", "add", "consumer", "logical"}
+    if set(v["sha256"]) != keys or any(not re.fullmatch("[0-9a-f]{64}", h) for h in v["sha256"].values()):
+        raise ValueError(f"rank {rank}: incomplete exact outputs")
+    for arm in COMMON_ARMS:
+        check = v["arms"][arm]
+        expected = expected_common_launch(arm, rows[rank], counts)
+        if (check["eager"] != expected or check["capture"] != expected or check["replay_exact"] is not True
+                or check["eager_exact"] is not True or check["progress"] is not True):
+            raise ValueError(f"rank {rank}: {arm} wrong launch, progress or output")
+
+
+def common_diagnostic_check(diag, launch, rows):
+    names = [k + suffix for k in launch["kernels"] for suffix in (".start", ".end")]
+    main = ["begin", "router", *names, "routed", "join", "add", "consumer"]
+    shared = ["router", "gate_up", "down", "join"] if rows else []
+    t = diag["device_ms"]
+    if (set(t) != set(main + shared) or any(not math.isfinite(x) or x < 0 for x in t.values())
+            or any(t[a] > t[b] for path in (main, shared) for a, b in zip(path, path[1:]))
+            or not 0 < diag["anchor_before_ns"] <= diag["anchor_after_ns"] <= diag["finished_ns"]
+            or diag["launch"] != launch):
+        raise ValueError("invalid diagnostic events or launch")
+
+
+def check_common_header(record, phase, baseline):
+    args = record["args"]
+    if ((phase == "check" and args["common_check"]) or record["test"]["path"] != TEST_REL
+            or not record["runtime"]["torch"] or not record["runtime"]["hip"]
+            or any(not re.fullmatch("[0-9a-f]{64}", record["test"][k]) for k in ("sha256", "closures_sha256"))
+            or args["route_summary"] or not args["ts_src"] or not args["out"]):
+        raise ValueError("missing common prompt provenance")
+    if (record["experiment"] != "common_prompt" or record["phase"] != phase or record["all_pass"] is not True
+            or phase != common_settings(args, record["petit_switches"])
+            or record["counts_sha256"] != COMMON_COUNTS or record["plans"] != COMMON_PLANS
+            or len(record["runtime"]["devices"]) != 8
+            or any(not dev.startswith("gfx950") for dev in record["runtime"]["devices"])):
+        raise ValueError("wrong experiment, environment, phase or inputs")
+    for owner in ("tokenspeed", "toolkit"):
+        source = record[owner]
+        if source["dirty_paths"] or not re.fullmatch("[a-f0-9]{40}", source["commit"]):
+            raise ValueError(f"unknown or dirty {owner}")
+    if baseline is not None:
+        ignore = {"args", "phase", "results", "gpus"}
+        if (args.keys() != baseline["args"].keys()
+                or {k: v for k, v in record.items() if k not in ignore} !=
+                {k: v for k, v in baseline.items() if k not in ignore}
+                or any(args[k] != baseline["args"][k] for k in args
+                       if k not in ("out", "check_only", "diagnostic", "traced_exit", "common_check"))):
+            raise ValueError("precheck settings or revision drift")
+
+
+def check_common_record(record, phase, baseline=None):
+    """Validate every rank and repetition before reducing the unmarked samples."""
+    check_common_header(record, phase, baseline)
+    args = record["args"]
+    cases = [(plan, *case) for plan in COMMON_PLANS for case in common_vectors()]
+    if len(record["results"]) != len(cases):
+        raise ValueError("incomplete vector or placement coverage")
+    summary = []
+    for i, (result, (plan, name, rows, counts)) in enumerate(zip(record["results"], cases)):
+        checks = result["per_rank"]
+        if ([result[k] for k in ("plan", "case", "rows", "counts")] != [plan, name, rows, counts]
+                or result["load"] != common_load(checks, rows)):
+            raise ValueError(f"{name}: shape or load drift")
+        if baseline is not None and checks != baseline["results"][i]["per_rank"]:
+            raise ValueError(f"{name}: precheck input, launch or output drift")
+        for rank, v in enumerate(checks):
+            common_rank_check(v, rank, rows, counts)
+            if plan == "replanned":
+                other = record["results"][i - len(cases) // 2]["per_rank"][rank]
+                for k in ("logical", "routed", "wire", "add", "consumer"):
+                    if v["sha256"][k] != other["sha256"][k]:
+                        raise ValueError(f"{name}: placement changed logical inputs or results")
+        schedule = list(common_schedule(phase, args["reps"], i))
+        if len(result["blocks"]) != len(schedule):
+            raise ValueError(f"{name}: incomplete repetitions")
+        for block, (rep, endpoint, arm) in zip(result["blocks"], schedule):
+            samples = block["per_rank"]
+            if ([block[k] for k in ("rep", "endpoint", "arm")] != [rep, endpoint, arm]
+                    or not 0 < block["start_utc_ns"] < block["end_utc_ns"]
+                    or len(samples) != 8 or block["exact"] is not True):
+                raise ValueError(f"{name}: wrong arm order, ranks or postcheck")
+            if phase == "diagnostic":
+                for rank, diag in enumerate(samples):
+                    common_diagnostic_check(diag, checks[rank]["arms"][arm]["eager"], rows[rank])
+            else:
+                if any(len(s) != args["iters"] or any(type(x) not in (int, float) or not math.isfinite(x)
+                                                      or x <= 0 for x in s) for s in samples):
+                    raise ValueError(f"{name}: invalid timing")
+                reduced = dist_timing.reduce_repetition(samples)
+                summary.append(dict(experiment="common_prompt", plan=plan, case=name, endpoint=endpoint,
+                                    rep=rep, arm=arm, start_utc_ns=block["start_utc_ns"],
+                                    end_utc_ns=block["end_utc_ns"], **reduced))
+    return summary
+
+
+def read_common(paths):
+    if not 1 <= len(paths) <= 3:
+        raise ValueError("use --read-common CHECK.json [TIMED.json [DIAGNOSTIC.json]]")
+    check = None
+    summaries = []
+    for path, phase in zip(paths, ("check", "timed", "diagnostic")):
+        record = json.loads(Path(path).read_text())
+        summaries.extend(check_common_record(record, phase, check))
+        if check is None:
+            check = record
+    print(f"experiment=common_prompt exact_io=True phases={len(paths)} cases={len(check['results'])}")
+    for case in check["results"]:
+        print(json.dumps(dict(experiment="common_prompt", case=case["case"], plan=case["plan"], load=case["load"])))
+    for row in summaries:
+        print(json.dumps(row, allow_nan=False))
+    if len(paths) == 3:
+        for result in record["results"]:
+            for block in result["blocks"]:
+                print(json.dumps(dict(experiment="common_prompt", case=result["case"], plan=result["plan"], **block),
+                                 allow_nan=False))
+    if summaries:
+        compare = _range_compare().compare
+        for result in check["results"]:
+            for endpoint in COMMON_ENDPOINTS:
+                key = dict(plan=result["plan"], case=result["case"], endpoint=endpoint)
+                values = {}
+                for arm in COMMON_ARMS:
+                    ms = [s["max_over_ranks_median_ms"] for s in summaries if s["arm"] == arm
+                          and all(s[k] == v for k, v in key.items())]
+                    values[arm] = (statistics.median(ms), min(ms), max(ms))
+                for a, b in (("common", "local"), ("common", "off"), ("local", "off")):
+                    print(json.dumps(dict(experiment="common_prompt", **key, comparison=f"{a}/{b}",
+                                          **compare(values[a], values[b]))))
+
+
+def common_closures(source):
+    """Add the minimum only to the experiment's copy of the distributed test closure."""
+    maximum = "max_num_tokens_per_gpu=max(counts),"
+    minimum = "min_num_tokens_per_gpu=min(counts),"
+    if source.count(maximum) != 1:
+        raise ValueError("distributed test must pass the common maximum at kernel_moe_apply")
+    if "min_num_tokens_per_gpu" in source:
+        if source.count(minimum) != 1:
+            raise ValueError("unrecognized common minimum in test closure")
+        return source
+    return source.replace(maximum, maximum + " " + minimum)
+
+
+def common_equal(actual, expected, where):
+    import torch
+    if (len(actual) != len(expected) or any(a.dtype != b.dtype or a.shape != b.shape
+            or not torch.equal(a.view(torch.uint8), b.view(torch.uint8)) for a, b in zip(actual, expected))):
+        raise ValueError(f"common prompt byte mismatch: {where}")
+
+
+def common_gather(value):
+    import torch.distributed as dist
+    gathered = [None] * 8
+    dist.all_gather_object(gathered, value)
+    return gathered
+
+
+def common_diagnostic(module, expected, mlp, call, n):
+    """One marked fork. Bracket the completed anchor on the host's shared monotonic clock."""
+    import torch
+    import torch.distributed as dist
+    events = EagerMarks()
+
+    def mark(name):
+        if f"0:{name}" in events.names:
+            raise ValueError(f"duplicate diagnostic event {name}")
+        events.mark(name)
+
+    with observe_common_launch(module, expected, mark) as launches:
+        hook = mlp.gate_up_proj.register_forward_hook(lambda *_: mark("gate_up"))
+        try:
+            anchor = torch.cuda.Event(enable_timing=True)
+            torch.cuda.synchronize()
+            dist.barrier()
+            before = time.monotonic_ns()
+            anchor.record()
+            anchor.synchronize()
+            after = time.monotonic_ns()
+            mark("begin")
+            outputs = call(mark)
+            torch.cuda.synchronize()
+            finish = time.monotonic_ns()
+        finally:
+            hook.remove()
+    diag = dict(anchor_before_ns=before, anchor_after_ns=after, finished_ns=finish,
+                device_ms={k.removeprefix("0:"): anchor.elapsed_time(e) for k, e in zip(events.names, events.events)},
+                launch=launches[0])
+    common_diagnostic_check(diag, expected, n)
+    return outputs, diag
+
+
+def common_case(a, mod, profile, plan, layer, rank, device, module, workspace, mlps, fork, router,
+                row, draw, rows, counts, phase, index, exclude, precheck):
+    import torch
+    import torch.distributed as dist
+    from tokenspeed.runtime.models.deepseek_v41 import v41_hc_post
+
+    n = rows[rank]
+    x = torch.empty((n, profile.hidden), dtype=torch.bfloat16, device=device)
+    ids, weights = mod._routing(n, rank, profile, 8, device)
+    refresh, run = mod._closures(x, ids, weights, profile, rank, 8, device, n, counts, plan, layer)
+    refresh(0)
+    slots, values = draw(n, exclude=exclude)
+    ids.copy_(slots)
+    weights.copy_(values)
+    logical = row.to(device)[ids.long()]
+    sent = mod._expert_counts(ids, 416)
+    residual = x.unsqueeze(1).repeat(1, 4, 1)
+    post = torch.ones((n, 4), device=device, dtype=torch.float32)
+    comb = torch.eye(4, device=device).repeat(n, 1, 1)
+    added = [torch.empty_like(x) for _ in mlps]
+    inputs = (x, ids, weights, residual, post, comb)
+    frozen = [t.clone() for t in inputs]
+    layout = module._MegaMoESolution(workspace.config._solution_id).Workspace
+    raw = workspace.heap.local_tensor().view(torch.uint8)
+    offset = layout.kRankSymBufferBase + rank * layout.kSlotStride + layout.kRouteOutputSlotOffset
+    wire = raw[offset:offset + layout.kRouteOutputBytes].view(32768, 6, 10240)[:n, :, :5280 if n >= 4096 else 10240]
+
+    def words(start, size):
+        return raw[start:start + size * 4].view(torch.int32)
+
+    entries = words(layout.DirectPushEntryCountOffset(rank, 0), 256)
+    fused_entry = words(layout.kLocalOffsetBase + module.FusedPrompt.kEntry, 1)
+    epoch, entry = entries[0].item(), fused_entry.item()
+
+    def progress(launch, calls):
+        nonlocal epoch, entry
+        epoch += calls
+        entry += 256 * calls * int(launch["fused"])
+        if (entries.tolist() != [epoch] * 256 or fused_entry.item() != entry
+                or not torch.equal(mod._send_counts(layer, device, n)[:, epoch & 1], sent)):
+            raise ValueError(f"rank {rank}: wrong launch count, fused progress or route counts")
+        common_equal(inputs, frozen, "input drift")
+
+    def switch(arm):
+        torch.cuda.synchronize()
+        dist.barrier()
+        select_common_arm(module, arm)
+        return expected_common_launch(arm, n, counts)
+
+    def consume(out):
+        return v41_hc_post(out, residual, post, comb) if n else residual
+
+    calls = [with_shared_expert(run, "fork", mlp, x, out, fork, router) for mlp, out in zip(mlps, added)]
+
+    def invoke(i, consumer, mark=None):
+        fn = calls[i] if mark is None else with_shared_expert(run, "fork", mlps[i], x, added[i], fork, router, mark)
+        routed = fn()
+        if mark:
+            mark("add")
+        result = consume(added[i]) if consumer else None
+        if mark:
+            mark("consumer")
+        return routed, added[i], result
+
+    def block(consumer):
+        return [invoke(i, consumer) for i in range(a.layers)]
+
+    def check_outputs(outputs, consumer=True):
+        common_equal([wire], [bytes_off], "weighted returns")
+        for i, (routed, out, consumed) in enumerate(outputs):
+            common_equal([routed, out], [routed_off, sums[i]], "routed and added BF16")
+            if consumer:
+                common_equal([consumed], [consumers[i]], "residual update")
+
+    # Reference one logical draw, including the unflagged BF16 senders.
+    arms = {}
+    for arm in COMMON_ARMS:
+        launch = switch(arm)
+        if arm != "off":
+            torch.bitwise_not(bytes_off, out=wire)
+        with observe_common_launch(module, launch) as eager:
+            first = invoke(0, True)
+        progress(launch, 1)
+        if arm == "off":
+            bytes_off = wire.clone()
+            routed_off = first[0].clone()
+            mod._check_weighted_prompt(x, logical, weights, mod._PROFILES["dsv41_flash"], routed_off, n >= 4096)
+            sums = [routed_off + mlp(x) if n else routed_off for mlp in mlps]
+            consumers = [consume(out) for out in sums]
+            if not all(t.dtype == torch.bfloat16 and torch.isfinite(t).all().item()
+                       for t in [routed_off, *sums, *consumers]):
+                raise ValueError("invalid off reference")
+        check_outputs([first])
+        # Warm the other shared MLPs before capturing. Reuse this heap across cases.
+        check_outputs(block(True))
+        progress(launch, a.layers)
+        torch.cuda.synchronize()
+        dist.barrier()
+        graph = torch.cuda.CUDAGraph()
+        with observe_common_launch(module, launch) as captured:
+            with torch.cuda.graph(graph):
+                replay = invoke(0, True)
+        torch.bitwise_not(bytes_off, out=wire)
+        for t in replay:
+            t.fill_(float("nan"))
+        graph.replay()
+        progress(launch, 1)
+        check_outputs([replay])
+        del graph, replay
+        arms[arm] = dict(eager=eager[0], capture=captured[0], eager_exact=True, replay_exact=True, progress=True)
+
+    digests = dict(input=output_digest(inputs), logical=output_digest([x, logical, weights]),
+                   wire=output_digest([bytes_off]), routed=output_digest([routed_off]),
+                   add=output_digest(sums), consumer=output_digest(consumers))
+    checks = common_gather(dict(rank=rank, arms=arms, sends=sent.tolist(), sha256=digests,
+                                reference=True, one_stream=True))
+    for r, v in enumerate(checks):
+        common_rank_check(v, r, rows, counts)
+    load = common_load(checks, rows)
+    if precheck is not None and checks != precheck["per_rank"]:
+        raise ValueError("precheck input, launch or output drift before measurement")
+    blocks = []
+    for rep, endpoint, arm in common_schedule(phase, a.reps, index):
+        launch = switch(arm)
+        consumer = endpoint != "add"
+        for _ in range(a.warmup):
+            outputs = block(consumer)
+        progress(launch, a.layers * a.warmup)
+        check_outputs(outputs, consumer)
+        started = time.time_ns()
+        if phase == "diagnostic":
+            outputs, sample = common_diagnostic(module, launch, mlps[0], lambda mark: invoke(0, True, mark), n)
+            finished = time.time_ns()
+            progress(launch, 1)
+            check_outputs([outputs])
+        else:
+            def timed():
+                nonlocal outputs
+                outputs = block(consumer)
+
+            ms = dist_timing.time_calls(timed, a.iters, barrier=dist.barrier)
+            finished = time.time_ns()
+            progress(launch, a.layers * a.iters)
+            check_outputs(outputs, consumer)
+            sample = [v / a.layers for v in ms]
+        blocks.append(dict(rep=rep, endpoint=endpoint, arm=arm, exact=True, per_rank=common_gather(sample),
+                           start_utc_ns=started, end_utc_ns=finished))
+    return dict(rows=rows, counts=counts, per_rank=checks, load=load, blocks=blocks)
+
+
+def common_run(a, mod, test_info, profile, plan, rank, device, gpus):
+    import torch
+    import torch.distributed as dist
+    from tokenspeed.runtime.utils.cuda_stream import StreamFork
+
+    module = mod._petit_launch_module()
+    if not Path(inspect.getfile(module)).resolve().is_relative_to(Path(a.ts_src).resolve()):
+        raise ValueError("Petit launch module is outside --ts-src")
+    if module.kFusedPromptForced is not None or getattr(module, "kCommonPrompt", None) is not False:
+        raise ValueError("need integrated Petit local default without forcing")
+    if "min_num_tokens_per_gpu" not in inspect.signature(mod.kernel_moe_apply).parameters:
+        raise ValueError("kernel_moe_apply does not accept the common minimum")
+    phase = common_settings(vars(a), petit_switches())
+    record = dict(experiment="common_prompt", phase=phase, args=vars(a), petit_switches=petit_switches(),
+                  toolkit=dist_timing.git_head(HERE), tokenspeed=dist_timing.git_head(a.ts_src),
+                  test=test_info, runtime=dist_timing.runtime_versions(), plans=COMMON_PLANS,
+                  counts_sha256=COMMON_COUNTS, gpus=gpus, results=[], all_pass=True)
+    baseline = json.loads(Path(a.common_check).read_text()) if a.common_check else None
+    if baseline is not None:
+        check_common_record(baseline, "check")
+    check_common_header(record, phase, baseline)
+    mlps = build_shared_experts(a.layers, profile.hidden, device, rank, a.seed)
+    fork = StreamFork(torch.cuda.Stream(device))
+    router = router_standin(profile.hidden, device, a.seed)
+    plans = common_inputs(a)
+    for label, row in plans.items():
+        layer = mod._TestMoeLayer(profile, 8, device)
+        mod._weights(layer, profile, rank, 8, slot_experts=row)
+        mod.kernel_moe_process_weights(plan, layer)
+        workspace = mod.petit._get_workspace(device, layer._moe_backend_state.profile)
+        config = workspace.config
+        if (config.max_tokens_per_rank, config.logical_inter_dim, config.route_i8_round_rows()) != (32768, 2304, 4096):
+            raise ValueError("wrong capacity, width or route format")
+        draw, _ = make_timed_routing(a, profile, 8, rank, device, mod, placement_override=row)
+        for name, rows, counts in common_vectors():
+            if rank == 0:
+                print(f"experiment=common_prompt phase={phase} plan={label} case={name} rows={rows}", flush=True)
+            i = len(record["results"])
+            result = common_case(a, mod, profile, plan, layer, rank, device, module, workspace, mlps, fork, router,
+                                 row, draw, rows, counts, phase, i, common_excluded(name, plans),
+                                 baseline["results"][i] if baseline else None)
+            record["results"].append(dict(plan=label, case=name, **result))
+        del layer
+    torch.cuda.synchronize()
+    dist.barrier()
+    select_common_arm(module, "local")
+    check_common_record(record, phase, baseline)
+    if rank == 0:
+        Path(a.out).write_text(json.dumps(record, allow_nan=False))
+    dist.barrier()
+
+
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "--read-common":
+        try:
+            read_common(argv[1:])
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, IndexError) as error:
+            raise SystemExit(f"--read-common: {error}")
+        return 0
     if argv and argv[0] == "--compare-exact":
         ap = argparse.ArgumentParser(allow_abbrev=False)
         ap.add_argument("--compare-exact", nargs=2, metavar=("OFF.json", "ON.json"), required=True)
@@ -2866,7 +3477,8 @@ def main(argv=None) -> int:
     device = torch.device("cuda", local_rank)
     gpus_before = dist_timing.gpu_context() if rank == 0 else None
     t_start = time.time()
-    mod, test_info = load_test(ts_src)
+    common = getattr(a, "common_prompt", False)
+    mod, test_info = load_test(ts_src, common_prompt=common)
     if a.profile not in mod._PROFILES:
         raise SystemExit(f"--profile {a.profile}: the test's profiles are {', '.join(sorted(mod._PROFILES))}")
     profile = mod._PROFILES[a.profile]
@@ -2875,6 +3487,13 @@ def main(argv=None) -> int:
     if (a.reference == "route-i8" or a.exact_io) and ws != 8:
         raise SystemExit("--reference route-i8 and --exact-io need EP8")
     tol = test_info["tolerance"]
+    if common:
+        with torch.no_grad():
+            common_run(a, mod, test_info, profile, apply_capacity(mod._make_plan(profile, ws), a.capacity),
+                       rank, device, gpus_before)
+        if a.traced_exit:
+            traced_exit(0)
+        os._exit(0)
     layer = mod._TestMoeLayer(profile, ws, device)
     mod._weights(layer, profile, rank, ws)
     plan = apply_capacity(mod._make_plan(profile, ws), a.capacity)
