@@ -1688,6 +1688,62 @@ def test_rows_carry_the_shared_output_digest():
     assert "shared_out_sha256" in petit_layer.ROW_FIELDS
 
 
+def test_rows_carry_the_timed_output_digest():
+    """TIMED_OUT_RULE: the --rows column timed_out_sha256 is the SHA-256 of the ranks' timed_out_sha256 in rank
+    order, the same value the result records; '' for a JSON from before the digest or a rank without one."""
+    rep = {"max_over_ranks_median_ms": 1.0, "max_over_ranks_min_ms": 1.0, "max_over_ranks_max_ms": 1.0,
+           "per_rank_median_ms": [1.0, 1.0]}
+
+    def record(digests):
+        per_rank = [{"timed_out_sha256": d} if d else {} for d in digests]
+        return {"args": {}, "profile": {"name": "p"}, "world_size": 2, "petit_switches": {},
+                "tokenspeed": {"test": {"sha256": "s"}},
+                "results": [{"tokens_per_gpu": 466, "pass": True, "per_rank": per_rank,
+                             "timed_out_sha256": petit_layer.ranks_digest(digests),
+                             "timing_ms": {"graph": {"per_repetition": [rep, rep]},
+                                           "eager": {"per_repetition": [rep]}}}]}
+
+    import hashlib
+    rows = petit_layer.record_rows(record(["aa", "bb"]))
+    want = hashlib.sha256(b"aa bb").hexdigest()
+    assert [r["timed_out_sha256"] for r in rows] == [want] * 3  # every mode and repetition of the token count
+    assert record(["aa", "bb"])["results"][0]["timed_out_sha256"] == want
+    assert petit_layer.record_rows(record(["bb", "aa"]))[0]["timed_out_sha256"] != want
+    assert petit_layer.record_rows(record(["aa", None]))[0]["timed_out_sha256"] == ""
+    old = record(["aa", "bb"])
+    old["results"][0]["per_rank"] = [{}, {}]
+    assert petit_layer.record_rows(old)[0]["timed_out_sha256"] == ""
+    assert petit_layer.ROW_FIELDS[-1] == "timed_out_sha256" and rows[0]["shared_out_sha256"] == ""
+    assert "bit for bit" in petit_layer.TIMED_OUT_RULE
+
+
+def test_timed_output_digest_tells_two_trees_outputs_apart():
+    """TIMED_OUT_RULE end to end on CPU tensors: per rank output_digest of the timed layers' outputs, then
+    ranks_digest; equal for bit-equal outputs (another layout of the same values included), different for one
+    element's bits on one rank, for the layers' order, and a rank with no rows (0 x hidden) still digests."""
+    torch = pytest.importorskip("torch")
+    gen = torch.Generator().manual_seed(0)
+    ranks = [[torch.randn(3, 8, generator=gen).to(torch.bfloat16) for _ in range(2)] for _ in range(2)]
+    ranks.append([torch.empty(0, 8, dtype=torch.bfloat16)] * 2)
+
+    def run(outs):
+        return petit_layer.ranks_digest([petit_layer.output_digest(o) for o in outs])
+
+    base = run(ranks)
+    assert base == run([[t.clone() for t in o] for o in ranks])
+    assert base == run([[t.t().contiguous().t() for t in o] for o in ranks])
+    flipped = [[t.clone() for t in o] for o in ranks]
+    flipped[1][1][2, 7] = torch.tensor(1.0, dtype=torch.bfloat16) + flipped[1][1][2, 7]
+    assert run(flipped) != base
+    assert run([list(reversed(o)) for o in ranks]) != base
+    assert petit_layer.output_digest(ranks[2]) == hashlib_sha256_empty()
+
+
+def hashlib_sha256_empty() -> str:
+    import hashlib
+    return hashlib.sha256(b"").hexdigest()
+
+
 def test_preshuffle_shared_expert_follows_the_model_switch(monkeypatch) -> None:
     """SHARED_PRESHUFFLE_RULE with stand-ins for TokenSpeed's switch and the model's hook: preshuffle_shared_expert
     makes post_load_weights' own call (every_projection=mode == "all", none at "none"), so the shared expert is
