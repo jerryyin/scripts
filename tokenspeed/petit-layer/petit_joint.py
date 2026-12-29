@@ -41,6 +41,7 @@ INPUTS = dict(checkpoint="deepseek-ai/DeepSeek-V4.1-Flash-1017@1bae0e1088993b9b8
               counts="698f2debaae64389bcb6cfcb65e2bcb68ed7fd1421bd049e466f63441060615f")
 FIELDS = ("input", "slots", "sends", "incoming", "intermediate", "wire", "routed", "codec", "down",
           "add", "post", "next")
+OUTPUTS = {"decode": ("routed", "add", "post", "next"), "prompt": ("add", "post", "next")}
 FIXED = dict(policy="local", capacity=32768, ranks=8, seed=0, warmup=10, iters=50,
              reps={"decode": 4, "prompt": 3}, calls={"decode": 1, "prompt": 4},
              switches={"TOKENSPEED_PETIT_SHARE_INPUT": "0"}, inputs=INPUTS)
@@ -283,6 +284,31 @@ class Submission:
 
 
 @contextmanager
+def eager_padding(run, launch):
+    """Use Petit's own pre-launch clear for an ordinary padded eager reference."""
+    import torch
+    if (run.kind != "decode" or run.live == run.n or launch["route"] != "ordinary"
+            or torch.cuda.is_current_stream_capturing()):
+        yield
+        return
+
+    # Serving pads only graph replays. Enable startup's eager path just for
+    # the clear, before Combine, never for the model or a self-zeroing reducer.
+    from tokenspeed_kernel.ops.tuning import kernel_warmup
+    clear = run.mod.petit._zero_filler_rows
+    calls = []
+
+    def warm_clear(out, n):
+        calls.append(n)
+        with kernel_warmup(enabled=True):
+            clear(out, n)
+
+    with patch.object(run.mod.petit, "_zero_filler_rows", warm_clear):
+        yield
+    require(calls == [run.n], f"ordinary padded eager clear rows={calls} expected={[run.n]}")
+
+
+@contextmanager
 def observe(run, layer, launch, snapshot, mark):
     import torch
     from tokenspeed_kernel_amd.ops.gfx950.gemm.mxfp8 import decode, joint_decode, joint_prompt, mm
@@ -366,7 +392,8 @@ def observe(run, layer, launch, snapshot, mark):
         record(run.model, "v41_quantize_fp8", "input")
         record(run.model, "silu_and_mul_quantize_fp8_group32", "activation")
         record(run.rt.v4, "joint_" + run.kind + "_shared", "projection")
-        yield values
+        with eager_padding(run, launch):
+            yield values
     verify_route(run.module, routes, launch, n)
     require(seen == launch["launches"] and dense == ([[n, 4608, 5120], [n, 5120, 2304]] if n else []),
             f"wrong launches {seen}, {dense}, expected {launch}")
@@ -419,13 +446,42 @@ class Progress:
         for offset in (layout.DirectPushCountDoneOffset(r, e & 1, 0), layout.DirectPushPlanReadyOffset(r, e & 1, 0)):
             require(self.words(offset, 8).tolist() == [(e + 1) // 2 * 8] * 8, "peer plan mismatch")
         for layer in layers:
-            require(torch.equal(layer.placement.physical_load[0], layer.route.sends * repeats),
-                    f"layer {layer.i} counted filler or changed slot loads")
+            exact(run, layer, "physical loads", layer.placement.physical_load[0], layer.route.sends * repeats)
             layer.placement.physical_load.zero_()
         last = layers[-1]
         sent = run.mod._send_counts(last.layer, run.device, run.n)[:, e & 1]
-        require(torch.equal(sent, last.route.sends), "wrong physical sends")
+        exact(run, last, "physical sends", sent, last.route.sends)
         dist.barrier()
+
+
+def exact(run, layer, name, actual, expected, *, start=0):
+    """Compare values, or byte views for storage checks, with the first mismatch in launch coordinates."""
+    import torch
+    if torch.equal(actual, expected):
+        return
+    where = (f"{name} rank={run.rank} layer={layer.i} requested={run.arm} selected={run.mode} "
+             f"route={run.route} live={run.live} rows={run.n}")
+    require(actual.shape == expected.shape, f"{where} actual={tuple(actual.shape)} expected={tuple(expected.shape)}")
+    offset = (actual != expected).byte().flatten().argmax().item()
+    index = []
+    for size in reversed(actual.shape):
+        offset, pos = divmod(offset, size)
+        index.insert(0, pos)
+    got, want = actual[tuple(index)].item(), expected[tuple(index)].item()
+    index[0] += start
+    raise ValueError(f"EXPERIMENT {where} index={tuple(index)} actual={got} expected={want}")
+
+
+def check_rows(run, layer, slots, routed):
+    import torch
+    # The hash maps every row of the predetermined valid IDs. Check slots
+    # before using them as indices, even on rows excluded from dispatch.
+    exact(run, layer, "physical slots", slots, layer.route.slots)
+    logical = layer.placement.physical_to_logical_map[0][slots.long()]
+    exact(run, layer, "logical ids", logical, layer.route.ids)
+    filler = routed[run.live:].view(torch.uint8)
+    if torch.count_nonzero(filler):
+        exact(run, layer, "routed filler bytes", filler, torch.zeros_like(filler), start=run.live)
 
 
 def details(run, layer, values, x, residual, added, mixed, consumed):
@@ -439,12 +495,10 @@ def details(run, layer, values, x, residual, added, mixed, consumed):
     wire = progress.wire[:live, :, :5280 if run.n >= 4096 else 10240]
     down = values.get("down")
     require(not run.n or down is not None, "missing rounded down projection")
-    logical = layer.placement.physical_to_logical_map[0][slots.long()]
-    require(torch.equal(slots, layer.route.slots) and torch.equal(logical, layer.route.ids)
-            and not torch.count_nonzero(routed[live:].view(torch.uint8)),
-            "wrong physical ids or nonzero filler")
-    require(torch.equal(routed[:live], ordered_sum(run.mod, wire, run.n >= 4096)), "wrong ordered sum")
-    require(not run.n or torch.equal(added, routed + down), "wrong BF16 add")
+    check_rows(run, layer, slots, routed)
+    exact(run, layer, "ordered sum", routed[:live], ordered_sum(run.mod, wire, run.n >= 4096))
+    if run.n:
+        exact(run, layer, "BF16 add", added, routed + down)
     tensors = dict(input=(x, residual, layer.route.ids, layer.route.weights), slots=(slots,), sends=(layer.route.sends,),
                    incoming=received[:2], intermediate=received[2:], wire=(wire,), routed=(routed,),
                    codec=values.get("codec", ()), down=() if down is None else (down,),
@@ -497,10 +551,12 @@ def chain(run, end, launch=None, mark=None, snapshots=None, reference=None):
                 data = details(run, layer, values, x, residual, added, mixed, following)
                 if reference:
                     for key in FIELDS:
-                        run.pl.common_equal(data[key], reference[layer.i][key], f"{layer.i} {key}")
+                        check_bytes(run, data[key], reference[layer.i][key], key, layer)
                 else:
                     snapshots[layer.i] = data
                 dist.barrier()
+            if run.kind == "decode":
+                outputs.append(values["routed"])
         outputs.extend((added, mixed))
         if consume:
             outputs.append(following)
@@ -521,7 +577,9 @@ def arm_scope(run, arm):
                                         shared, common=False))
     launch = expected(run.kind, arm, run.n, max(run.counts))
     with scope as mode, ExitStack() as stack:
-        require(mode == launch["mode"], "wrong selected arm")
+        require(mode == launch["mode"], f"rank={run.rank} requested={arm} selected={mode} "
+                f"expected={launch['mode']} live={run.live} rows={run.n}")
+        run.arm, run.mode, run.route = arm, mode, launch["route"]
         for layer in run.layers:
             stack.enter_context(layer.placement.load_rows.local_replay(run.n, run.live))
         pair = run.mod.petit.gluon_petit_live_requests(run.device)
@@ -560,9 +618,27 @@ def check_inputs(run):
     run.pl.common_equal(actual, run.frozen, "joint input drift")
 
 
+def check_bytes(run, outputs, want, where, layer=None):
+    import torch
+    try:
+        run.pl.common_equal(outputs, want, where if layer is None else f"{layer.i} {where}")
+    except ValueError:
+        if run.kind != "decode":
+            raise
+        for i, (got, ref) in enumerate(zip(outputs, want)):
+            if layer is None:
+                keys = OUTPUTS["decode"]
+                owner, name = run.layers[i // len(keys)], keys[i % len(keys)]
+            else:
+                owner, name = layer, str(i)
+            if got.dtype == ref.dtype:
+                exact(run, owner, f"{where} {name} bytes", got.view(torch.uint8), ref.view(torch.uint8))
+        raise
+
+
 def check_call(run, launch, outputs, repeats, want):
     run.progress.check(launch, run.layers, repeats)
-    run.pl.common_equal(outputs, want, "joint chain")
+    check_bytes(run, outputs, want, "joint chain")
     check_inputs(run)
 
 
@@ -575,7 +651,7 @@ def qualify(run):
             chain(run, "next", launch, snapshots={} if index else reference,
                   reference=reference if index else None)
             if not index:
-                outputs = [t for s in reference.values() for key in ("add", "post", "next") for t in s[key]]
+                outputs = [t for s in reference.values() for key in OUTPUTS[run.kind] for t in s[key]]
                 require(all(t.dtype == torch.bfloat16 and torch.isfinite(t).all() for t in outputs),
                         "nonfinite or non-BF16 reference")
                 run.want = dict(next=outputs, post=outputs[:-1])
@@ -584,7 +660,7 @@ def qualify(run):
                 eager = chain(run, end, launch)
                 check_call(run, launch, eager, 1, run.want[end])
                 graph, replay = capture(run, launch, end)
-                run.pl.common_equal(replay, run.want[end], f"joint {arm} {end} replay")
+                check_bytes(run, replay, run.want[end], f"joint {arm} {end} replay")
                 check_inputs(run)
                 if run.kind == "decode":
                     graphs[arm, end] = graph, replay
@@ -601,7 +677,7 @@ def diagnose(run, launch):
     if run.kind == "decode":
         markers = run.pl.load_step_timing(str(Path(run.args.out).parent))
         graph, outputs = capture(run, launch, "next", markers)
-        run.pl.common_equal(outputs, run.want["next"], "marked graph")
+        check_bytes(run, outputs, run.want["next"], "marked graph")
         seq = markers.RECORDS[-1]
         require(not seq["dropped"], "dropped marks")
     else:
