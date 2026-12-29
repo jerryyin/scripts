@@ -1099,6 +1099,27 @@ def test_replicated_profile_and_replica_hash_compile_on_the_tree_given(tmp_path)
     assert "_dispatch_topk_ids_hashed_kernel" in (tmp_path / "h.s").read_text()
 
 
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its "
+                    "gpt-oss-120b Petit launches")
+def test_petit_launch_takes_the_biased_gpt_oss_profile_on_the_tree_given(tmp_path):
+    """--profile gpt_oss_120b (the owner test's one profile with biases, EP8) on petit_launch, on the tree
+    COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: at 466 rows a rank (a four-wave 64-row stage-1 tile)
+    the call's launches compile with the profile's logical width; a tree without the profile is refused with the
+    reason, and the test then skips."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TOKENSPEED_PETIT_")}
+    env.update(PYTHONDONTWRITEBYTECODE="1", TRITON_CACHE_DIR=str(tmp_path / "tc"))
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), "--kernel", "petit_launch", "--profile", "gpt_oss_120b", "--ep", "8",
+                           "--rows", "466", "--capacity", "4096"], env=env, capture_output=True, text=True)
+    if "has no gpt_oss_120b profile" in done.stderr:
+        pytest.skip(f"{tree} has no gpt_oss_120b profile")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert done.stdout.startswith("kernel=petit_launch ep=8 capacity=4096 rows=466 stage1_tile=m64_w4 ")
+    assert "MegaMoECombine" in done.stdout
+
+
 @pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its router "
                     "top-k kernels")
 def test_router_topk_kernels_compile_on_the_tree_given(tmp_path):
