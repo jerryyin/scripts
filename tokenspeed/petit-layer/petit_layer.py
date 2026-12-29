@@ -16,6 +16,8 @@ timed and checked on the layer) are described in --help and in README.md.
 Analysis modes (no GPU):
   petit_layer.py --route-summary --profile dsv41_flash_r32 --tokens T,... --routing dest1|dest4|dest6|counts
                  EP8 physical route counts on CPU with the timed draw and optional placement (no --out)
+  petit_layer.py --read-joint CHECK.json [TIMED.json [DIAGNOSTIC.json]]
+                 validate the --joint decode or prompt EXPERIMENT (checkpoint and live movement, see README)
   petit_layer.py --read-common CHECK.json [TIMED.json [DIAGNOSTIC.json]]
                  validate the matched --common-prompt experiment and reduce its unmarked repetitions
   petit_layer.py --compare-exact OFF.json ON.json [--switch NAME]
@@ -752,6 +754,7 @@ def parse_args(argv=None) -> argparse.Namespace:
     ap.add_argument("--check-only", action="store_true",
                     help="run --exact-io checks including capture and replay without timing repetitions "
                          "or stage marks (even when the runner adds --stages)")
+    ap.epilog = "EXPERIMENT: use --joint decode --help for matched checkpoint arms and --read-joint for results."
     ap.add_argument("--common-prompt", action="store_true",
                     help="EXPERIMENT: matched off/local/common EP8 vectors and two placements (README)")
     ap.add_argument("--common-check", metavar="CHECK.json",
@@ -1055,10 +1058,10 @@ def shared_expert_preshuffle_mode() -> str:
     return dsv41_mxfp8_preshuffle_mode()
 
 
-def build_shared_experts(layers: int, hidden: int, device, rank: int, seed: int = 0) -> list:
+def build_shared_experts(layers: int, hidden: int, device, rank: int, seed: int = 0, *, load=None) -> list:
     """One TokenSpeed GatedMLP a timed layer, as DeepseekV4MoE builds its shared expert under Petit (dense TP1,
-    the model's MXFP8 config, no fusion), with random FP8 weights and 2**-5 block scales (distinct per layer and
-    rank), post-processed as the loader does, then laid out as the model's post_load_weights leaves them
+    the model's MXFP8 config, no fusion). Pass load(i, mlp) to load and post-process real weights. Otherwise use
+    random FP8 weights and 2**-5 block scales (distinct per layer and rank). Both use the model's final layout
     (preshuffle_shared_expert, SHARED_PRESHUFFLE_RULE)."""
     import torch
     from tokenspeed.runtime.layers.mlp import GatedMLP, gated_activation
@@ -1077,15 +1080,18 @@ def build_shared_experts(layers: int, hidden: int, device, rank: int, seed: int 
                     activation=gated_activation("silu", SHARED_EXPERT_SWIGLU_LIMIT), tp_rank=0, tp_size=1,
                     tp_group=None, reduce_results=False, fusions=(), quant_config=quant,
                     prefix=f"model.layers.{i}.ffn.shared_experts")
-            gen = torch.Generator(device=device).manual_seed(1234 + 1009 * seed + 101 * i + rank)
-            for linear in (mlp.gate_up_proj, mlp.down_proj):
-                w = linear.weight
-                w.data.copy_((torch.randn(w.shape, device=device, generator=gen) * 0.5).to(w.dtype))
-                scales = linear.weight_scale_inv.data
-                if scales.element_size() != 1:
-                    raise RuntimeError(f"--shared-expert: {scales.dtype} scales, expected E8M0 bytes")
-                scales.view(torch.uint8).fill_(SHARED_EXPERT_SCALE_BYTE)
-                linear.quant_method.process_weights_after_loading(linear)
+            if load is not None:
+                load(i, mlp)
+            else:
+                gen = torch.Generator(device=device).manual_seed(1234 + 1009 * seed + 101 * i + rank)
+                for linear in (mlp.gate_up_proj, mlp.down_proj):
+                    w = linear.weight
+                    w.data.copy_((torch.randn(w.shape, device=device, generator=gen) * 0.5).to(w.dtype))
+                    scales = linear.weight_scale_inv.data
+                    if scales.element_size() != 1:
+                        raise RuntimeError(f"--shared-expert: {scales.dtype} scales, expected E8M0 bytes")
+                    scales.view(torch.uint8).fill_(SHARED_EXPERT_SCALE_BYTE)
+                    linear.quant_method.process_weights_after_loading(linear)
             preshuffle_shared_expert(mlp)
             mlps.append(mlp)
     finally:
@@ -3315,6 +3321,9 @@ def common_run(a, mod, test_info, profile, plan, rank, device, gpus):
 
 def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
+    if any(a.split("=", 1)[0] == "--joint" for a in argv) or (argv and argv[0] in ("--read-joint", "--joint-export")):
+        import petit_joint
+        return petit_joint.main(sys.modules[__name__], argv)
     if argv and argv[0] == "--read-common":
         try:
             read_common(argv[1:])

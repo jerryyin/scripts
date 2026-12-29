@@ -2759,3 +2759,285 @@ def test_common_prompt_diagnostic_fork():
     assert torch.equal(call(), 2 * x)
     assert torch.equal(out, 3 * x)
     assert marks == ["router", "down", "routed", "join"]
+
+
+def test_joint_matrix():
+    import petit_joint as j
+    decode = list(j.cases(petit_layer, "decode"))
+    assert [v["rows"][0] for v in decode] == [*range(426, 505, 6), 468]
+    assert decode[7]["live"] == [426, 426, 318, 468, 234, 354, 228, 378]
+    assert all(v["layers"] == list(range(40)) and v["counts"] == [max(v["live"])] * 8
+               and min(v["live"]) < max(v["live"]) and v["rows"] == v["counts"] for v in decode)
+    prompt = list(j.cases(petit_layer, "prompt"))
+    assert len(prompt) == 58 and prompt[5]["layers"] == [9] and prompt[6]["layers"] == [29]
+    assert [v["moved"] for v in prompt] == [False] * 29 + [True] * 29
+    for edge in (26933, 26934):
+        assert {v["rows"].index(edge) for v in prompt if v["case"].startswith(f"edge{edge}")} == set(range(8))
+    for kind in j.ARMS:
+        order = list(j.schedule(kind, "timed", 0))
+        reps = 4 if kind == "decode" else 3
+        assert len(order) == reps * 8 and [entry[2] for entry in order[::8]] == list(j.ARMS[kind])[:reps]
+        assert [entry[1] for entry in order[::8]] == (["post", "next"] * 2)[:reps]
+
+
+def test_joint_real_launches(petit_cpu, monkeypatch):
+    import runpy
+    import petit_joint as j
+    from tokenspeed_kernel.ops.moe import joint_decode, joint_prompt
+    mod, _, config = petit_cpu
+    source = Path(os.environ["TS_KERNEL_TEST"]) / "amd/ops/moe/test_gluon_petit_variants.py"
+    invoke = runpy.run_path(str(source))["_invoke_launches"]
+    mm = mod._petit_launch_module()
+    for kind, arms in j.ARMS.items():
+        for case in j.cases(petit_layer, kind):
+            if case["moved"]:
+                continue
+            rows, counts = case["rows"], case["counts"]
+            low = min(counts) if rows == counts else None
+            for rank, n in enumerate(rows):
+                for arm in arms:
+                    scope = (joint_decode.force(arm, n) if kind == "decode" else
+                             joint_prompt.force(arm, n, common=False))
+                    with scope, monkeypatch.context() as mp:
+                        launches = invoke(mm, mp, config, n, max(counts), rank, min_round_rows=low)
+                    for _, grid, _, kw, _, kernel in launches:
+                        assert len(grid) == 1 and kw["num_warps"] == kernel.kNumWarps
+                    actual = [([name.removeprefix("MegaMoE"), grid[0]], kernel)
+                              for name, grid, *_, kernel in launches]
+                    wanted = j.expected(kind, arm, n, max(counts))
+                    j.verify_route(mm, actual, wanted, n)
+                    if wanted["route"] in ("JointPrompt", "JointDecode"):
+                        with pytest.raises(ValueError, match="schedule"):
+                            j.verify_route(mm, actual, j.expected(kind, arms[0], n, max(counts)), n)
+                    if arm == "joint":
+                        with pytest.raises(ValueError, match="grid"):
+                            j.verify_route(mm, [(["Stage12", 1], actual[0][1]), *actual[1:]], wanted, n)
+
+
+def test_joint_return_order(petit_cpu):
+    import torch
+    import petit_joint as j
+    mod, _, _ = petit_cpu
+    route = torch.tensor([2**24, 1., -(2**24), 3., .25, .25]).bfloat16()
+    rows = route.view(1, 6, 1).expand(2, 6, 5120).contiguous()
+    assert (j.ordered_sum(mod, rows.view(torch.uint8), False) == 3.5).all()
+    codec = mod._route_output_module()
+    wire = torch.cat(codec.RouteI8QuantizeReference(rows), -1)
+    assert torch.equal(j.ordered_sum(mod, wire, True), codec.RouteI8CombineReference(rows))
+    t = torch.ones(1)
+    run = types.SimpleNamespace(inputs=(t,), layers=[], frozen=[t.clone()], pl=petit_layer)
+    j.check_inputs(run)
+    t.zero_()
+    with pytest.raises(ValueError, match="input drift"):
+        j.check_inputs(run)
+
+
+def joint_records(monkeypatch):
+    import petit_joint as j
+    import hashlib
+    import struct
+    case = next(c for c in j.cases(petit_layer, "prompt") if c["case"] == "mix7")
+    monkeypatch.setattr(j, "cases", lambda pl, kind: iter([case]))
+    checks = []
+    for rank, n in enumerate(case["rows"]):
+        sends = [n] * 6 + [0] * 410
+        hashes = dict.fromkeys(j.FIELDS, "2" * 64)
+        hashes["sends"] = hashlib.sha256(struct.pack("<416i", *sends)).hexdigest()
+        arms = {}
+        for arm in j.ARMS["prompt"]:
+            spec = j.expected("prompt", arm, n, 32768)
+            arms[arm] = dict(eager=spec, capture=copy.deepcopy(spec), exact=True, replay=True, progress=True)
+        checks.append(dict(rank=rank, sha256=hashes, sends=[sends], arms=arms))
+    records = []
+    for phase in j.PHASES:
+        blocks = []
+        for rep, end, arm in j.schedule("prompt", phase, 0):
+            per_rank = []
+            for rank, row in enumerate(checks):
+                if phase == "diagnostic":
+                    route = row["arms"][arm]["eager"]["launches"]
+                    points = ["begin", "experts", "routed", "join", "add", "post", "next"]
+                    points += [name + s for name, _ in route if name.startswith(("Stage", "Combine"))
+                               for s in (".start", ".end")]
+                    points += ["gate.start", "gate.end", "down.start", "down.end", "shared"]
+                    per_rank.append(dict(before_ns=1, after_ns=2, finished_ns=3, device_ms={f"9:{k}": 1. for k in points}))
+                else:
+                    # The last rank changes on each sample. No individual median is 8.
+                    per_rank.append([8. if rank == j % 8 else 1. for j in range(50)])
+            blocks.append(dict(rep=rep, end=end, arm=arm, exact=True, progress=True,
+                               start_utc_ns=1, end_utc_ns=2, per_rank=per_rank))
+        commit = dict(commit="1" * 40, dirty_paths=0)
+        records.append(dict(experiment="EXPERIMENT joint", kind="prompt", phase=phase, settings=copy.deepcopy(j.FIXED),
+                            toolkit=commit, tokenspeed=commit, runtime=dict(torch="torch", hip="hip",
+                            devices=["gfx950"] * 8), test="3" * 64,
+                            results=[dict(**case, checks=copy.deepcopy(checks), blocks=blocks)]))
+    return records
+
+
+def test_joint_reader(monkeypatch, tmp_path, capsys):
+    import petit_joint as j
+    records = joint_records(monkeypatch)
+    files = []
+    for record in records:
+        path = tmp_path / record["phase"]
+        path.write_text(json.dumps(record))
+        files.append(str(path))
+    assert petit_layer.main(["--read-joint", *files]) == 0
+    rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert len(rows) == 1 + 8 + 12
+    assert rows[1]["repetition_ms"] == [8.] * 3
+    assert all(r["experiment"] == "EXPERIMENT joint" for r in rows)
+    for paths in ([], files[1:], files[::-1], [*files, files[-1]]):
+        with pytest.raises(ValueError):
+            j.read(petit_layer, paths)
+
+
+def test_joint_reader_refuses(monkeypatch):
+    import petit_joint as j
+    check, timed, diagnostic = joint_records(monkeypatch)
+    for change in (
+        lambda r: r["checks"][0]["arms"]["shared"]["capture"].update(shared="aux"),
+        lambda r: r["checks"][3]["arms"]["joint"]["eager"].update(route="JointPrompt"),
+        lambda r: r["checks"][1]["arms"]["prologue"].update(progress=False),
+        lambda r: r["checks"][1]["arms"]["joint"].update(exact=False),
+        lambda r: r["checks"][1]["arms"].pop("joint"),
+        lambda r: r["checks"][1]["sha256"].pop("intermediate"),
+        lambda r: r["checks"][2]["sha256"].update(input="4" * 64),
+        lambda r: r["checks"][1]["sha256"].update(post="5" * 64),
+        lambda r: r["checks"][1]["sends"][0].reverse(),
+        lambda r: r["checks"].pop(),
+        lambda r: r["blocks"][0].update(progress=False),
+        lambda r: r["blocks"][0]["per_rank"][0].pop(),
+        lambda r: r["blocks"][0]["per_rank"][0].__setitem__(1, float("nan")),
+        lambda r: r["blocks"].reverse(),
+        lambda r: r["blocks"].pop(),
+        lambda r: r["live"].reverse(),
+    ):
+        wrong = copy.deepcopy(timed)
+        change(wrong["results"][0])
+        with pytest.raises((ValueError, KeyError)):
+            j.validate(petit_layer, wrong, "timed", check)
+    diagnostic["results"][0]["blocks"][0]["per_rank"][1]["device_ms"].pop("9:next")
+    with pytest.raises((ValueError, KeyError)):
+        j.validate(petit_layer, diagnostic, "diagnostic", check)
+    for key in ("settings", "toolkit", "runtime", "test"):
+        wrong = copy.deepcopy(check)
+        wrong[key] = {}
+        with pytest.raises((ValueError, KeyError, TypeError)):
+            j.validate(petit_layer, wrong, "check")
+
+
+def test_joint_cli(monkeypatch):
+    import petit_joint as j
+    args = ["--ts-src", "/ts", "--tokens", "32768", "--count-layer", "9", "--counts", "counts.json",
+            "--placement", "plan.pt", "--joint", "decode", "--checkpoint", "model", "--out", "o"]
+    for kind in j.ARMS:
+        args[args.index("--joint") + 1] = kind
+        assert j.parse([*args, "--phase", "check"]).joint == kind
+        for phase in ("timed", "diagnostic"):
+            with pytest.raises(SystemExit):
+                j.parse([*args, "--phase", phase])
+            assert j.parse([*args, "--phase", phase, "--joint-check", "pre"]).joint_check == "pre"
+        for bad in (["--joint-check", "pre"], ["--common-prompt"], ["--stages"], ["--count-layer", "0"]):
+            with pytest.raises(SystemExit):
+                j.parse([*args, "--phase", "check", *bad])
+    monkeypatch.setenv("TOKENSPEED_PETIT_FUSED_PROMPT", "1")
+    with pytest.raises(ValueError, match="switches"):
+        petit_layer.main([*args, "--phase", "check"])
+
+
+def test_joint_placed_routes(petit_cpu):
+    import torch
+    import petit_joint as j
+    mod, _, _ = petit_cpu
+    rt = mod._rebalance_runtime()
+    row = (torch.arange(416) % 384).long()
+    data = torch.ones((8, 2, 40, 384), dtype=torch.int64)
+    case = next(v for v in j.cases(petit_layer, "prompt") if v["case"] == "idle")
+    exclude = petit_layer.common_excluded("idle", dict(a=row, b=j.shifted(row)))
+    for placement in (row, j.shifted(row)):
+        draws = []
+        for rank, n in enumerate(case["rows"]):
+            layer = types.SimpleNamespace(i=9, row=placement, moe=types.SimpleNamespace())
+            route = j.draw(petit_layer, rt, data, layer, rank, n, n, "prompt", "cpu", exclude)
+            assert torch.equal(placement[route.slots.long()], layer.moe._compute_topk_output().topk_ids)
+            draws.append(dict(sends=route.sends.tolist()))
+        petit_layer.common_load(draws, case["rows"])
+    assert torch.equal(j.shifted(j.shifted(row)), row)
+    for i in range(40):
+        layer = types.SimpleNamespace(i=i, row=row, moe=types.SimpleNamespace())
+        for v in j.cases(petit_layer, "decode"):
+            n, live = v["rows"][0], v["live"][0]
+            route = j.draw(petit_layer, rt, data, layer, 0, n, live, "decode", "cpu")
+            assert route.sends.sum().item() == live * 6
+            assert torch.equal(route.ids, row[route.slots.long()])
+
+
+def test_joint_checkpoint(petit_cpu):
+    import torch
+    import petit_joint as j
+    if "PETIT_JOINT_CHECKPOINT" not in os.environ:
+        pytest.skip("optional pinned Flash checkpoint and placement")
+    ck = j.Checkpoint(petit_layer, os.environ["PETIT_JOINT_CHECKPOINT"], os.environ["PETIT_JOINT_PLAN"])
+    row, experts = petit_layer.placement_row(ck.plan, 9, 416)
+    assert experts == 384
+    expert = row[0].item()
+    layer = types.SimpleNamespace(**{
+        name: torch.empty((1, *shape), dtype=torch.uint8)
+        for name, shape in (("w13_weight", (4608, 2560)), ("w13_weight_scale", (4608, 160)),
+                            ("w2_weight", (5120, 1152)), ("w2_weight_scale", (5120, 72)))})
+    with torch.no_grad(), ck.tensors() as get:
+        j.load_expert(get, 9, expert, layer, 0)
+        mlp, = petit_layer.build_shared_experts(1, 5120, "cpu", 0, load=lambda _, m: j.load_shared(get, 9, m))
+        for name, dst, scale, proj, sl in (
+            ("w1", layer.w13_weight, layer.w13_weight_scale, mlp.gate_up_proj, slice(0, 2304)),
+            ("w3", layer.w13_weight, layer.w13_weight_scale, mlp.gate_up_proj, slice(2304, 4608)),
+            ("w2", layer.w2_weight, layer.w2_weight_scale, mlp.down_proj, slice(None)),
+        ):
+            base = f"layers.9.ffn.experts.{expert}.{name}"
+            assert torch.equal(dst[0, sl], get(base + ".weight").view(torch.uint8))
+            assert torch.equal(scale[0, sl], get(base + ".scale").view(torch.uint8))
+            base = f"layers.9.ffn.shared_experts.{name}"
+            assert torch.equal(proj.weight[sl].view(torch.uint8), get(base + ".weight").view(torch.uint8))
+            want = get(base + ".scale").view(torch.uint8).repeat_interleave(32, dim=0)
+            assert torch.equal(proj.weight_scale_inv[sl], want)
+        for i in range(40):
+            assert all(f"layers.{i}.hc_ffn_{k}" in ck.files for k in ("fn", "base", "scale"))
+            assert ("norm.weight" if i == 39 else f"layers.{i + 1}.attn_norm.weight") in ck.files
+            assert all(f"layers.{i}.ffn.experts.{e}.w2.weight" in ck.files for e in range(experts))
+
+
+@pytest.mark.parametrize("kind,calls", [("decode", 1), ("prompt", 4)])
+def test_joint_interval(petit_cpu, monkeypatch, kind, calls):
+    import contextlib
+    import torch.distributed as dist
+    import petit_joint as j
+
+    events = []
+
+    def invoke():
+        events.append("launch")
+        return ["out"]
+
+    def check(run, launch, outputs, repeats, want):
+        assert outputs == want == ["out"] * calls
+        events.append(repeats)
+
+    def timer(fn, iters, barrier):
+        assert barrier == dist.barrier
+        events.append("start")
+        for _ in range(iters):
+            fn()
+        events.append("end")
+        return [float(calls)] * iters
+
+    monkeypatch.setattr(j, "arm_scope", lambda *_: contextlib.nullcontext("launch"))
+    monkeypatch.setattr(j, "check_call", check)
+    monkeypatch.setattr(j, "chain", lambda run, end: invoke())
+    monkeypatch.setattr(petit_layer.dist_timing, "time_calls", timer)
+    monkeypatch.setattr(petit_layer, "common_gather", lambda sample: [sample] * 8)
+    run = types.SimpleNamespace(kind=kind, want={"next": ["out"]}, pl=petit_layer)
+    graphs = {("joint", "next"): (types.SimpleNamespace(replay=invoke), ["out"])}
+    block = j.measure(run, graphs, "joint", "next")
+    assert events == ["launch"] * (10 * calls) + [10 * calls, "start"] + ["launch"] * (50 * calls) + ["end", 50 * calls]
+    assert block["per_rank"] == [[1.] * 50] * 8
