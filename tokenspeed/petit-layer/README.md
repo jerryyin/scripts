@@ -65,6 +65,14 @@ tree's `Kernels` parameters as `petit_kernels_args`, and the `--rows` column `de
 add it to `range_compare.py --key`). `TOKENSPEED_PETIT_DIRECT_ROUTES` (42a01f71) is decided before `Kernels` and is
 not seen.
 
+**Outputs, bit for bit.** Every result also records, per rank in `per_rank`, `timed_out_sha256`: the SHA-256 of the
+bytes the timed graph's first replay returned on the timed inputs, every timed layer in order (`--post`: after the post
+op; `--shared-expert`: the routed rows), taken before the eager check; the result's `timed_out_sha256` and the
+`--rows` column of that name are the SHA-256 of the ranks' digests in rank order (`''` for older JSONs). Two runs of
+the same profile, EP, `--seed`, `--routing`, `--weights`, `--layers` and rows, on two trees or two switch sets, give
+equal digests exactly when every rank's outputs are bit for bit equal (`TIMED_OUT_RULE`), so a rewritten stack's
+outputs can be shown equal to a branch's default path from the pilot's own runs.
+
 **Petit's launch choices.** Per call Petit picks a producer geometry (`cta56`, `cta64`, `cta128`,
 `cta192`: the dispatch's producer blocks, `_select_mega_moe_producer_geometry`) and a stage-1 tile
 (`m32`; `m64w4` and `m64w8`, the 64-row tile with 4 or 8 warps; thresholds `kM64MinTokens` and
