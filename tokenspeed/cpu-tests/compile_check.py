@@ -55,8 +55,9 @@ resources and instruction mix per source region.
                            tree whose launcher takes partials)
                            [--rows R] [--config BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES[,XCD_SLABS]]]
                            (router_splitk_gemm only)
-                           --rows R [--ep 4|8] [--capacity N] [--input-bf16]   (petit_launch only: the call of R
-                                                rows a rank; --input-bf16 the BF16 rows Stage1 quantizes itself)
+                           --rows R [--ep 4|8] [--capacity N] [--input-bf16] [--asm-dir DIR]   (petit_launch only:
+                                                the call of R rows a rank; --input-bf16 the BF16 rows Stage1
+                                                quantizes itself; --asm-dir: every launch's listing, DIR/<launch>.s)
                            [--rows R] [--consumer attention|ffn]   (the mhc_* kernels only)
                            [--rows R] [--width W] [--index-topk K] [--index-candidates] [--index-no-limits]
                            [--index-path auto|radix|two-pass]   (dsv41_index_select only; --rows: dsv41_index_qpack too)
@@ -147,8 +148,10 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                the profile's logical intermediate width where MegaMoEParams takes it): every
                                warmup it makes is compiled with the keywords it passes, llvm_fn_attrs included;
                                the info line names each launch with its amdgpu-lds-size request (lds=, "-" for
-                               none) and its listing's .amdhsa_group_segment_fixed_size (group_segment=); the
-                               listing written is the first launch's, the others are in the Triton cache
+                               none) and its listing's .amdhsa_group_segment_fixed_size (group_segment=), and
+                               launch_compile_s= each launch's warmup seconds (a Triton cache hit compiles
+                               nothing); the listing written to --asm-out is the first launch's; --asm-dir DIR
+                               writes every launch's listing as DIR/<launch name>.s (PETIT_LAUNCH_LISTING_RULE)
   a4w4_ep_finalize             not Petit: the A4W4 EP registration's ep_route_finalize kernel
                                (TOKENSPEED_A4W4_EP_FUSED_FINALIZE) at the DeepSeek V4.1 target shape, top-6, or
                                with --profile dsv41_flash_dspark the draft's top-3
@@ -379,6 +382,10 @@ PETIT_KERNELS = KERNELS[:11]  # Gluon Petit's: built by MegaMoESolutionAdapter.K
 # Gluon Petit's launches as Invoke makes them (compile_kernel's petit_launch keywords: rows, input_bf16)
 PETIT_LAUNCH_STAGES = ("MegaMoEStage1", "MegaMoEStage12", "MegaMoEStage12Combine", "MegaMoEStage2",
                        "MegaMoECombine")
+PETIT_LAUNCH_LISTING_RULE = ("petit_launch --asm-dir DIR: each launch Invoke makes is written as DIR/<launch name>.s "
+                             "(MegaMoEStage1.s, MegaMoEStage2.s, MegaMoECombine.s, ...); a name the call launches again "
+                             "is numbered from its second launch on (<name>-2.s), so compare-dirs pairs two calls' "
+                             "launches by name and order")
 # A Petit variant's keyword to MegaMoESolutionAdapter.Kernels (each is TokenSpeed's switch of that kernel: the
 # header's KERNEL list); the plain stage1, stage2 and combine take none
 PETIT_VARIANTS = {"stage1_n128": {"n128": True}, "stage1_bf16": {"input_bf16": True},
@@ -901,8 +908,9 @@ def _compile_petit_launch(mod, config, ep: int, capacity: int, rows: int, input_
             self.name, self.jit = name, jit
 
         def warmup(self, *args, **kwargs):
+            t = time.time()
             k = self.jit.warmup(*args, **kwargs)
-            launches.append((self.name, kwargs.get("llvm_fn_attrs"), k))
+            launches.append((self.name, kwargs.get("llvm_fn_attrs"), k, round(time.time() - t, 1)))
             return k
 
         def __getitem__(self, grid):
@@ -935,14 +943,26 @@ def _compile_petit_launch(mod, config, ep: int, capacity: int, rows: int, input_
         return next((v for k, v in (attrs or ()) if k == "amdgpu-lds-size"), "-")
 
     desc = ",".join(f"{n}:lds={lds(a)}:group_segment={_asm_field(k.asm['amdgcn'], '.amdhsa_group_segment_fixed_size')}"
-                    for n, a, k in launches)
+                    for n, a, k, _ in launches)
     asm = launches[0][2].asm["amdgcn"]
+    listings = petit_launch_listings([(n, k.asm["amdgcn"]) for n, _, k, _ in launches])
     return asm, {"kernel": "petit_launch", "ep": ep, "capacity": capacity, "rows": rows,
                  "stage1_tile": mod.MegaMoEStage1Tile(config._solution_id_for_tokens(rows), rows),
                  **({"input_bf16": True} if input_bf16 else {}),
                  **({"logical_inter_dim": extra["logical_inter_dim"]} if "logical_inter_dim" in extra else {}),
-                 "launches": desc, "compile_s": round(time.time() - t0, 1),
-                 "vgprs": _asm_field(asm, ".vgpr_count:"), "instructions": len(instructions(asm))}
+                 "launches": desc, "launch_compile_s": ",".join(f"{n}:{s}" for n, _, _, s in launches),
+                 "compile_s": round(time.time() - t0, 1),
+                 "vgprs": _asm_field(asm, ".vgpr_count:"), "instructions": len(instructions(asm)),
+                 "listings": listings}
+
+
+def petit_launch_listings(launches: list[tuple[str, str]]) -> dict[str, str]:
+    """PETIT_LAUNCH_LISTING_RULE's file names for one call's launches, in launch order: {file name: listing}."""
+    seen, out = {}, {}
+    for name, asm in launches:
+        seen[name] = seen.get(name, 0) + 1
+        out[f"{name}.s" if seen[name] == 1 else f"{name}-{seen[name]}.s"] = asm
+    return out
 
 
 def _compile_replica_hash(ts_src: Path):
@@ -2183,6 +2203,8 @@ def main(argv=None) -> int:
     c.add_argument("--kernel", required=True, choices=KERNELS)
     c.add_argument("--profile", default="dsv41_flash", choices=tuple(PROFILES))
     c.add_argument("--asm-out", default=None)
+    c.add_argument("--asm-dir", default=None, type=Path,
+                   help="petit_launch: write every launch's listing as DIR/<launch name>.s (PETIT_LAUNCH_LISTING_RULE)")
     c.add_argument("--stage1-tile", choices=tuple(STAGE1_TILES),
                    default=None, help="stage1, stage1_n128: the stage-one tile (Kernels' m64, w8): m32 (default), "
                    "m64w4 or m64w8")
@@ -2452,6 +2474,8 @@ def main(argv=None) -> int:
                  f"{a.kernel}")
     if a.kernel == "petit_launch" and a.rows is None:
         ap.error("--kernel petit_launch needs --rows (the call's rows a rank)")
+    if a.asm_dir is not None and a.kernel != "petit_launch":
+        ap.error(f"--asm-dir applies to --kernel petit_launch only, not {a.kernel}")
     if a.input_bf16 and a.kernel != "petit_launch":
         ap.error(f"--input-bf16 applies to --kernel petit_launch only, not {a.kernel}")
     index_only = (a.index_topk is not None or a.index_candidates or a.index_no_limits or a.index_path is not None)
@@ -2561,8 +2585,13 @@ def main(argv=None) -> int:
                                **({"b_preshuffled": True} if a.b_preshuffled else {}),
                                **({"shuffled_scales": True} if a.shuffled_scales else {}),
                                **{name: getattr(a, dest) for name, dest, _ in PETIT_SWITCHES if getattr(a, dest)})
+    listings = info.pop("listings", None)
     if a.asm_out:
         Path(a.asm_out).write_text(asm)
+    if a.asm_dir is not None:
+        a.asm_dir.mkdir(parents=True, exist_ok=True)
+        for name, text in (listings or {}).items():
+            (a.asm_dir / name).write_text(text)
     print(" ".join(f"{k}={v}" for k, v in info.items()))
     return 0
 
