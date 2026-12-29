@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import copy
 import csv
+import inspect
 import json
 import os
 import subprocess
@@ -3640,3 +3641,88 @@ def test_rows_carry_the_launched_decode_modes() -> None:
     assert "decode_modes" in petit_layer.ROW_FIELDS
     assert {r["decode_modes"] for r in rows} == {"fuse_stage2+pipelined_dispatch"}
     assert {r["decode_modes"] for r in petit_layer.record_rows(_record(), "y.json")} == {""}  # older JSON
+
+
+def test_force_decode_mode_parses_into_the_forced_set() -> None:
+    """--force-decode-mode MODE=ROWS (repeatable; compile_check.py's DECODE_MODES_FORCED_RULE) as a dict, {} when not
+    given; a malformed word, an unknown mode, a negative or non-integer ROWS and a mode given twice are refused."""
+    base = ["--ts-src", "/ts", "--out", "o.json", "--profile", "dsv41_flash", "--tokens", "6"]
+    assert petit_layer.parse_args(base).forced_decode_modes == {}
+    a = petit_layer.parse_args(base + ["--force-decode-mode", "fused_stage2=512", "--force-decode-mode",
+                                       "logical_inter=0"])
+    assert a.forced_decode_modes == {"fused_stage2": 512, "logical_inter": 0}
+    assert a.force_decode_mode == ["fused_stage2=512", "logical_inter=0"]  # as given, in the JSON's args
+    for bad in (["fused_stage2"], ["fused_stage2=-1"], ["fused_stage2=x"], ["hot_experts=4"],
+                ["fused_stage2=1", "--force-decode-mode", "fused_stage2=2"]):
+        with pytest.raises(SystemExit):
+            petit_layer.parse_args(base + ["--force-decode-mode", *bad])
+
+
+def _fake_petit_hook(monkeypatch, hook=True):
+    """A stand-in Petit for force_decode_modes: lib.moe.rocm.mega_moe a package whose MegaMoESolutionAdapter is
+    defined in a sibling module (as the tree's mega_moe.py), kDecodeModesForced there when ``hook``."""
+    impl = types.ModuleType("lib.moe.rocm.mega_moe_impl")
+    impl.__file__ = "/tree/lib/moe/rocm/mega_moe.py"
+    impl.MegaMoESolutionAdapter = type("MegaMoESolutionAdapter", (), {"__module__": impl.__name__})
+    if hook:
+        impl.kDecodeModesForced = {}
+    package = types.ModuleType("lib.moe.rocm.mega_moe")
+    package.MegaMoESolutionAdapter = impl.MegaMoESolutionAdapter
+    loaded = []
+    loader = types.ModuleType("tokenspeed_kernel.thirdparty.gluon_petit")
+    loader.load_petit_kernel = lambda: loaded.append(1)
+    for name, mod in {"tokenspeed_kernel": types.ModuleType("tokenspeed_kernel"),
+                      "tokenspeed_kernel.thirdparty": types.ModuleType("tokenspeed_kernel.thirdparty"),
+                      "tokenspeed_kernel.thirdparty.gluon_petit": loader,
+                      "lib": types.ModuleType("lib"), "lib.moe": types.ModuleType("lib.moe"),
+                      "lib.moe.rocm": types.ModuleType("lib.moe.rocm"), package.__name__: package,
+                      impl.__name__: impl}.items():
+        monkeypatch.setitem(sys.modules, name, mod)
+    return impl, loaded
+
+
+def test_force_decode_modes_sets_the_hook_on_the_adapters_module(monkeypatch) -> None:
+    """DECODE_MODES_FORCED_RULE: the forced set lands in kDecodeModesForced of the module that defines
+    MegaMoESolutionAdapter, after Petit's loader ran; an empty set imports nothing."""
+    impl, loaded = _fake_petit_hook(monkeypatch)
+    petit_layer.force_decode_modes({}, "/tree")
+    assert loaded == [] and impl.kDecodeModesForced == {}
+    petit_layer.force_decode_modes({"fused_stage2": 512, "logical_inter": 0}, "/tree")
+    assert loaded == [1] and impl.kDecodeModesForced == {"fused_stage2": 512, "logical_inter": 0}
+
+
+def test_force_decode_modes_refuses_a_tree_without_the_hook(monkeypatch) -> None:
+    """A tree before the hook (ed1e16ac and earlier) exits naming the tree and TOKENSPEED_PETIT_<MODE>=N."""
+    _fake_petit_hook(monkeypatch, hook=False)
+    with pytest.raises(SystemExit) as refused:
+        petit_layer.force_decode_modes({"fused_stage2": 512}, "/trees/ed1e16ac")
+    text = str(refused.value)
+    assert "/trees/ed1e16ac" in text and "kDecodeModesForced" in text and "TOKENSPEED_PETIT_<MODE>=N" in text
+
+
+def test_main_forces_before_the_layer_its_weights_and_the_first_call() -> None:
+    """main sets the hook in every rank right after the test's import: before the layer is built, its weights are
+    processed (the warm-up) and Petit is called."""
+    src = inspect.getsource(petit_layer.main)
+    at = src.index("force_decode_modes(a.forced_decode_modes, ts_src)")
+    assert src.index("load_test(ts_src") < at
+    for later in ("mod._TestMoeLayer(", "kernel_moe_process_weights(", "switch_run(", "install_forcing("):
+        assert at < src.index(later), later
+
+
+def test_rows_and_label_carry_the_forced_set() -> None:
+    """--rows records forced_decode_modes ('MODE=ROWS;...', '' none or an older JSON) and keeps a forced run's
+    petit_switches key apart from the unforced one ('force:MODE=ROWS' items)."""
+    record = _record()
+    record["forced_decode_modes"] = {"logical_inter": 0, "fused_stage2": 512}
+    rows = petit_layer.record_rows(record, "x.json")
+    assert petit_layer.ROW_FIELDS[-3:] == ("forced_decode_modes", "decode_modes", "timed_out_sha256")
+    assert {r["forced_decode_modes"] for r in rows} == {"fused_stage2=512;logical_inter=0"}
+    assert {r["petit_switches"] for r in rows} == {"force:fused_stage2=512;force:logical_inter=0"}
+    record["petit_switches"] = {"TOKENSPEED_PETIT_FUSED_STAGE2": "0"}
+    assert {r["petit_switches"] for r in petit_layer.record_rows(record, "x.json")} == {
+        "FUSED_STAGE2=0;force:fused_stage2=512;force:logical_inter=0"}
+    old = petit_layer.record_rows(_record(), "y.json")
+    assert {(r["forced_decode_modes"], r["petit_switches"]) for r in old} == {("", "off")}
+    record["forced_decode_modes"] = {}
+    assert {r["forced_decode_modes"] for r in petit_layer.record_rows(record, "z.json")} == {""}

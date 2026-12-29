@@ -15,6 +15,11 @@ the outputs are bit for bit equal). --candidates,
 --stage2-tile, --post, --stages, --hops, --placement (a permutation, or redundant experts with
 --replica-dispatch hash|static|row) and --switch-to PLAN2 (main's live rebalancing move between two placements,
 timed and checked on the layer) are described in --help and in README.md.
+--force-decode-mode MODE=ROWS (repeatable) forces a decode mode through the tree's kDecodeModesForced hook (every
+rank, before the warm-up and the first call; DECODE_MODES_FORCED_RULE in ../cpu-tests/compile_check.py, which owns the
+parse and the setter); a tree without the hook (TokenSpeed ed1e16ac and earlier) is refused, its modes forced by
+TOKENSPEED_PETIT_<MODE>=N instead. The JSON records the forced set as forced_decode_modes ({} none) beside
+petit_switches (the TOKENSPEED_PETIT_* environment) and each result's decode_modes (what the launches took).
 
 Analysis modes (no GPU):
   petit_layer.py --route-summary --profile dsv41_flash_r32 --tokens T,... --routing dest1|dest4|dest6|counts
@@ -88,6 +93,19 @@ import dist_timing  # noqa: E402
 import petit_hops  # noqa: E402
 import petit_joint  # noqa: E402
 
+
+def _load_compile_check():
+    """The toolkit's tokenspeed/cpu-tests/compile_check.py, by path (stdlib only at import, nothing of TokenSpeed):
+    the owner of Gluon Petit's decode-mode forcing hook (DECODE_MODES_FORCED_RULE: --force-decode-mode's parse,
+    label and setter, shared with compile_check.py compile --kernel petit_launch)."""
+    spec = importlib.util.spec_from_file_location("compile_check", HERE.parent / "cpu-tests" / "compile_check.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+compile_check = _load_compile_check()
+
 TEST_REL = "tokenspeed-kernel/test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py"
 # Default CLI limit. At this value apply_capacity leaves the test's workspace plan unchanged.
 PETIT_MAX_TOKENS_PER_RANK = 1024
@@ -113,7 +131,7 @@ ROW_FIELDS = ("profile", "routing", "seed", "mode", "tokens_per_gpu", "active_ra
               "prep_net_ms", "s1_net_ms", "s2_net_ms", "comb_net_ms", "post_net_ms", "stage_sum_net_ms",
               "closure_ratio", "petit_switches", "post", "stage2_tile", "shared_expert",
               "count_layer", "count_kind", "placement_sha256", "per_rank_spread", "shared_out_sha256",
-              "decode_modes", "timed_out_sha256")
+              "forced_decode_modes", "decode_modes", "timed_out_sha256")
 # Environment switches of TokenSpeed's Petit path (TOKENSPEED_PETIT_*), recorded per run so one
 # commit's switch-off and switch-on runs stay apart in --rows / range_compare keys.
 SWITCH_PREFIX = "TOKENSPEED_PETIT_"
@@ -134,11 +152,14 @@ def switches_label(switches: dict) -> str:
     return ";".join(f"{k[len(SWITCH_PREFIX):]}={v}" for k, v in sorted(switches.items())) or "off"
 
 
-def run_label(switches: dict, stage2_tile: str = "petit", post: str = "none", shared: str = "none") -> str:
-    """switches_label plus a forced --stage2-tile ('stage2_tile=n128'), a fused --post ('post=fused') and a
-    --shared-expert chain ('shared=fork'), so such a run keeps its own --rows / --project / range_compare key
-    against the same switch set at Petit's own tile, with the model's separate post op and without the chain."""
-    extra = ([f"stage2_tile={stage2_tile}"] if stage2_tile not in (None, "petit") else []) + \
+def run_label(switches: dict, stage2_tile: str = "petit", post: str = "none", shared: str = "none",
+              forced: dict | None = None) -> str:
+    """switches_label plus each --force-decode-mode ('force:fused_stage2=512'), a forced --stage2-tile
+    ('stage2_tile=n128'), a fused --post ('post=fused') and a --shared-expert chain ('shared=fork'), so such a run
+    keeps its own --rows / --project / range_compare key against the same switch set unforced, at Petit's own tile,
+    with the model's separate post op and without the chain."""
+    extra = [f"force:{m}={r}" for m, r in sorted((forced or {}).items())] + \
+        ([f"stage2_tile={stage2_tile}"] if stage2_tile not in (None, "petit") else []) + \
         (["post=fused"] if (post or "").startswith("fused-") else []) + \
         ([f"shared={shared}"] if shared not in (None, "none") else [])
     if FUSED_PROMPT in switches:
@@ -200,12 +221,14 @@ def record_rows(record: dict, source: str = "") -> list[dict]:
                     "test_sha256": record["tokenspeed"]["test"]["sha256"], "source": source,
                     **expert_columns(r), **stage_columns(r.get("stages_ms", {}).get(mode), k),
                     "petit_switches": run_label(record.get("petit_switches", {}), args.get("stage2_tile", "petit"),
-                                                args.get("post") or "none", shared_label(args)),
+                                                args.get("post") or "none", shared_label(args),
+                                                record.get("forced_decode_modes")),
                     "shared_expert": args.get("shared_expert") or "none",
                     "post": (args.get("post") or "none").removeprefix("fused-"),
                     **counts_columns(record), "per_rank_spread": rank_spread(rep["per_rank_median_ms"]),
                     "shared_out_sha256": shared_out_digest(r), "decode_modes": r.get("decode_modes", ""),
-                    "timed_out_sha256": timed_out_digest(r)})
+                    "timed_out_sha256": timed_out_digest(r),
+                    "forced_decode_modes": compile_check.forced_decode_modes_label(record.get("forced_decode_modes"))})
     return rows
 
 
@@ -772,6 +795,19 @@ def install_forcing(*, fused_prompt: bool | None = None) -> None:
     mega_moe.MegaMoESolutionAdapter.Kernels = forced_kernels
 
 
+def force_decode_modes(forced: dict, ts_src) -> None:
+    """--force-decode-mode in this process (every rank, before the layer's weights, the warm-up and the first call):
+    kDecodeModesForced[MODE] = ROWS on the module that defines MegaMoESolutionAdapter (lib.moe.rocm.mega_moe is a
+    package forwarding to its sibling mega_moe.py, loaded as its own module); a tree without the hook exits
+    (DECODE_MODES_FORCED_RULE). Nothing is imported for an empty ``forced``."""
+    if not forced:
+        return
+    from tokenspeed_kernel.thirdparty.gluon_petit import load_petit_kernel
+    load_petit_kernel()
+    import lib.moe.rocm.mega_moe as package
+    compile_check.force_decode_modes(sys.modules[package.MegaMoESolutionAdapter.__module__], forced, ts_src)
+
+
 def parse_args(argv=None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--ts-src", default=os.environ.get("TS_SRC"), help="TokenSpeed checkout (default $TS_SRC)")
@@ -917,8 +953,19 @@ def parse_args(argv=None) -> argparse.Namespace:
                     help="end every rank with the C library's exit() instead of os._exit, so a tracer's atexit "
                          "finalizer runs (rocprofv3 under profiling/prof.sh trace writes no trace after os._exit); "
                          "the interpreter's teardown is still skipped")
+    ap.add_argument("--force-decode-mode", action="append", default=None, metavar="MODE=ROWS",
+                    help="force Gluon Petit's decode mode MODE (fused_stage2, logical_inter, pipelined_dispatch, "
+                         "split_hot_experts) on for calls of 1..ROWS rows a rank, 0 off, through the tree's "
+                         "kDecodeModesForced hook, set in every rank before the warm-up and the first call "
+                         "(repeatable; DECODE_MODES_FORCED_RULE); a tree without the hook (TokenSpeed ed1e16ac and "
+                         "earlier) is refused: force TOKENSPEED_PETIT_<MODE>=N there. Recorded as "
+                         "forced_decode_modes in the JSON and --rows")
     ap.add_argument("--out", help="output JSON (written by rank 0)")
     a = ap.parse_args(argv)
+    try:
+        a.forced_decode_modes = compile_check.parse_forced_decode_modes(a.force_decode_mode)
+    except ValueError as error:
+        ap.error(str(error))
     if a.common_check and (not a.common_prompt or a.check_only or a.route_summary):
         ap.error("--common-check requires a common timing or diagnostic run")
     if a.diagnostic and not a.common_prompt:
@@ -3558,6 +3605,7 @@ def main(argv=None) -> int:
     if (a.reference == "route-i8" or a.exact_io) and ws != 8:
         raise SystemExit("--reference route-i8 and --exact-io need EP8")
     tol = test_info["tolerance"]
+    force_decode_modes(a.forced_decode_modes, ts_src)
     if common:
         with torch.no_grad():
             common_run(a, mod, test_info, profile, apply_capacity(mod._make_plan(profile, ws), a.capacity),
@@ -3582,6 +3630,7 @@ def main(argv=None) -> int:
             record = {"mode": "switch", "args": vars(a), "profile": {"name": profile.name, "experts": profile.experts},
                       "world_size": ws, "all_pass": all_pass,
                       "plans": {p: dist_timing.file_sha256(p) for p in (a.placement, a.switch_to)},
+                      "forced_decode_modes": a.forced_decode_modes,
                       "counts": {str(f): dist_timing.file_sha256(f) for f in count_files(a.counts)},
                       "tokenspeed": {"src": str(ts_src), **dist_timing.git_head(ts_src), "test": test_info},
                       "max_over_ranks": reps, "per_rank": gathered, "gpus": gpus_before,
@@ -4008,6 +4057,7 @@ def main(argv=None) -> int:
             "petit_capacity": state_capacity,
             "petit_switches": petit_switches(),
             **({"experiment": "fused_prompt"} if fused_selections else {}),
+            "forced_decode_modes": a.forced_decode_modes,
             "petit_kernels_args": Forcing.kernel_args,
             "world_size": ws,
             "profile": {"name": profile.name, "hidden": profile.hidden, "experts": profile.experts,

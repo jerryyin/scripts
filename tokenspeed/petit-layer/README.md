@@ -9,11 +9,11 @@ exchange.
 
 | File | Role |
 | --- | --- |
-| `petit_layer.py` | Run under `torchrun` with one process per rank. Rank 0 writes one JSON per run. |
+| `petit_layer.py` | Run under `torchrun` with one process per rank. Rank 0 writes one JSON per run. `--force-decode-mode MODE=ROWS` forces a Gluon Petit decode mode through the tree's `kDecodeModesForced` hook (below, Forcing a decode mode). |
 | `petit_joint.py` | Shared experiment rotation and row boundaries, checkpoint-backed joint and residual comparisons, and their readers. Use the `petit_layer.py` entry point. |
 | `petit_hops.py` | `--hops` / `--hop-table`: decodes TokenSpeed's `TOKENSPEED_PETIT_TRACE=1` trace region (8-call ring of `s_memrealtime` stamps per kernel, CTA and site, plus `MegaMoETracePing` stamps), aligns ranks' clocks (X = ping RTT/2, offsets interpolated between the pings) and derives the hop chain (`CHAIN`: hop1..hop5, owner and producer local work, tile, epilogue, node gaps, and a stage-two ticket's K loop `w2_tile` and its route returns' write-back `w2_writeback`) per rank and max over ranks (`--hop-table` / `--hop-summary` print a kept record decoded before an interval existed without that interval's row) ; `combine_ctas` / `combine_table` (printed by `--hop-table`): per rank, the fused combine's CTAs that left after adding their stage-two tickets (combine site 2 without site 5, `TOKENSPEED_PETIT_COMBINE_REDUCERS`) and the reducers (site 4 peers seen, site 5 reduce done), counts per call and times from the call's start |
 | `petit_capacity_table.py` | No GPU (`board/no-gpu/no-gpu-run`, the `cpu-tests` stand-in): from a TokenSpeed tree's own workspace layout code (upstream `_megamoe_config`, #4071 on), per Petit profile and EP size the largest per-rank capacity (`_largest_max_tokens_per_rank`), what refuses one 32-token block above it (the workspace area, or the solution id's 11-bit block count at 65504), and the exchange's physical bytes per GPU (what `VmmSymmetricHeap.Allocate` backs: own control record and receive slot, padding, private area); `--capacity PROFILE:EP:TOKENS` adds a row with the parts, or `refused [...]` where the tree does not fit it. Test: `test_petit_capacity_table.py` |
-| `test_petit_layer.py` | Non-GPU tests: arguments, default token lists, the CLI's default 1024-token limit, test-source extraction, `--rows` read by `range_compare.py summarize`, `--fit` line and split-chunk arithmetic, `--stages` arithmetic (stage split, marker cost, closure, CSV columns), the launch wrapper, the step-timing writer taken from its diff, `--stages graph` harvesting every sampled replay with its own timing points (fake device events), `distinct_local_experts`, `--stage-table`, `--stage-split`, `--project` and its required model counts, `--post` geometry and ops, `--stage2-tile` forcing and labels, the decode modes recorded from `Kernels`' arguments (fake Petit), `--post fused-*`, `--shared-expert` arguments, labels and the fork's orders (fake stream fork; `fork-join-main` under a faked capture, `fork-before-router`), the `--router-standin` stand-in and `--traced-exit` (fake libc) |
+| `test_petit_layer.py` | Non-GPU tests: arguments, default token lists, the CLI's default 1024-token limit, test-source extraction, `--rows` read by `range_compare.py summarize`, `--fit` line and split-chunk arithmetic, `--stages` arithmetic (stage split, marker cost, closure, CSV columns), the launch wrapper, the step-timing writer taken from its diff, `--stages graph` harvesting every sampled replay with its own timing points (fake device events), `distinct_local_experts`, `--stage-table`, `--stage-split`, `--project` and its required model counts, `--post` geometry and ops, `--stage2-tile` forcing and labels, the decode modes recorded from `Kernels`' arguments (fake Petit), `--force-decode-mode`'s parse, its hook set on the adapter's module before the layer (a stand-in Petit), a tree without the hook refused and the forced set in `--rows` and the label, `--post fused-*`, `--shared-expert` arguments, labels and the fork's orders (fake stream fork; `fork-join-main` under a faked capture, `fork-before-router`), the `--router-standin` stand-in and `--traced-exit` (fake libc) |
 
 The layer is the test's, never a copy: `petit_layer.py` imports
 `tokenspeed-kernel/test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py` from `--ts-src` by path
@@ -64,6 +64,21 @@ on the rebuild branch's 42a01f71 also `share_w2`, `weight_policy`, `input_bf16`)
 tree's `Kernels` parameters as `petit_kernels_args`, and the `--rows` column `decode_modes` (empty for older JSONs;
 add it to `range_compare.py --key`). `TOKENSPEED_PETIT_DIRECT_ROUTES` (42a01f71) is decided before `Kernels` and is
 not seen.
+
+**Forcing a decode mode.** `--force-decode-mode MODE=ROWS` (repeatable) forces a mode through the tree's
+`kDecodeModesForced` hook instead of a `TOKENSPEED_PETIT_*` variable: every rank sets `kDecodeModesForced[MODE] = ROWS`
+on the module that defines `MegaMoESolutionAdapter` (Gluon Petit's `lib/moe/rocm/mega_moe.py`) right after the test's
+import, before the layer, its weights (the warm-up) and the first call. MODE is `fused_stage2`, `logical_inter`,
+`pipelined_dispatch` or `split_hot_experts` (the last two only where the tree still chooses them); the mode is on for
+calls of 1..ROWS rows a rank, `0` off; a mode not given is left to the tree's own data. ROWS must be a non-negative
+integer and a mode is given once. A tree without the hook (TokenSpeed ed1e16ac and earlier) is refused, naming the
+tree: force its modes with `TOKENSPEED_PETIT_<MODE>=N` in the environment there, as before; so is a MODE the
+hook's module file never names in quotes (the tree has no choice of that mode left to force). The JSON records the
+forced set as `forced_decode_modes` (`{}` none) beside `petit_switches` and each result's `decode_modes`; `--rows`
+writes it as the column `forced_decode_modes` (`MODE=ROWS;...` sorted by mode, empty when none or for an older JSON)
+and adds `force:MODE=ROWS` items to the `petit_switches` label, so a forced run keeps its own key. The parse, label and
+setter are `../cpu-tests/compile_check.py`'s (`DECODE_MODES_FORCED_RULE`), shared with `compile_check.py compile
+--kernel petit_launch --force-decode-mode`.
 
 **Outputs, bit for bit.** Every result also records, per rank in `per_rank`, `timed_out_sha256`: the SHA-256 of the
 bytes the timed graph's first replay returned on the timed inputs, every timed layer in order (`--post`: after the post
