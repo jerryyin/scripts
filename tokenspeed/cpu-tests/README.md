@@ -361,9 +361,12 @@ refused). `stage1_tile` reports the first warmup's kernel and warp count. Fused 
 packed inputs and can predict fusion for a BF16 call that actually launches three kernels.
 The line names each launch with its `amdgpu-lds-size` request and its listing's
 `.amdhsa_group_segment_fixed_size` (`launches=MegaMoEStage1:lds=65552:group_segment=65552,...`; `lds=-` for a
-launch without the request): a stage launched without the request reserves no LDS (TokenSpeed #4809). The listing
-written to `--asm-out` is the first launch's; the others are in the Triton cache (tests
-`test_petit_launch_needs_rows_and_takes_input_bf16_alone`, `test_petit_launch_compiles_every_stage_with_its_lds`).
+launch without the request): a stage launched without the request reserves no LDS (TokenSpeed #4809), and
+`launch_compile_s=MegaMoEStage1:6.1,...` each launch's warmup seconds (a Triton cache hit compiles nothing). The listing
+written to `--asm-out` is the first launch's; `--asm-dir DIR` writes every launch's listing as `DIR/<launch name>.s`
+(a name launched again numbered from its second launch, `<name>-2.s`: `PETIT_LAUNCH_LISTING_RULE`), so `compare-dirs`
+pairs two calls' launches by name (tests `test_petit_launch_needs_rows_and_takes_input_bf16_alone`,
+`test_petit_launch_asm_dir_writes_every_launch`, `test_petit_launch_compiles_every_stage_with_its_lds`).
 `compile_check.py petit-matrix` (`PETIT_MATRIX_RULE`) is the off-path matrix of a Petit change, r3-p6rd's
 `matrix.sh` / `matrix-read.sh` folded into the owner: `--side LABEL TREE [VAR=VALUE ...]` names each tree and switch
 set, `--pair A:B[@LO-HI]` each comparison (B against A, only on the cases of LO <= ROWS <= HI when given), `--case
