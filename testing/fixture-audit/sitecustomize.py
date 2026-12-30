@@ -13,13 +13,15 @@ def _hook(event, args):
     path = args[0]
     if not isinstance(path, (str, bytes, os.PathLike)):
         return
-    path = os.fsdecode(path)
+    # resolved first: a bare name opened from a working directory inside a fixtures directory is a fixture read
+    # (dsv41-mi355-dep8-catch-up-vllm round 4, c4-ct: 5 of 12 late-table fixtures read as "late.json")
+    path = os.path.abspath(os.fsdecode(path))
     if "fixtures" not in path:
         return
     _busy[0] = True  # the log's own open is not recorded
     try:
         with open(_LOG, "a") as log:
-            log.write(os.path.abspath(path) + "\n")
+            log.write(path + "\n")
     finally:
         _busy[0] = False
 
