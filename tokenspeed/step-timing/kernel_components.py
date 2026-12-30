@@ -7140,16 +7140,16 @@ def _record_rows(x, rebook=(), sums=(), basis="kernel", sum_part=None):
     return d
 
 
-VLLM_EDGE_S = 0.015
 VLLM_BINS_RULE = (
     "DEP8 --bins-vllm-log: PID to DP rank by vllm-step-anchor. Only complete, consecutive indexed timer streams. "
-    "Both ends of every rank interval must be within 15 ms of the same iteration, with one rejection workgroup per "
+    "Contiguous passes must map to consecutive iterations. Both ends on each rank must be within --bins-slack-ms "
+    "of its timer, with one rejection workgroup per "
     "scheduled request and enough hash slots for the scheduled inputs. Only unique increasing matches. Rows are "
     "logged generation requests, prompt tokens logged ctx_tokens. Grid rows include context requests, query slots "
     "include padding, and shape prefill_tokens is inferred. Unmatched passes are excluded.")
 
 
-def _vllm_timers(path, records, windows):
+def _vllm_timers(path, records, windows, slack):
     """Return the trace agent to rank map and complete indexed timers per capture, retaining whole edge indices."""
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
     import batch_log as bl
@@ -7177,8 +7177,7 @@ def _vllm_timers(path, records, windows):
     # Select by index before validating. A UTC cut through one iteration can split its ranks.
     timers = {}
     for wi, (lo, hi) in spans.items():
-        indices = [s["i"] for s in steps if s["dp"] == 0
-                   and lo - VLLM_EDGE_S <= s["start"] <= hi + VLLM_EDGE_S]
+        indices = [s["i"] for s in steps if lo - slack <= s["start"] <= hi + slack]
         if not indices:
             timers[wi] = []
             continue
@@ -7189,23 +7188,48 @@ def _vllm_timers(path, records, windows):
     return amap, timers
 
 
-def _vllm_match(cluster, amap, timers):
-    """Return the only compatible iteration or a drop reason. Never break ties by nearest time."""
-    ordered = sorted(cluster, key=lambda x: amap[x["agent"]])
-    if any((x.get("shape") or {}).get(k) is None for x in ordered for k in ("decode_requests", "query_tokens")):
-        return None, "missing_body"
+def _vllm_matches(clusters, amap, timers, slack):
+    """Map each uninterrupted run to a unique sequence of consecutive indices, never choosing the nearest timer."""
+    def compatible(c, g):
+        for x, s in zip(c, g):
+            t = x["start_utc_epoch"]
+            if (s["dummy"] or abs(t - s["start"]) > slack or abs(t + x["wall_ms"] / 1e3 - s["end"]) > slack
+                    or x["shape"]["decode_requests"] != s["gen_reqs"] + s["ctx_reqs"]
+                    or x["shape"]["query_tokens"] < s["gen_tokens"] + s["ctx_tokens"]):
+                return False
+        return True
 
-    def matches(x, s):
-        t = x["start_utc_epoch"]
-        return (abs(t - s["start"]) <= VLLM_EDGE_S
-                and abs(t + x["wall_ms"] / 1e3 - s["end"]) <= VLLM_EDGE_S
-                and not s["dummy"] and x["shape"]["decode_requests"] == s["gen_reqs"] + s["ctx_reqs"]
-                and x["shape"]["query_tokens"] >= s["gen_tokens"] + s["ctx_tokens"])
+    def contiguous(prev, cur):
+        return all(abs(a["start_ns"] + a["wall_ms"] * 1e6 - b["start_ns"]) < 1000 for a, b in zip(prev, cur))
 
-    hits = [g for g in timers if all(matches(x, s) for x, s in zip(ordered, g))]
-    if len(hits) != 1:
-        return None, "ambiguous" if hits else "unmatched"
-    return hits[0], None
+    # Partial edges and marker-only fragments cannot establish an offset or bridge a gap.
+    runs, matches = [], {}
+    for i, c in enumerate(clusters):
+        if len(c) < 8:
+            continue
+        if any((x.get("shape") or {}).get(k) is None for x in c for k in ("decode_requests", "query_tokens")):
+            matches[i] = None, "missing_body"
+            continue
+        ordered = sorted(c, key=lambda x: amap[x["agent"]])
+        if not runs or runs[-1][-1][0] != i - 1 or not contiguous(runs[-1][-1][1], ordered):
+            runs.append([])
+        runs[-1].append((i, ordered))
+    uses = defaultdict(list)
+    for run in runs:
+        starts = [j for j in range(len(timers) - len(run) + 1)
+                  if all(compatible(c, timers[j + k]) for k, (_, c) in enumerate(run))]
+        for k, (i, _) in enumerate(run):
+            if len(starts) == 1:
+                g = timers[starts[0] + k]
+                matches[i] = g, None
+                uses[g[0]["i"]].append(i)
+            else:
+                matches[i] = None, "ambiguous" if starts else "unmatched"
+    for indices in uses.values():
+        if len(indices) > 1:
+            for i in indices:
+                matches[i] = None, "reused_or_reversed"
+    return matches
 
 
 def _merge_prep(records, prep_ms, fragments_only=False):
@@ -7274,8 +7298,10 @@ def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=Non
     if vllm_log is not None:
         if rounds is not None or agent_ranks is not None or nr != 8:
             raise ValueError("--bins-vllm-log needs DEP8 without another log or rank mapping")
-        amap, timers = _vllm_timers(vllm_log, records, by_win)
-        info.update(work_source=VLLM_BINS_RULE, agent_ranks=amap, dropped={}, matched=0)
+        if not math.isfinite(slack_ms) or slack_ms < 0:
+            raise ValueError("--bins-slack-ms must be finite and nonnegative")
+        amap, timers = _vllm_timers(vllm_log, records, by_win, slack_ms / 1e3)
+        info.update(work_source=VLLM_BINS_RULE, agent_ranks=amap, slack_ms=slack_ms, dropped={}, matched=0)
         last_index = -1
     elif rounds is None and any("query_tokens" in (r.get("shape") or {}) and
                                 any(k.endswith("\t_rejection_kernel") for k in r.get("symbols", {})) for r in records):
@@ -7296,13 +7322,8 @@ def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=Non
             cur = [r]
             clusters.append(cur)
         if vllm_log is not None:
-            matches = [_vllm_match(c, amap, timers[wi]) for c in clusters if len(c) == nr]
-            uses = defaultdict(int)
-            for g, _ in matches:
-                if g:
-                    uses[g[0]["i"]] += 1
-            matched = iter(matches)
-        for c in clusters:
+            matches = _vllm_matches(clusters, amap, timers[wi], slack_ms / 1e3)
+        for ci, c in enumerate(clusters):
             if len(c) < nr:
                 info["few_ranks"] += 1
                 info["few_rank_records"] += len(c)
@@ -7310,8 +7331,8 @@ def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=Non
             p = dict(window=wi, start_ns=c[0]["start_ns"], start_utc_epoch=c[0].get("start_utc_epoch"),
                      ranks=len(c), log_ms=None, log_lag_ms=None)
             if vllm_log is not None:
-                g, reason = next(matched)
-                if g and (g[0]["i"] <= last_index or uses[g[0]["i"]] > 1):
+                g, reason = matches[ci]
+                if g and g[0]["i"] <= last_index:
                     reason = "reused_or_reversed"
                 if g and decode_rows and any(s["ctx_reqs"] for s in g):
                     reason = "not_decode"
@@ -7328,6 +7349,8 @@ def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=Non
                          rejection_rows={amap[x["agent"]]: x["shape"]["decode_requests"] for x in c},
                          query_slots={amap[x["agent"]]: x["shape"]["query_tokens"] for x in c},
                          inferred_prompt={amap[x["agent"]]: x["shape"].get("prefill_tokens") for x in c},
+                         max_edge_ms=max(abs(x["start_utc_epoch"] + delta - g[amap[x["agent"]]][key]) * 1e3
+                                         for x in c for key, delta in (("start", 0), ("end", x["wall_ms"] / 1e3))),
                          log_ms=statistics.mean(s["gpu_ms"] for s in g),
                          log_lag_ms=(p["start_utc_epoch"] - min(s["start"] for s in g)) * 1e3)
             elif rounds is not None:
@@ -7377,6 +7400,7 @@ def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=Non
             if kept:
                 summary = dict(passes=len(kept), first=kept[0]["iteration"], last=kept[-1]["iteration"],
                                wall_ms=sum(p["wall_ms"] for p in kept), log_ms=sum(p["log_ms"] for p in kept))
+                summary["max_edge_ms"] = max(p["max_edge_ms"] for p in kept)
                 for k in ("rows", "context_requests", "generation_tokens", "rejection_rows", "query_slots",
                           "inferred_prompt", "tokens"):
                     values = [v for p in kept for v in p[k].values()]
@@ -7928,7 +7952,8 @@ def main():
     ap.add_argument("--bins-ranks", type=int, help="--step-bins: ranks a pass needs (default: the side's agents)")
     ap.add_argument("--bins-verify-rows", type=int, default=6, help="--step-bins --bins-log: tokens a decode row feeds")
     ap.add_argument("--bins-slack-ms", type=float, default=50.0,
-                    help="--bins-log: the round's line at most this after the pass's start")
+                    help="--bins-log: the round's line at most this after the pass's start. --bins-vllm-log: "
+                         "maximum absolute difference at either end of each rank interval")
     ap.add_argument("--bins-max-lag-ms", type=float, default=600.0,
                     help="--bins-log: the round's line at most this before the pass's start")
     ap.add_argument("--bins-merge-prep-ms", type=float, default=0.0, metavar="MS",

@@ -4474,11 +4474,21 @@ def test_vllm_indexed_work_and_prep(tmp_path):
     assert "inferred" in info["work_source"]
 
 
+def test_vllm_identical_neighbors_need_a_unique_sequence(tmp_path):
+    log, records = _dep8_records(tmp_path, (40, 41), decode=True)
+    following = [dict(r, start_ns=r["start_ns"] + 10000000, start_utc_epoch=r["start_utc_epoch"] + .010)
+                 for r in records]
+    ps, _ = kc.step_passes(records + following, decode_rows=True, vllm_log=log)
+    assert [p["iteration"] for p in ps] == [40, 41]
+    _, info = kc.step_passes(following, decode_rows=True, vllm_log=log)
+    assert info["dropped"] == {"ambiguous": 1}
+
+
 def test_vllm_duplicate_pass_and_grid_warning(tmp_path):
     log, records = _dep8_records(tmp_path)
     records[0]["symbols"]["verify\t_rejection_kernel"] = [1, 0]
     assert "Inferred" in kc.step_passes(records)[1]["shape_warning"]
-    duplicate = [dict(r, start_ns=r["start_ns"] + 10000000, start_utc_epoch=r["start_utc_epoch"] + .010)
+    duplicate = [dict(r, start_ns=r["start_ns"] + 12000000, start_utc_epoch=r["start_utc_epoch"] + .012)
                  for r in records]
     ps, info = kc.step_passes(records + duplicate, vllm_log=log)
     assert not ps and info["dropped"] == {"reused_or_reversed": 2}
