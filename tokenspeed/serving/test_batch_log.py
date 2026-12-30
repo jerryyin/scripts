@@ -4403,6 +4403,71 @@ def test_pool_audit_windows_rates_and_replay() -> None:
     assert batch_log._audit_replay(records[:1], passes, 2)["skipped"] == 1
 
 
+def test_replay_validation_checks_selection_capacity_and_missing_tail() -> None:
+    passes = [(0, False, 1, 1, 10), (1, True, 1, 1, 30)]
+    records = [dict(start=t, ttft_s=0, osl=n + 1, itl_ms=x)
+               for t, n, x in [(0, 1, 11), (0, 2, 31), (1, 1, 21), (1, 2, 40)]]
+    r = batch_log._audit_replay(records, passes, 1, band=(.5, 1), validate=True)
+    v = r["validation"]
+    assert r["requests"] == 3 and r["skipped"] == 1
+    assert v["absolute_sum"] == 21 and v["excess_rows"] == v["excess_rounds"] == 2
+    p90 = v["quantiles"].index(.9)
+    assert v["actual_ms"][p90] == 29 and v["predicted_ms"][p90] == 28
+    assert v["missed_tokens"] == 2 and v["first_miss"] == (2, 2, 1, 1, 40)
+    assert v["overlap"] == v["actual_band"] == 2
+    assert v["parts_on_actual"] == [.25, 2.5, .75, 22.5]
+    assert v["p90_bounds"] == [27, None]
+    more = [records[0]] * 9 + records[2:]
+    v = batch_log._audit_replay(more, passes, 1, validate=True)["validation"]
+    assert v["p90_bounds"] == [10, 30]
+    assert v["excess_rows"] == 8 and v["excess_rounds"] == 1
+
+
+def test_replay_validation_pairs_the_same_requests() -> None:
+    import pytest
+    passes = [(0, False, 1, 1, 10), (1, True, 1, 1, 30)]
+    records = [dict(start=t, ttft_s=0, osl=2, itl_ms=x) for t, x in [(0, 30), (1, 10)]]
+    # Identical distributions but reversed request order. The measured upper half saw only decode.
+    result = batch_log._audit_replay(records, passes, 1, band=(.5, 1), validate=True)
+    check = result.pop("validation")
+    assert result == batch_log._audit_replay(records, passes, 1, band=(.5, 1))
+    assert check["actual_ms"] == check["predicted_ms"]
+    assert check["absolute_sum"] == 40 and check["absolute_p99"] == 20
+    assert check["excess_rows"] == check["excess_rounds"] == 0
+    assert check["actual_band"] == 1 and check["overlap"] == 0
+    assert check["observed_mean_ms"] == 30 and check["parts_on_actual"] == [1, 10, 0, 0]
+    assert check["p90_bounds"] == [28, 28]
+    for invalid in (None, 0, float("nan"), float("inf")):
+        with pytest.raises(ValueError, match="positive measured ITLs"):
+            batch_log._audit_replay([dict(records[0], itl_ms=invalid)], passes, 1, validate=True)
+
+
+def test_pool_audit_tokenspeed_validation(tmp_path, capsys) -> None:
+    log, export, steps = (tmp_path / name for name in ("server.log", "profile.jsonl", "steps.json"))
+    times = [0, .125, .25, .5, .625, .75, .875, 1]
+    lines = [batch(T + t, "Mix", 0, new_seq=1, new_token=100 * i, running_req=2) if i % 2
+             else batch(T + t, "Decode", 0, running_req=i + 1) for i, t in enumerate(times)]
+    log.write_text("".join(lines))
+    timeline = batch_log.pass_timeline(batch_log.parse_lines(lines), T, T + 1, acceptance=2, carried=True)
+    steps.write_text(json.dumps({"timeline": timeline}))
+    export.write_text(json.dumps({
+        "metadata": {"request_start_ns": int(T * 1e9), "request_end_ns": int((T + 1) * 1e9)},
+        "metrics": {"time_to_first_token": {"value": 125}, "output_sequence_length": {"value": 5},
+                    "inter_token_latency": {"value": 218.75}, "inter_chunk_latency": {"value": [875]}}}))
+    args = [str(log), "--steps", str(steps), "--aiperf", str(export), "--window", f"{T},{T + 1}",
+            "--forced", "2", "--counter", "2", "--band", "0", "1"]
+    batch_log.pool_audit_main(args)
+    original = json.loads(capsys.readouterr().out)
+    assert original["forced_replay"]["p90_ms"] == (125 + 250) / 4
+    assert original["chunk_replay"]["p90_ms"] == 125 / 4
+    batch_log.pool_audit_main(args + ["--validate-replay"])
+    checked = json.loads(capsys.readouterr().out)
+    for key in ("forced_replay", "chunk_replay"):
+        check = checked[key].pop("validation")
+        assert check["absolute_sum"] == 218.75 - original[key]["p90_ms"]
+    assert checked == original
+
+
 def test_replay_prices_close_on_predicted_scores_without_measured_decode_times() -> None:
     def side(d, m, answers):
         passes = [(i, i % 3 == 2, 1, 1, m if i % 3 == 2 else d) for i in range(12)]
