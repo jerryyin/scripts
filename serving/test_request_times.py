@@ -477,3 +477,39 @@ def test_feedback_tree_idle_uses_only_activity_before_the_first_jump():
     assert check["example"]["peer_end"] == 5*10**9
     rows[3]["start"] = 4*10**9  # Already eligible for the first timer advance.
     assert request_times.tree_idle_check(rows, turns, 3)["shifted"] == 0
+
+
+def test_feedback_family_clock_and_selection():
+    sec = 10**9
+
+    def row(session, turn, at, duration):
+        return dict(root="r", sess=session, turn=turn, source=(session, turn), start=at*sec,
+                    end=(at+duration)*sec, isl=10, osl=3, itl=2, ttft=1)
+
+    rows = [row("r", 0, 0, 1), row("a", 0, 1, 4), row("b", 0, 3, 1),
+            row("r", 1, 8, 2), row("a", 1, 9, 3), row("b", 1, 9, 1)]
+    turns = {r["source"]: (t, 1, 3) for r, t in zip(rows, [0, 2, 4, 20, 18, 22])}
+    # a runs until 6. The next timers at 20, 21 and 22 all advance by 11.
+    # At 11 stop sending. The root completes at the deadline, a times out, b never starts.
+    f = request_times.family_forecast(rows[::-1], turns, 11*sec, 1, 3)
+    assert [(r["sess"], r["start"]//sec) for r in f["completed"]] == [("r", 0), ("a", 2), ("b", 4), ("r", 9)]
+    assert (f["cancelled"], f["unsent"]) == (1, 1)
+    # The other stream starts are not anchors. Keep only their durations.
+    for r in rows[1:]:
+        r["start"] += 100*sec
+        r["end"] += 100*sec
+    assert request_times.family_forecast(rows, turns, 11*sec, 1, 3) == f
+
+
+def test_feedback_family_windows_clip_and_count_siblings():
+    sec = 10**9
+    rows = [dict(root=root, sess=s, start=t*sec, end=u*sec, isl=10, osl=3)
+            for root, s, t, u in [("r", "r", 0, 2), ("r", "a", 1, 5), ("r", "b", 2, 4),
+                                  ("q", "c", 3, 6)]]
+    w = request_times.family_windows(rows, {"r": []}, 0, 4*sec, 2)
+    assert [x["families_s"] for x in w] == [1, 1, 1, 2, 3]
+    assert [x["siblings_s"] for x in w] == [0, 0, 1, 1, 0]
+    assert [x["requests_s"] for x in w] == [1, 2, 2, 3, 3]
+    assert [x["warm_starts"] for x in w] == [1, 1, 1, 0, 0]
+    assert [x["ends"] for x in w] == [0, 1, 0, 1, 2]
+    assert [x["tokens"] for x in w] == [0, 13, 0, 13, 26]
