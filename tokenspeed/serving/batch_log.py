@@ -9013,8 +9013,7 @@ def _work_matches(hours, ref_start, ranks, width, detail):
 
 
 def _profile_bounds(point):
-    pattern = re.compile(r"PhaseRecordsStats\(phase=CreditPhase.PROFILING, .*?\bstart_ns=(\d+), "
-                         r"sent_end_ns=(\d+), requests_end_ns=(\d+)")
+    pattern = _load_request_times_module().PROFILE_BOUNDS
     with (point / "aiperf/aiperf.log").open() as f:
         marks = [m.groups() for line in f if (m := pattern.search(line))]
     if len(marks) != 1:
@@ -14590,10 +14589,12 @@ def request_work_main(argv):
     root = a.point / "aiperf"
     metrics = engine_logs.read_aiperf_server_metrics(root / "server_metrics_export.json", a.endpoint)
     start, end = (metrics["phase_ns"][k] / 1e9 for k in ("start_ns", "end_ns"))
+    bounds = None
     if a.sent_end_ns is None:
         if not a.events_dir:
             ap.error("--sent-end-ns is required without --events-dir")
-        _, a.sent_end_ns, _ = _profile_bounds(a.point)
+        bounds = _profile_bounds(a.point)
+        a.sent_end_ns = bounds[1]
     stop = a.sent_end_ns / 1e9
     if not start < stop <= end or min(a.ranks, a.verify_rows) < 1 or a.grace_s < 0:
         ap.error("need a sending boundary within the profile, positive ranks and width, nonnegative grace")
@@ -14613,7 +14614,7 @@ def request_work_main(argv):
         try:
             args = (a.point, a.events_dir, a.ranks, a.verify_rows, windows, a.requests_out, a.batches_out)
             if a.engine == "tokenspeed":
-                if _profile_bounds(a.point) != (lo, a.sent_end_ns, hi):
+                if (bounds or _profile_bounds(a.point)) != (lo, a.sent_end_ns, hi):
                     raise ValueError("profile clocks disagree")
                 joined = tokenspeed_observer_join(*args, credits=a.credit_db, replay=a.replay_window, forced=a.forced)
             else:

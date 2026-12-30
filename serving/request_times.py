@@ -104,6 +104,7 @@ import math
 import argparse
 import json
 import os
+import re
 import statistics as st
 import sys
 from collections import defaultdict
@@ -116,6 +117,10 @@ SESSION_RULE = ("busy sessions = (sum of request times + sum of in-session gaps 
                 "second = busy sessions / cycle (on one hour this is requests / span exactly); between two hours that "
                 "keep the same busy sessions the requests per second scale as the inverse of their cycles")
 BUCKETS = [(2, 100), (100, 300), (300, 1000), (1000, 3000), (3000, 10**9)]
+
+
+_PROFILE_SEND = re.compile(r"PhaseRecordsStats\(phase=CreditPhase.PROFILING, .*?\bstart_ns=(\d+), sent_end_ns=(\d+)")
+PROFILE_BOUNDS = re.compile(_PROFILE_SEND.pattern + r", requests_end_ns=(\d+)")
 
 
 def _profile_included(record):
@@ -131,16 +136,15 @@ def load(path, *, warm=None, families=False, events=None):
     rows = []
     for line in open(path):
         r = json.loads(line); m = r["metadata"]; x = r["metrics"]
+        g = lambda k: (x.get(k) or {}).get("value")  # noqa: E731
         if events is not None:
             events.append(dict(phase=m["benchmark_phase"], key=(m["conversation_id"], m["turn_index"]),
                                root=m["root_correlation_id"], sess=m["x_correlation_id"],
                                credit=m["credit_issued_ns"], start=m["request_start_ns"], end=m["request_end_ns"],
                                cancelled=m.get("was_cancelled"), error=bool(r.get("error")),
                                source=(m["source_trace_id"], m["source_outer_idx"], m.get("source_inner_idx")),
-                               isl=(x.get("input_sequence_length") or {}).get("value"),
-                               osl=(x.get("output_sequence_length") or {}).get("value"),
-                               itl=(x.get("inter_token_latency") or {}).get("value"),
-                               ttft=(x.get("time_to_first_token") or {}).get("value")))
+                               isl=g("input_sequence_length"), osl=g("output_sequence_length"),
+                               itl=g("inter_token_latency"), ttft=g("time_to_first_token")))
         if warm is not None:
             source = (m["source_trace_id"], m["source_outer_idx"], m.get("source_inner_idx"))
             if m.get("benchmark_phase") == "warmup":
@@ -149,7 +153,6 @@ def load(path, *, warm=None, families=False, events=None):
                 continue
         if not _profile_included(r):
             continue
-        g = lambda k: (x.get(k) or {}).get("value")  # noqa: E731
         rows.append(dict(sess=m.get("x_correlation_id") or m.get("conversation_id"), turn=m.get("turn_index"),
                          start=m["request_start_ns"], end=m["request_end_ns"], credit=m["credit_issued_ns"],
                          ttft=g("time_to_first_token"), lat=g("request_latency"), osl=g("output_sequence_length"),
@@ -1020,7 +1023,6 @@ def warm_tree_check(a, b):
 
 def feedback(points, corpus, grace_s, idle_s, *, families=False):
     """Compare two complete Weka points, separating donor-only forecasts from post-hoc checks."""
-    import re
     from pathlib import Path
 
     if points[0][0]["label"] == points[1][0]["label"] or points[0][0].get("num_gpus") != points[1][0].get("num_gpus"):
@@ -1029,8 +1031,7 @@ def feedback(points, corpus, grace_s, idle_s, *, families=False):
     hours, results = [], []
     for rec, warm, rows in points:
         log = Path(rec["path"]).with_name("aiperf.log")
-        marks = re.findall(r"PhaseRecordsStats\(phase=CreditPhase.PROFILING, .*?\bstart_ns=(\d+), sent_end_ns=(\d+)",
-                           log.read_text())
+        marks = _PROFILE_SEND.findall(log.read_text())
         if len(marks) != 1 or not rec.get("num_gpus"):
             raise ValueError(f"{log}: need one profiling phase and a point with num_gpus")
         start, stop = map(int, marks[0])
@@ -1388,14 +1389,13 @@ def _agentx_observed(events, graph, stop, lanes=None, lengths=None):
 
 
 def _agentx_hour(label, point, graph, lengths, run):
-    import re
     from collections import Counter
     from pathlib import Path
 
     path, agg = point_files(point)
     gpus = json.loads(Path(agg).read_text())["num_gpus"]
     text = Path(path).with_name("aiperf.log").read_text()
-    marks = re.findall(r"PhaseRecordsStats\(phase=CreditPhase.PROFILING, .*?\bstart_ns=(\d+), sent_end_ns=(\d+)", text)
+    marks = _PROFILE_SEND.findall(text)
     if len(marks) != 1:
         raise ValueError("expected one profile")
     start, stop = map(int, marks[0])
@@ -1539,7 +1539,6 @@ def _credit_stream(path, service, pid):
 
 
 def _credit_roster(directory):
-    import re
     files = {}
     pids = set()
     for path in sorted(directory.glob("*.jsonl")):
@@ -1683,12 +1682,10 @@ def _credit_branch(db, r):
 
 
 def _credit_log(path, phases, workers, cancellations):
-    import re
     marks, batches, registrations = [], [], set()
     with path.open() as stream:
         for line in stream:
-            m = re.search(r"PhaseRecordsStats\(phase=CreditPhase.PROFILING, .*?\bstart_ns=(\d+), "
-                          r"sent_end_ns=(\d+), requests_end_ns=(\d+)", line)
+            m = PROFILE_BOUNDS.search(line)
             if m:
                 marks.append(tuple(map(int, m.groups())))
             m = re.search(r"Sent cancellation requests for (\d+) in-flight credits across (\d+) workers", line)
@@ -2195,11 +2192,12 @@ def main(argv=None):
     ap.add_argument("--credit-db", metavar="NEW_FILE", help="--credit-events SQLite output (required)")
     ap.add_argument("--credit-log", metavar="FILE", help="--credit-events client log (default near the export)")
     a = ap.parse_args(argv)
+    analysis = (a.window or a.feedback or a.json or a.group or a.pair or a.effect or a.steer
+                or a.throughput_split or a.feedback_families)
     if a.credit_events or a.credit_db or a.credit_log:
         import sqlite3
-        if (not a.credit_events or not a.credit_db or len(a.inputs) != 1 or a.agentx_replay or a.window
-                or a.feedback or a.json or a.group or a.pair or a.effect or a.steer or a.throughput_split
-                or a.feedback_families or a.steer_fit or a.steer_price):
+        if (not a.credit_events or not a.credit_db or len(a.inputs) != 1 or a.agentx_replay
+                or analysis or a.steer_fit or a.steer_price):
             ap.error("--credit-events DIR --credit-db NEW_FILE needs one whole export or point")
         try:
             summary = credit_lifecycle(a.credit_events, a.inputs[0], a.credit_db, a.credit_log)
@@ -2208,8 +2206,7 @@ def main(argv=None):
         print(json.dumps(summary, indent=2))
         return
     if a.agentx_replay:
-        if (len(a.inputs) % 2 or a.window or a.feedback or a.json or a.group or a.pair or a.effect or a.steer
-                or a.throughput_split or a.feedback_families):
+        if len(a.inputs) % 2 or analysis:
             ap.error("--agentx-replay needs pairs of whole points and writes JSON to stdout")
         print(json.dumps(_agentx_pairs(a.inputs, a.agentx_replay), indent=2))
         return
