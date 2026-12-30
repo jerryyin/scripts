@@ -1,6 +1,6 @@
-# tokenspeed/petit-layer/ — the Gluon Petit MoE layer alone on 4 GPUs
+# tokenspeed/petit-layer/ — the Gluon Petit MoE layer alone on 4 or 8 GPUs
 
-`petit_layer.py` runs TokenSpeed's Gluon Petit MoE layer for DeepSeek V4.1 Flash with EP4 (one rank
+`petit_layer.py` runs TokenSpeed's Gluon Petit MoE layer for DeepSeek V4.1 Flash with EP4 or EP8 (one rank
 per GPU, Petit's token exchange included) at given tokens per GPU, checks every token count against
 the reference of TokenSpeed's distributed test, and times each call in eager mode and as CUDA-graph
 replay. TokenSpeed's kernel benchmark harness runs one GPU with `a2a_backend="none"` (no exchange),
@@ -9,10 +9,11 @@ exchange.
 
 | File | Role |
 | --- | --- |
-| `petit_layer.py` | The tool (run under `torchrun --nproc-per-node=4`); writes one JSON per run from rank 0 |
+| `petit_layer.py` | Run under `torchrun` with one process per rank. Rank 0 writes one JSON per run. |
+| `petit_joint.py` | Shared experiment rotation and row boundaries, checkpoint-backed joint and residual comparisons, and their readers. Use the `petit_layer.py` entry point. |
 | `petit_hops.py` | `--hops` / `--hop-table`: decodes TokenSpeed's `TOKENSPEED_PETIT_TRACE=1` trace region (8-call ring of `s_memrealtime` stamps per kernel, CTA and site, plus `MegaMoETracePing` stamps), aligns ranks' clocks (X = ping RTT/2, offsets interpolated between the pings) and derives the hop chain (`CHAIN`: hop1..hop5, owner and producer local work, tile, epilogue, node gaps, and a stage-two ticket's K loop `w2_tile` and its route returns' write-back `w2_writeback`) per rank and max over ranks (`--hop-table` / `--hop-summary` print a kept record decoded before an interval existed without that interval's row) ; `combine_ctas` / `combine_table` (printed by `--hop-table`): per rank, the fused combine's CTAs that left after adding their stage-two tickets (combine site 2 without site 5, `TOKENSPEED_PETIT_COMBINE_REDUCERS`) and the reducers (site 4 peers seen, site 5 reduce done), counts per call and times from the call's start |
 | `petit_capacity_table.py` | No GPU (`board/no-gpu/no-gpu-run`, the `cpu-tests` stand-in): from a TokenSpeed tree's own workspace layout code (upstream `_megamoe_config`, #4071 on), per Petit profile and EP size the largest per-rank capacity (`_largest_max_tokens_per_rank`), what refuses one 32-token block above it (the workspace area, or the solution id's 11-bit block count at 65504), and the exchange's physical bytes per GPU (what `VmmSymmetricHeap.Allocate` backs: own control record and receive slot, padding, private area); `--capacity PROFILE:EP:TOKENS` adds a row with the parts, or `refused [...]` where the tree does not fit it. Test: `test_petit_capacity_table.py` |
-| `test_petit_layer.py` | Non-GPU tests: arguments, default token lists, Petit's 1024-token limit, test-source extraction, `--rows` read by `range_compare.py summarize`, `--fit` line and split-chunk arithmetic, `--stages` arithmetic (stage split, marker cost, closure, CSV columns), the launch wrapper, the step-timing writer taken from its diff, `--stages graph` harvesting every sampled replay with its own timing points (fake device events), `distinct_local_experts`, `--stage-table`, `--stage-split`, `--project` and its required model counts, `--post` geometry and ops, `--stage2-tile` forcing and labels, `--post fused-*`, `--shared-expert` arguments, labels and the fork's orders (fake stream fork; `fork-join-main` under a faked capture, `fork-before-router`), the `--router-standin` stand-in and `--traced-exit` (fake libc) |
+| `test_petit_layer.py` | Non-GPU tests: arguments, default token lists, the CLI's default 1024-token limit, test-source extraction, `--rows` read by `range_compare.py summarize`, `--fit` line and split-chunk arithmetic, `--stages` arithmetic (stage split, marker cost, closure, CSV columns), the launch wrapper, the step-timing writer taken from its diff, `--stages graph` harvesting every sampled replay with its own timing points (fake device events), `distinct_local_experts`, `--stage-table`, `--stage-split`, `--project` and its required model counts, `--post` geometry and ops, `--stage2-tile` forcing and labels, `--post fused-*`, `--shared-expert` arguments, labels and the fork's orders (fake stream fork; `fork-join-main` under a faked capture, `fork-before-router`), the `--router-standin` stand-in and `--traced-exit` (fake libc) |
 
 The layer is the test's, never a copy: `petit_layer.py` imports
 `tokenspeed-kernel/test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py` from `--ts-src` by path
@@ -43,9 +44,8 @@ draft (`dsv41_flash_dspark`, 3 stages per step) sees 5 b and never prefill token
 `--tokens 1,6,12,24,48,96,192,256,512,1024` and `--tokens 1,5,10,20,40,80,160`.
 `--active-ranks N` gives the tokens to ranks 0..N-1 and 0 to the others: an idle DP rank's eager
 IDLE forward enters Petit with 0 tokens (e.g. a 1024-token prefill chunk on one rank while three
-idle: `--tokens 1024 --active-ranks 1`). Petit holds at most 1024 tokens per rank
-(`MegaMoeConfig.max_tokens_per_rank`, `tokenspeed_kernel/thirdparty/gluon_petit/petit_kernel/__init__.py`)
-by default; larger counts are rejected. From TokenSpeed 46671ec2 the server sizes the capacity from its
+idle: `--tokens 1024 --active-ranks 1`). The layer tool accepts up to 1024 tokens per rank
+by default. This limit leaves the distributed test's workspace plan unchanged. From TokenSpeed 46671ec2 the server sizes the capacity from its
 chunk (`ServerArgs.gluon_petit_max_tokens_per_rank()`, EP4 up to 7,808) and passes it in the MoE plan as
 `gluon_petit_max_tokens_per_rank`; `--capacity N` does the same here (asserting the layer state holds N),
 so `--tokens 1024,2048,3072,4096 --capacity 4096` times calls above 1024 rows. From upstream TokenSpeed #4071
@@ -136,11 +136,10 @@ medians (a in ms, b in us per row), each count's residual against the line and i
 median; and `--fit-layers` (required: the model's MoE layers per step, 40 for `dsv41_flash`) x the
 median, the Petit ms of one step whose MoE layers each see that many rows. `--fit-chunks C,C,...`
 adds, per chunk of C prefill tokens on a rank, the Petit ms of splitting it into ceil(C /
-`--fit-cap`) calls (default cap 1024, Petit's `max_tokens_per_rank`): the full calls at the measured
+`--fit-cap`) calls (default fit cap 1024): the full calls at the measured
 median of `--fit-cap` rows (the line where that count was not measured), the remainder at the line,
 times `--fit-layers`; with the ratio to one `--fit-cap`-row chunk and the ms per 1,000 tokens. That
-is the Petit cost of a large prefill chunk, which Petit must take as several calls of at most 1024
-rows. `--where NAME=VALUE` (repeatable, any CSV column) selects rows first; runs that differ in
+models a large prefill chunk split at the chosen cap. Match it to the workspace being studied. `--where NAME=VALUE` (repeatable, any CSV column) selects rows first; runs that differ in
 `--layers` or `--seed` share a group, so select one (`--where layers=8`), and fit runs with
 different `--weights` (not a CSV column) from separate CSVs. A group with one row count gets b = 0.
 
@@ -329,76 +328,34 @@ last (`preshuffle_shared_expert`: the tree's `_preshuffle_mxfp8_weights(mlp, eve
 `SHARED_PRESHUFFLE_RULE`), so its GEMMs run the kernels that read the preshuffled weight; unset or `0` they stay
 row-major (the switch's default preshuffles only the FP8 wo_a, which the shared expert has not), as on a tree
 without the switch or the hook. The check records the mode (`shared_expert_check.preshuffle_mode`: `all`, `wo_a`,
-`none`); the shared expert's output digest under `all` equals the row-major weight's (bitwise, r5-decgemm).
+`none`). Compare output digests to check bitwise equality with the row-major weights.
 
 ## EP8 input sharing controls
 
-Use `--profile dsv41_flash_r32` with all eight sources active. Each token chooses six different physical slots out of 416. The offsets from its starting rank are `0 0 0 0 0 0` for `--routing dest1`, `0 0 1 2 2 4` for `dest4` and `0 1 2 3 4 5` for `dest6`. Six destinations leave no duplicate input to remove. The starting rank rotates with source, row and seed. After 104 rows, shift one extra rank for the next 104 to reach the other four ranks for each local slot and column. Each source hits every slot three times in 208 rows. Even for a partial rotation the eight sources together hit the same six local slots on each destination at every row in every control. Route weights use the same seeded draw across controls. The campaign runner supplies `--counts` and `--count-layer` together for all runs. Controls record their provenance only. Only `--routing counts` draws the recorded load and takes `--placement`.
+Use `--profile dsv41_flash_r32` with all eight sources active. Each token chooses six different physical slots out of 416. The offsets from its starting rank are `0 0 0 0 0 0` for `--routing dest1`, `0 0 1 2 2 4` for `dest4` and `0 1 2 3 4 5` for `dest6`. Six destinations leave no duplicate input to remove. The starting rank rotates with source, row and seed. After 104 rows, shift one extra rank for the next 104 to reach the other four ranks for each local slot and column. Each source hits every slot three times in 208 rows. Even for a partial rotation the eight sources together hit the same six local slots on each destination at every row in every control. Route weights use the same seeded draw across controls. When supplied together, `--counts` and `--count-layer` on the controls record provenance only. Only `--routing counts` draws the recorded load and takes `--placement`.
 
-`--route-summary` runs the same draw on CPU. For example, run `python3 "$PL" --route-summary --profile dsv41_flash_r32 --capacity 32768 --tokens 468,26934,32768 --routing dest4 --seed 0`. For recorded draws substitute the counts arguments below and put the same TokenSpeed tree on PYTHONPATH under the toolkit's no-GPU guard and CPU platform stand-in. In the benchmark JSON see `results[].routing.destinations` or use `--summary`. Histogram bucket i counts tokens that reached i ranks after physical placement, across all sources. `distinct_remote_hist` excludes the source. Compare `routes` with `distinct` and `remote_routes` with `distinct_remote` for logical input copies per layer. Neither copy counts nor the sampled placement establish elapsed time or live traffic.
+Set `TK` to the toolkit root and `PL` to `$TK/tokenspeed/petit-layer/petit_layer.py`. `--route-summary` runs the same draw on CPU. For example, run `python3 "$PL" --route-summary --profile dsv41_flash_r32 --capacity 32768 --tokens 468,26934,32768 --routing dest4 --seed 0`. For recorded draws substitute `--routing counts --counts "$RECS" --count-layer 9 --placement "$PLAN"` and put the same TokenSpeed tree on PYTHONPATH under the toolkit's no-GPU guard and CPU platform stand-in. In the benchmark JSON see `results[].routing.destinations` or use `--summary`. Histogram bucket i counts tokens that reached i ranks after physical placement, across all sources. `distinct_remote_hist` excludes the source. Compare `routes` with `distinct` and `remote_routes` with `distinct_remote` for logical input copies per layer. Neither copy counts nor the sampled placement establish elapsed time or live traffic.
 
-Run this Bash fragment **inside the campaign's admitted eight-GPU job** after the distributed correctness and hang checks, with a clean tree implementing the switch on all ranks. Follow the campaign's locked-job and admission procedure with `GPU_LEASE_COUNT=8 GPU_JOB_ROCR_VISIBLE=1`. Use the toolkit root TK, campaign tools directory CT, TokenSpeed tree T, fresh output directory REC, recorded control directory RECS, 416-slot plan PLAN, allocated rendezvous port PORT_P and UTC deadline DL. Keep other switches at tree defaults. The recorded case uses the layer-9 input files of the campaign's `inputs/r2-pmoe/screen.sh` and the hash dispatch of its placed case. This is a benchmark fixture only. The router stand-in issues work before the fork and leaves the IDs unchanged.
+Use the campaign runner for distributed tests, placement inputs, launch arguments, ports, telemetry and admission. Run each control with `TOKENSPEED_PETIT_SHARE_INPUT=0` and `=1` on all ranks, holding the other settings fixed. The router stand-in issues work before the fork and leaves the IDs unchanged. Only use unmarked whole calls from admitted pairs. The per-layer time includes the router, fork, routed and concurrent shared work, join and add.
 
-```bash
-set -euo pipefail
-: "${TK:?}" "${CT:?}" "${T:?}" "${REC:?}" "${RECS:?}" "${PLAN:?}" "${PORT_P:?}" "${DL:?}"
-counts=("$RECS"/1798199021.961562-DP{0,1,2,3,4,5,6,7}-TP0.expert-load.pt)
-common="--profile dsv41_flash_r32 --active-ranks 8 --capacity 32768 --layers 4 --weights random --seed 0"
-common+=" --shared-expert fork --router-standin --exact-io --warmup 10 --iters 50 --reps 3"
-for route in dest6 dest1 dest4 counts; do
-    for mode in graph eager; do
-        tokens=468 kind=decode
-        if [[ $mode == eager ]]; then tokens=26934,32768 kind=all; fi
-        placement=()
-        args="$common --mode $mode --routing $route"
-        if [[ $route == counts ]]; then
-            placement=(--petit-placement "$PLAN")
-            args+=" --count-kind $kind --replica-dispatch hash"
-        fi
-        python3 "$CT/bench-lease.py" --toolkit "$TK" --deadline-utc "$DL" --heartbeat 30 \
-            --out "$REC/$route-$mode" --petit off "$T" TOKENSPEED_PETIT_SHARE_INPUT=0 \
-            --petit on "$T" TOKENSPEED_PETIT_SHARE_INPUT=1 --petit-layers 9 --petit-counts "${counts[@]}" \
-            "${placement[@]}" --petit-tokens "$tokens" --petit-port "$PORT_P" --petit-nproc 8 \
-            --petit-reps 1 --petit-timeout 900 --petit-args "$args"
-    done
-done
-```
-
-Inspect each window's command and admission status. The runner adds `--stages`. Use only the unmarked whole-call repetitions in `timing_ms`, exposed by `--rows` as `max_over_ranks_median_ms` (maximum across ranks per call, then median over calls, normalized per layer). This includes router, fork, routed and concurrent shared work, join and add. Marked calls run separately. Compare only approved pairs. After the lease, read the files on CPU with the same TK and REC.
+For an off/on pair, set `OFF` and `ON` to the two JSON paths. Read the records on CPU with the same toolkit. Use a fresh output directory `OUT` for the CSVs.
 
 ```bash
 set -euo pipefail
-PL=$TK/tokenspeed/petit-layer/petit_layer.py
-for route in dest6 dest1 dest4 counts; do
-    for mode in graph eager; do
-        d=$REC/$route-$mode
-        pair=("$d"/petit-rep1/L9-{off,on}.json)
-        python3 "$PL" --summary "${pair[@]}"
-        python3 "$PL" --compare-exact "${pair[@]}"
-        for side in off on; do
-            python3 "$PL" --rows "$d/$side.csv" "$d/petit-rep1/L9-$side.json"
-        done
-        python3 "$TK/numerics/range_compare.py" compare --table "on=$d/on.csv" --table "off=$d/off.csv" \
-            --key profile,routing,mode,tokens_per_gpu --metric max_over_ranks_median_ms --ratio on/off \
-            --pool --bounds --digits 5
-    done
-done
+python3 "$PL" --summary "$OFF" "$ON"
+python3 "$PL" --compare-exact "$OFF" "$ON"
+python3 "$PL" --rows "$OUT/off.csv" "$OFF"
+python3 "$PL" --rows "$OUT/on.csv" "$ON"
+python3 "$TK/numerics/range_compare.py" compare --table "on=$OUT/on.csv" --table "off=$OUT/off.csv" \
+    --key profile,routing,mode,tokens_per_gpu --metric max_over_ranks_median_ms --ratio on/off \
+    --pool --bounds --digits 5
 ```
 
 `--exact-io` hashes each rank's BF16 input, physical int32 IDs and FP32 route weights together in that order. It checks eager against graph for all layers' routed outputs and their sums with the shared expert, outside timing. `--compare-exact` requires matching inputs, both outputs, replay checks and recorded settings except for the switch and output path. It cannot prove that the kernel used the switch. Confirm that with the target tree's own tests. The distributed test's original reference, tolerances, pass flags and failure exit remain in force. A prompt path using 8-bit returns can fail the generic BF16 reference on both sides. Equal bytes across those runs establish parity only. Keep the failures visible and require the separate 8-bit reference and protocol checks before interpreting a timing difference.
 
 ### Declaring 8-bit prompt returns
 
-The default `--reference bf16` keeps the distributed test's BF16 check and tolerance. For a new EP8 prompt check, add `--reference route-i8` to the layer command or its `--petit-args` string on **both** sides. For example, the argument string for the six-destination prompt pair above is
-
-```bash
-set -euo pipefail
-args="--profile dsv41_flash_r32 --active-ranks 8 --capacity 32768 --layers 4 --weights random --seed 0"
-args+=" --shared-expert fork --router-standin --exact-io --warmup 10 --iters 50 --reps 3"
-args+=" --mode eager --routing dest6 --reference route-i8"
-```
-
-Use the runner's `--petit-tokens 26934,32768` for that example. Keep the 468-row control separate on the default reference. The choice never changes dispatch. It requires eight active ranks, `dsv41_flash` or `dsv41_flash_r32`, Petit's own tiles, and a layer run without `--post` or a plan switch. Before timing, every requested count must pass both the workspace's round capability check and the launch module's local 8-bit selection, including any environment overrides.
+The default `--reference bf16` keeps the distributed test's BF16 check and tolerance. For 8-bit prompt checks use `--reference route-i8` on both sides. This flag leaves dispatch unchanged. It requires eight active ranks, `dsv41_flash` or `dsv41_flash_r32`, Petit's own tiles, and a layer run without `--post` or a plan switch. Before timing, every requested count must pass both the workspace's round capability check and the launch module's local 8-bit selection, including any environment overrides.
 
 The sparse check calls TokenSpeed's `_route_reference` before reduction, multiplies by the actual FP32 route weights, rounds each route to BF16, then calls Petit's `RouteI8CombineReference`. This checks the returned BF16 output with zero absolute and relative tolerance. The JSON records `args.reference`, the codec source and tolerance under `tokenspeed.test.route_i8`, and the original BF16 errors under `bf16_diagnostic` in each sparse check. The selected reference, finiteness, replay and fork checks still decide success. Exact I/O remains an independent comparison.
 
@@ -420,49 +377,21 @@ export PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1
 
 The two-file `--compare-exact OFF.json ON.json` still compares input sharing, including matching failures of the independent reference. Add `--switch TOKENSPEED_PETIT_READY_TILES` for the stricter scheduling comparison. Force `TOKENSPEED_PETIT_READY_TILES=0` on the first side and `=1` on the second, with `TOKENSPEED_PETIT_SHARE_INPUT=0` explicitly set on both. Confirm the switch actually runs with the target tree's distributed prompt, decode and movement tests first. A digest match cannot show that a scheduler ran.
 
-Use the same placed EP8 runner and eight input records as above. Run the following cases in order, each with its own check and timing directories. Use the same settings for each pair and both phases.
+Use the same eight input records, hash placement, sparse weights and shared fork throughout a comparison. Use `--reference route-i8` for eager prompt and `--reference bf16` for graph decode. Run the pair with `--check-only` first. It runs the eager, capture, replay, one-stream and numerical checks and skips repetition warmups, timings and stage marks. Each result has empty `timing_ms` and contributes no CSV rows.
 
-| Rows per rank | Mode | Count kind | Reference |
-|---|---|---|---|
-| 32768 | eager | all | route-i8 |
-| 26934 | eager | all | route-i8 |
-| 426,468,486,510,522,558,594,636 | graph | decode | bf16 |
+Require both commands and windows to pass. Run `python3 "$PL" --compare-exact "$OFF" "$ON" --switch TOKENSPEED_PETIT_READY_TILES`. It checks the clean source, tool, runtime, placement, routing, each rank's three refreshes, timed-input reference, replay, input, routed output and sum through the fork's final add. A failed BF16 diagnostic is allowed only under the exact weighted 8-bit reference.
 
-For example, for the first case use `--petit-tokens 32768`, `--petit-layers 9`, `--petit-placement "$PLAN"` and the following `--petit-args` value. Keep the runner's other settings and admission checks. Pass both switch assignments together as each config's ENV argument.
-
-```bash
-set -euo pipefail
-args="--profile dsv41_flash_r32 --active-ranks 8 --capacity 32768 --layers 4 --weights same --seed 0"
-args+=" --shared-expert fork --router-standin --exact-io --warmup 10 --iters 50 --reps 3"
-args+=" --routing counts --replica-dispatch hash --unmarked-only --mode eager --count-kind all --reference route-i8"
-off="TOKENSPEED_PETIT_READY_TILES=0 TOKENSPEED_PETIT_SHARE_INPUT=0"
-on="TOKENSPEED_PETIT_READY_TILES=1 TOKENSPEED_PETIT_SHARE_INPUT=0"
-```
-
-1. Run the pair with `--petit off "$T" "$off" --petit on "$T" "$on"` and `--petit-args "$args --check-only"`. This runs the usual eager, capture, replay, one-stream and numerical checks. It skips repetition warmups, timings and stage marks even if the runner adds `--stages`. The first-call compilation diagnostic remains. Each result has empty `timing_ms` and contributes no CSV rows.
-2. Require both commands and windows to pass. With `D` set to that pair's output directory, run `python3 "$PL" --compare-exact "$D"/petit-rep1/L9-{off,on}.json --switch TOKENSPEED_PETIT_READY_TILES`. Stop on failure. This checks the clean source, tool, runtime, placement and routing records, every requested size, every rank's three refreshes and timed-input reference, replay, input, routed output and sum through the fork's final add. A failing BF16 diagnostic is allowed only under the exact weighted 8-bit reference.
-3. Run the pair in a fresh directory with `--petit-args "$args"`. Each side checks the actual return selectors and gathers all ranks' verdicts before timing. `--unmarked-only` suppresses the runner's extra marked passes. Repeat the window and exact comparisons on this pair before reading `--rows`. The comparator compares the two files of one phase. The caller controls the sequence and must keep the two phases' settings identical except for `--check-only` and output paths.
+Run the timed pair in a fresh directory without `--check-only`. Use `--unmarked-only` to suppress extra marked passes. Repeat the window and exact comparisons before reading `--rows`. The comparator checks one phase at a time. The caller keeps settings identical across phases except for the check flag and output paths.
 
 ## Fused prompt experiment
 
-Use the placed eager prompt settings above with `--petit-tokens 32768,26934`, the all-step counts for layer 9, hash dispatch and `--petit-unmarked`. Leave `TOKENSPEED_PETIT_READY_TILES` unset, including on the control. Use the following ENV strings with the existing runner.
-
-```bash
-set -euo pipefail
-off="TOKENSPEED_PETIT_FUSED_PROMPT=0 TOKENSPEED_PETIT_SHARE_INPUT=0"
-on="TOKENSPEED_PETIT_FUSED_PROMPT=1 TOKENSPEED_PETIT_SHARE_INPUT=0"
-```
+Use the placed eager prompt settings above with all-step counts, hash dispatch, `--router-standin` and no marks. Replace the ready-tiles switch with `TOKENSPEED_PETIT_FUSED_PROMPT=0` and `=1`. Leave `TOKENSPEED_PETIT_READY_TILES` unset on both sides and keep `TOKENSPEED_PETIT_SHARE_INPUT=0`.
 
 First require the target tree's distributed `fused_prompt_ep8` selection test on all eight ranks. The layer queries `MegaMoEFusedPrompt(solution_id, num_tokens)` in the distributed test's Petit launch module at each size. This must return the actual Boolean dispatch decision. A missing selector, a fallback, active ready tiles or active input sharing stops the run. The existing launch wrapper also checks the actual `Kernels` request for `fused_prompt`, `route_i8`, `ready_tiles` and `share_input`. This catches a selector bypass due to input layout. Use the distributed test to verify execution.
 
-The caller runs the off/on pair with `--check-only` first and requires both admitted windows and a successful comparison before launching the timed pair in a new directory. Compare again after timing. For each pair set `D` to its directory and run
+Follow the same two-phase procedure as for ready tiles. For each pair use `python3 "$PL" --compare-exact "$OFF" "$ON" --switch TOKENSPEED_PETIT_FUSED_PROMPT`.
 
-```bash
-set -euo pipefail
-python3 "$TK/tokenspeed/petit-layer/petit_layer.py" --compare-exact "$D"/petit-rep1/L9-{off,on}.json --switch TOKENSPEED_PETIT_FUSED_PROMPT
-```
-
-The JSON adds `"experiment": "fused_prompt"` and `results[].per_rank[].fused_prompt` (false off, true on). Both phases retain launch geometry, input, routed and final output digests and the three refreshes plus the timed-input reference. The weighted route-i8 check must pass exactly. BF16 remains diagnostic. Each precheck result has `timing_ms={}`, while a timed result has only `timing_ms.eager`. The CSV switch label includes `experiment=fused_prompt`. The campaign reader can keep calling `check_ready_record(record)` to validate each placed record and normalize its plan before comparing a timed side to its own precheck.
+The JSON adds `"experiment": "fused_prompt"` and `results[].per_rank[].fused_prompt` (false off, true on). Both phases retain launch geometry, input, routed and final output digests and the three refreshes plus the timed-input reference. The weighted route-i8 check must pass exactly. BF16 remains diagnostic. Each precheck result has `timing_ms={}`, while a timed result has only `timing_ms.eager`. The CSV switch label includes `experiment=fused_prompt`. A caller can use `check_ready_record(record)` to validate each placed record and normalize its plan before comparing a timed side to its own precheck.
 
 ## Common prompt experiment
 
@@ -472,7 +401,7 @@ Only set `TOKENSPEED_PETIT_SHARE_INPUT=0` among Petit switches. Leave fusion and
 
 ### Work and checks
 
-`common_vectors()` owns the cases. `COMMON_MIX` holds five complete Mix dispatches in a short slice of the admitted pipe-hour-H profile, 2026-12-28 at 19:02:41–53 UTC. Rank-zero timestamps identify each dispatch. The fields are logged input tokens including verification, new sequences, and running requests minus new sequences, in DP order. Four through eight ranks qualify at 26934–32768. These examples cover each eligibility count without weighting by frequency or selecting by duration. The two shortened cases retain the full caller counts and use upper bounds of 128 rows per new sequence plus six per decode request, clipped to the local extent. Completion flags are unavailable. The local extent still controls legal fusion and INT8 requests. A peer whose input shrinks below 4096 must still build an INT8-capable writer when the original maximum is large.
+`common_vectors()` owns the cases. Each `COMMON_MIX` entry gives a timestamp and three vectors in rank order covering input tokens including verification, new sequences, and running requests minus new sequences. The five examples cover four through eight ranks eligible at 26934–32768. The two shortened cases retain the full caller counts and use upper bounds of 128 rows per new sequence plus six per decode request, clipped to the local extent. The local extent controls legal fusion and INT8 requests. A peer whose input shrinks below 4096 must still build an INT8-capable writer when the original maximum is large.
 
 The boundary pair replaces only the smallest mix7 input with 26933 or 26934, then rotates all eight roles. The idle stress case covers both return formats and excludes the union of experts on rank 0 in the two maps, giving a fused-eligible source no inbound work and an empty source inbound work. There is no uniform sweep. Each of the 24 vectors runs on both snapshots. The first is the placed screen's 416-slot two-objective map. The second runs TokenSpeed's vector LPT planner on the all-step layer 9 counts as a single objective. These are fixed models of placement, not recovered live maps. Both use layer 9 of the same eight all-step records from the placed screen, in DP0–7 order. The owner checks the int64 row digests, draws six distinct logical experts per token with seed equal to source rank, maps each route by TokenSpeed's per-route hash and installs the logical sparse weights at the corresponding slots.
 
@@ -480,38 +409,11 @@ Before measurements each rank checks eager and captured launches and replays on 
 
 ### Wrapper interface
 
-Use the campaign's `SCREEN=common` wrapper in a single eight-GPU lease with separate admission windows for distributed qualification, precheck, timed and diagnostic runs. The following is the interface inside that wrapper once qualification passes. Set TK to this toolkit, CT to the campaign tools, T to the clean integrated tree, RECS to the input directory, PLAN to the 416-slot plan, REC to a fresh absolute run directory, PORT_P to the reserved rendezvous port and DL to the UTC deadline. The wrapper supplies the lease, process checks, grace renewals, admission and telemetry. A single `--petit` entry runs all three arms. Use the same arguments and paths in every phase. The runner requires `--petit-tokens` as a transport argument. Use 32768 (also accepts the older 32768,26934) without adding any uniform case.
-
-```bash
-set -euo pipefail
-: "${TK:?}" "${CT:?}" "${T:?}" "${RECS:?}" "${PLAN:?}" "${REC:?}" "${PORT_P:?}" "${DL:?}" "${GPU_LEASE_GRACE_FILE:?}"
-PL="$TK/tokenspeed/petit-layer/petit_layer.py"
-counts=("$RECS"/1798199021.961562-DP{0,1,2,3,4,5,6,7}-TP0.expert-load.pt)
-args="--common-prompt --profile dsv41_flash_r32 --active-ranks 8 --capacity 32768 --layers 4 --weights same --seed 0"
-args+=" --shared-expert fork --router-standin --exact-io --warmup 10 --iters 50 --reps 3"
-args+=" --routing counts --replica-dispatch hash --mode eager --count-kind all --reference route-i8"
-files=()
-for phase in check timed diagnostic; do
-    touch "$GPU_LEASE_GRACE_FILE"
-    dir="$REC/$phase"
-    extra=--check-only
-    if [[ $phase != check ]]; then
-        printf -v extra '%s %q' --common-check "${files[0]}"
-        if [[ $phase == diagnostic ]]; then extra+=" --diagnostic"; fi
-    fi
-    python3 "$CT/bench-lease.py" --toolkit "$TK" --deadline-utc "$DL" --heartbeat 30 --out "$dir" \
-        --petit common "$T" TOKENSPEED_PETIT_SHARE_INPUT=0 --petit-layers 9 --petit-counts "${counts[@]}" \
-        --petit-placement "$PLAN" --petit-tokens 32768 --petit-port "$PORT_P" --petit-nproc 8 \
-        --petit-reps 1 --petit-timeout 14400 --petit-unmarked --petit-args "$args $extra"
-    python3 "$TK/serving/gpu_admission.py" rejudge --window "$dir/win/petit-rep1-L9-common"
-    files+=("$dir/petit-rep1/L9-common.json")
-    nice -n 19 taskset -c 224-255 python3 "$PL" --read-common "${files[@]}"
-done
-```
+Run the distributed test and then three separate admitted invocations with identical inputs. Use `--check-only` for qualification, neither phase flag for timing and `--diagnostic` for the marked run. One invocation runs all three arms. Use `--tokens 32768` for the required argument. The older `32768,26934` is also accepted. Neither adds a uniform case.
 
 `--common-check CHECK.json` additionally binds each timed or diagnostic case to the prior precheck before sampling. Each invocation independently checks its own three arms. Use `--read-common CHECK.json [TIMED.json [DIAGNOSTIC.json]]` in that order, also after the lease. The reader refuses incomplete cases, settings or input drift, bad checks, fallback, order changes and invalid samples. It prints loads, repetition rows, diagnostic events if provided, and the median ratios and opposite-extreme ranges from `numerics/range_compare.py`. Only the timed phase contributes timing samples. Do not feed these multi-arm records to the uniform `--rows` or `--compare-exact` modes.
 
-For CPU inspection, use the guarded Python environment in “Declaring 8-bit prompt returns” with the same T and TK. Set the shell variables above for the input records and plan. No lease is needed for these checks.
+For CPU inspection, use the guarded Python environment in “Declaring 8-bit prompt returns” with the same T and TK. Set RECS to a directory containing just the eight matching `*.expert-load.pt` all-step records in rank order when sorted and PLAN to the 416-slot placement file. No lease is needed for these checks.
 
 ```bash
 set -euo pipefail
@@ -519,13 +421,13 @@ set -euo pipefail
 export TS_SRC="$T" TS_KERNEL_TEST="$T/tokenspeed-kernel/test" CPU_TESTS_PLATFORM_STANDIN=1
 export PYTHONPATH="$TK/tokenspeed/cpu-tests:$T/tokenspeed-kernel/python:$T/tokenspeed-kernel-amd/python:$T/python"
 export PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
-cpu=(nice -n 19 taskset -c 224-255 "$TK/board/no-gpu/no-gpu-run" --)
+cpu=("$TK/board/no-gpu/no-gpu-run" --)
 "${cpu[@]}" python3 -m pytest -q -p no:cacheprovider "$TK/tokenspeed/petit-layer/test_petit_layer.py" -k 'common_prompt or route_i8_reference or compare_exact or test_ready or fused_prompt or extract_closures or shared_expert_fork or router_standin'
 TOKENSPEED_PETIT_SHARE_INPUT=0 "${cpu[@]}" python3 "$TK/tokenspeed/petit-layer/petit_layer.py" \
     --common-prompt --route-summary --tokens 32768 --profile dsv41_flash_r32 --active-ranks 8 --capacity 32768 \
     --mode eager --layers 4 --weights same --seed 0 --shared-expert fork --router-standin --exact-io \
     --reference route-i8 --count-kind all --replica-dispatch hash --routing counts --count-layer 9 \
-    --placement "$PLAN" --counts "$RECS"/1798199021.961562-DP{0,1,2,3,4,5,6,7}-TP0.expert-load.pt --warmup 10 --iters 50 --reps 3
+    --placement "$PLAN" --counts "$RECS" --warmup 10 --iters 50 --reps 3
 ```
 
 ### Clocks and interpretation
@@ -534,7 +436,7 @@ Each timing repetition rotates the first arm, starting at (case index + repetiti
 
 `--diagnostic` records a separate single call per arm and repetition after warmup. `device_ms` gives local event offsets from a synchronized anchor, including router completion, projection and combine launches, routed completion, shared gate/up and down ends, join, addition and consumption. The fused launch exposes only its outside edges. Separate combine start is a proxy for arrival, not a publication timestamp. Use `anchor_before_ns` and `anchor_after_ns` on the shared host monotonic clock to bracket the origin of each rank's offsets. Alignment is approximate and includes calibration uncertainty, event overhead and clock drift. Use a correlated kernel trace for fine cross-device order. The reader preserves source-to-slot counts and reports destination routes, hottest slot, 32-row blocks and 128-row tiles, with rounding per slot. Only the fused path uses the 128-row scheduling unit here.
 
-Record command and admission verdicts, foreign processes, sampler gaps and per-GPU KFD evictions for every window. Enable `GPU_JOB_GPU_METRICS_EVERY_S=1 GPU_JOB_LEASE_STATUS_EVERY_S=5 GPU_JOB_HOST_CPU_EVERY_S=5` on the lease owner. Use `profiling/gpu_activity.py gpu-window` for sclk, mclk, power, temperature and busy samples by PCI bus, plus its eviction timeline and host memory records. Block `start_utc_ns` and `end_utc_ns` are rank-zero host brackets for correlation, not device durations. Missing samples cannot establish equal clocks. Compare unchanged dispatches first. Trace waits to the work or arrival that caused them and give them no separate credit.
+Record command and admission verdicts, foreign processes, sampler gaps and per-GPU KFD evictions for every window. Use `profiling/gpu_activity.py gpu-window` for sclk, mclk, power, temperature and busy samples by PCI bus, plus its eviction timeline and host memory records. Block `start_utc_ns` and `end_utc_ns` are rank-zero host brackets for correlation, not device durations. Missing samples cannot establish equal clocks. Compare unchanged dispatches first. Trace waits to the work or arrival that caused them and give them no separate credit.
 
 ## Joint decode and prompt EXPERIMENT
 
@@ -542,7 +444,7 @@ Use `--joint decode` or `--joint prompt` on an integrated TokenSpeed tree with t
 
 ### Inputs and qualification
 
-Use the Flash-1017 snapshot and two-objective 416-slot plan identified in `petit_joint.INPUTS`. The eight DP0–7 expert-load records are the first set of the rebuild campaign's placed drift run. `python3 "$PL" --joint-export "${records[@]}" > "$COUNTS"` converts them once to a portable JSON with per-source decode and prefill histograms for all 40 layers. Use either this one JSON or the eight ordered files as `--petit-counts`. The reader of the inputs checks the int64 payload digest as well as the map, model index and configuration file hashes. Supply a clean checkpoint from the named revision. The driver does not hash hundreds of GB of shard contents at startup.
+Use the Flash-1017 snapshot, two-objective 416-slot plan and eight DP0–7 expert-load records identified by the digests in `petit_joint.INPUTS`. `python3 "$PL" --joint-export "${records[@]}" > "$COUNTS"` converts them once to a portable JSON with per-source decode and prefill histograms for all 40 layers. Use either this one JSON or the eight ordered files as `--petit-counts`. The reader of the inputs checks the int64 payload digest as well as the map, model index and configuration file hashes. Supply a clean checkpoint from the named revision. The driver does not hash hundreds of GB of shard contents at startup.
 
 For layer i and source r, seed 1009i + r draws six distinct logical experts per row from that source's histogram with the owner's 1e-6 floor. Random positive scores from the same generator are normalized to 1.5. TokenSpeed hashes the logical IDs onto physical replicas and counts live slots. The predetermined IDs and scores replace top-k selection only. Input rows come from checkpoint embeddings at (32768r + row) modulo vocabulary size, repeated over four residual copies. Each step runs the checkpoint's FFN mixing, the actual placed routed and shared branches, rounded addition, post-mix and, when consumed, the next input mix and norm. Decode feeds that output to the next expert step. The attention between expert layers is outside this experiment.
 
@@ -555,7 +457,7 @@ For padded decode the EXPERIMENT also needs a padded eager reference. Ordinary P
 
 ## Residual reader EXPERIMENT
 
-Set `EXPERIMENT_MODE=residual` in the wrapper below. Only this mode compares `off` with `reader`. Both use normal local routing and the same auxiliary shared stream. Only the latter enters `petit_residual_experiment()` during eager execution or recording. It splits the local FFN return at eligible rows. The next prepared attention join reads both terms and rounds their sum to BF16 before post-mapping. No new weight layout or runtime switch is required. This is prequalification on sampled routes with fixed movement snapshots, extra matched buffers and controlled peer delays.
+Use `--residual decode` or `--residual prompt`. Only this mode compares `off` with `reader`. Both use normal local routing and the same auxiliary shared stream. Only the latter enters `petit_residual_experiment()` during eager execution or recording. It splits the local FFN return at eligible rows. The next prepared attention join reads both terms and rounds their sum to BF16 before post-mapping. No new weight layout or runtime switch is required. This is prequalification on sampled routes with fixed movement snapshots, extra matched buffers and controlled peer delays.
 
 Use the joint counts export, placement, checkpoint, widths, seeds and rotations above. Run **every** decode width on both maps (28 cases) and all 58 prompt cases. A decoder prompt with only upper bounds, idle rows, both neighboring decode widths and subthreshold prompts keep the original addition. Layers 0 and 13 precede Engram, 19 and 20 end stages and 39 has no successor. They finish the post on the control path. The 35 other decode joins use MegaMHC at these widths. Full eligible prompts use the shifted projection and finish. Assert the submitted post kernel and actual input identities. Compare an extra rounded tile store only in diagnostic qualification, never in timing. Check residual, next mixes, normalized rows, codes, scales, and the following checkpoint QKV projection byte for byte. Poison returned storage and the final live wire before replay, delaying rank 3 by 50 ms. The distributed tests also refresh routes and inputs and move slots without recapture.
 
@@ -563,67 +465,9 @@ Use the joint counts export, placement, checkpoint, widths, seeds and rotations 
 
 ### Campaign wrapper interface
 
-The campaign screen owns lease, admission, test receipts and telemetry. The block below prints its complete command plan by default. For execution extend the campaign's `inputs/r2-pmoe/screen.sh` in the granted campaign checkout first. Put these calls inside its single eight-GPU `locked-job.sh` lease. Set `GPU_LEASE_COUNT=8`, `GPU_JOB_ROCR_VISIBLE=1`, the request's sole-lease file and the telemetry settings above. Use the wrapper's port checks and absolute paths. TK is this clean toolkit, T the clean integrated TokenSpeed clone, CT the campaign tools directory, REC a fresh absolute output directory, CHECKPOINT the snapshot directory, PLAN the plan file, COUNTS the portable JSON, DL the UTC deadline and PORT_T and PORT_P two reserved ports. KIND is decode or prompt. EXPERIMENT_MODE defaults to joint. Use a fresh REC per KIND.
+The campaign runner owns the lease, admission, distributed tests, inputs, telemetry and recovery. Require one attempt and one matching pass per rank, no skips, the expected imports and clean revisions, all eight devices and an admitted window before continuing. The toolkit reader cannot grant admission.
 
-In live mode the screen must supply its `test_passed` and `experiment_window` functions adapted to the selected node names and the single switch, with the same controls as common. Require one attempt and one matching PASSED line for each rank, no skips, the correct imported tree, selection and port, one clean toolkit and TokenSpeed revision, the same lease group, all eight devices, successful command and admissible window before continuing. Use the screen's window reader, rejudge and telemetry for each step. Neither the toolkit reader nor a dry plan grants admission. The joint distributed prompt test also internally checks common eligibility as a correctness stress. It does not time it.
-
-```bash
-set -euo pipefail
-: "${TK:?}" "${CT:?}" "${T:?}" "${REC:?}" "${DL:?}" "${PORT_T:?}" "${PORT_P:?}" "${COUNTS:?}" "${CHECKPOINT:?}" "${PLAN:?}"
-case "${KIND:?}" in decode|prompt) ;; *) exit 2 ;; esac
-EXPERIMENT_MODE=${EXPERIMENT_MODE:-joint}
-case "$EXPERIMENT_MODE" in joint|residual) ;; *) exit 2 ;; esac
-PL="$TK/tokenspeed/petit-layer/petit_layer.py"
-F=test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py
-control=TOKENSPEED_PETIT_SHARE_INPUT=0
-case_name="${EXPERIMENT_MODE}_${KIND}_ep8"
-node="test_distributed_petit_$case_name"
-driver=(python3 "$CT/bench-lease.py" --toolkit "$TK" --deadline-utc "$DL" --heartbeat 30)
-if [[ ${DRY:-1} == 1 ]]; then
-    driver+=(--dry-run)
-else
-    [[ $DRY == 0 ]]
-    declare -F test_passed experiment_window
-    touch "${GPU_LEASE_GRACE_FILE:?}"
-fi
-d="$REC/$case_name"
-extra=()
-if [[ $EXPERIMENT_MODE == joint && $KIND == prompt ]]; then
-    vectors=$(PYTHONPATH="$TK/tokenspeed/petit-layer" python3 -c 'import json,petit_layer; print(json.dumps(list(petit_layer.common_vectors())))')
-    printf '%s\n' "$vectors" | sha256sum
-    extra+=(--tests-step-env "$case_name=EXPERIMENT_PROMPT_VECTORS=$vectors")
-fi
-"${driver[@]}" --out "$d" --tests "$case_name" "$T" "$F" --tests-select "$case_name=$node" \
-    --tests-torchrun "$case_name=8" --tests-cap "$case_name=14700" --tests-step-env "$case_name=$control" \
-    --tests-step-env "$case_name=TESTS_JOB_MASTER_PORT=$PORT_T" --tests-step-env "$case_name=TESTS_JOB_TIMEOUT=14400" \
-    --tests-step-env "$case_name=PYTEST_ADDOPTS=--color=no" --tests-step-env "$case_name=PET_TEE=3" \
-    --tests-step-env "$case_name=PET_LOG_DIR=$d/ranks" "${extra[@]}"
-if [[ ${DRY:-1} == 0 ]]; then
-    python3 "$TK/serving/gpu_admission.py" rejudge --window "$d/win/tests-$case_name"
-    experiment_window "tests-$case_name"
-    test_passed
-fi
-files=()
-name="${EXPERIMENT_MODE}_$KIND"
-for phase in check timed diagnostic; do
-    case_name="$name-$phase"
-    d="$REC/$case_name"
-    printf -v args '%s %s %s %q %s %s' "--$EXPERIMENT_MODE" "$KIND" --checkpoint "$CHECKPOINT" --phase "$phase"
-    if [[ $phase != check ]]; then
-        printf -v args '%s --%s-check %q' "$args" "$EXPERIMENT_MODE" "${files[0]}"
-    fi
-    if [[ ${DRY:-1} == 0 ]]; then touch "$GPU_LEASE_GRACE_FILE"; fi
-    "${driver[@]}" --out "$d" --petit "$name" "$T" "$control" --petit-layers 9 --petit-counts "$COUNTS" \
-        --petit-placement "$PLAN" --petit-tokens 32768 --petit-port "$PORT_P" --petit-nproc 8 \
-        --petit-reps 1 --petit-timeout 21600 --petit-unmarked --petit-args "$args"
-    files+=("$d/petit-rep1/L9-$name.json")
-    if [[ ${DRY:-1} == 0 ]]; then
-        python3 "$TK/serving/gpu_admission.py" rejudge --window "$d/win/petit-rep1-L9-$name"
-        experiment_window "petit-rep1-L9-$name"
-        python3 "$PL" "--read-$EXPERIMENT_MODE" "${files[@]}"
-    fi
-done
-```
+Pass `--ts-src`, `--placement`, `--checkpoint`, `--counts`, `--tokens 32768`, `--count-layer 9` and a fresh `--out` with the chosen mode and kind. Start with `--phase check`. Follow with `--phase timed` and `--phase diagnostic`, giving the same check JSON via `--joint-check` or `--residual-check` in each. After every phase pass all files so far to `--read-joint` or `--read-residual`. Use the matching mode throughout.
 
 Layer 9 and 32768 in the runner arguments identify one invocation per phase. The toolkit expands the complete matrix described above. Each phase produces one EXPERIMENT JSON. The reader accepts cumulative prefixes of check, timed, diagnostic in that order. It requires all cases, rank checks, arm order and endpoints, matched input and output digests, exact repetition counts and complete separate marks. It prints the repetition rows and conservative arm/control ratios. It flags resolution only for disjoint ranges and a relative change exceeding twice the larger sample relative SD.
 
