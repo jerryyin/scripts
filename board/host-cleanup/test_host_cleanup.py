@@ -175,6 +175,27 @@ def test_dedup() -> None:
         assert "linked 1 files, 0.0G" in out, out
 
 
+
+def test_dedup_results() -> None:
+    """Result and log files qualify only with --results DAYS, and only once unchanged for that long."""
+    with tempfile.TemporaryDirectory() as tmp:
+        root, state = Path(tmp, "runs"), Path(tmp, "state")
+        payload = os.urandom(21 * MB)
+        job = make_file(root / "jobs/a/profile_export.jsonl", content=payload, age_seconds=8 * DAY)
+        kept = make_file(root / "points/a/profile_export.jsonl", content=payload, age_seconds=8 * DAY)
+        live = make_file(root / "jobs/b/server.log", content=payload, age_seconds=2 * DAY)
+        (root / "repo-a/.git").mkdir(parents=True)
+        (root / "repo-b/.git").mkdir(parents=True)
+        tracked = [make_file(root / f"repo-{n}/fixtures/rows.jsonl", content=payload, age_seconds=8 * DAY) for n in "ab"]
+        run("dedup.sh", str(root), state=state)
+        assert job.stat().st_ino != kept.stat().st_ino, "result files are not linked without --results"
+        out = run("dedup.sh", "--results", "7", str(root), state=state)
+        assert job.stat().st_ino == kept.stat().st_ino
+        assert live.stat().st_ino not in (job.stat().st_ino, kept.stat().st_ino), "a file changed within DAYS stays"
+        assert tracked[0].stat().st_ino != tracked[1].stat().st_ino, "result files inside a git checkout are not linked"
+        assert kept.read_bytes() == payload
+        assert "linked 1 files" in out, out
+
 def test_stale_scan_delete() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         root, state = Path(tmp, "u"), Path(tmp, "state")
