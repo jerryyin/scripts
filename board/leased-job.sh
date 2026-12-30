@@ -43,6 +43,12 @@
 #                      (`gpu-lease status` does not list waiting requests, so it cannot tell). The lock is held
 #                      by this script and every process it starts, so one that outlives the job (a daemon)
 #                      keeps it
+#   GPU_LEASE_AFTER    a lease name (the full --name, prefix included): before its request this job waits until no
+#                      `gpu-lease run ... --name GPU_LEASE_AFTER` process is left on the host (the process table, not
+#                      `gpu-lease status`, whose notes can be stale), polling every GPU_LEASE_AFTER_POLL_S (default 30)
+#                      seconds, then records lease-after-released-utc; past GPU_LEASE_AFTER_MAX_S seconds (default 0:
+#                      no bound) it exits 75 without a request. For a job queued behind one of ours that holds the
+#                      GPUs (r3-scr6 and r3-scr7 each wrote a watcher for this)
 #   GPU_LEASE_BIN      default /data/lock/gpu-lease: amd-tracking's gpu-lease beside the host's per-GPU
 #                      lock files, which every user of the host waits on. It ends the job after 2 minutes
 #                      at 0% use on every leased GPU once 10 minutes of start-up grace have passed; a job
@@ -53,6 +59,7 @@
 #   lock-wait-seconds    gpu-job.sh's lock_acquired_utc minus lock-requested-utc, seconds (NA when the
 #                        job never started, e.g. the lease or the lock was not granted)
 #   lock-released-utc    UTC time (ns) after gpu-lease (and with it the leases and the lock) has exited
+#   lease-after-released-utc   with GPU_LEASE_AFTER, UTC time (ns) the job saw that lease gone, and its name
 #   lease-dir            the gpu-lease job directory (status.json, events.jsonl); with GPU_LEASE_SETS, the
 #                        granted set's (none granted: the path without the -g suffix, never created)
 #   gpus                 the GPU set the job ran on (with GPU_LEASE_SETS, the granted set; none granted: not written)
@@ -111,6 +118,11 @@ fi
 wait_every=${GPU_LEASE_WAIT_STATUS_EVERY_S:-0}
 case "$wait_every" in ''|*[!0-9]*) echo "leased-job.sh: GPU_LEASE_WAIT_STATUS_EVERY_S must be whole seconds, got '$wait_every'" >&2; exit 2 ;; esac
 wait_every=$((10#$wait_every))
+after_poll=${GPU_LEASE_AFTER_POLL_S:-30} after_max=${GPU_LEASE_AFTER_MAX_S:-0}
+for v in "$after_poll" "$after_max"; do
+    case "$v" in ''|*[!0-9]*) echo "leased-job.sh: GPU_LEASE_AFTER_POLL_S and GPU_LEASE_AFTER_MAX_S must be whole seconds, got '$v'" >&2; exit 2 ;; esac
+done
+after_poll=$((10#$after_poll)) after_max=$((10#$after_max))
 here=$(cd "$(dirname "$0")" && pwd)
 rec=$1; shift
 mkdir -p "$rec"
@@ -146,7 +158,7 @@ if [ -n "${GPU_LEASE_SOLE:-}" ]; then
 fi
 
 # a re-queue: the earlier lease's once-per-lease records into its own lease directory (header)
-once=(lock-requested-utc pgid lease-dir gpus rc lock-released-utc lock-wait-seconds times.txt settings.txt gpucore.txt
+once=(lease-after-released-utc lock-requested-utc pgid lease-dir gpus rc lock-released-utc lock-wait-seconds times.txt settings.txt gpucore.txt
       amd-smi-before.txt amd-smi-after.txt rocm-smi-before.txt rocm-smi-after.txt df-before.txt df-after.txt
       meminfo-before.txt meminfo-after.txt lease-status-before.txt lease-status-after.txt)
 found=()
@@ -163,6 +175,23 @@ if [ "${#found[@]}" -gt 0 ]; then
 fi
 
 stamp_ns() { date -u +%Y-%m-%dT%H:%M:%S.%NZ; }
+if [ -n "${GPU_LEASE_AFTER:-}" ]; then
+    leased() {  # a `gpu-lease run ... --name GPU_LEASE_AFTER` process is alive (fields compared, no pattern)
+        ps -eo args= | awk -v n="$GPU_LEASE_AFTER" '{ g = r = 0
+            for (i = 1; i <= NF; i++) { if (i <= 2 && $i ~ /(^|\/)gpu-lease$/) g = 1; else if (g && $i == "run") r = 1
+                                       else if (r && $i == "--name" && $(i + 1) == n) f = 1 } } END { exit !f }'
+    }
+    start=$SECONDS
+    echo "leased-job: waiting for lease $GPU_LEASE_AFTER to be released before requesting" >&2
+    while leased; do
+        if [ "$after_max" -gt 0 ] && [ $((SECONDS - start)) -ge "$after_max" ]; then
+            echo "leased-job: lease $GPU_LEASE_AFTER still held after ${after_max} s (GPU_LEASE_AFTER_MAX_S); no lease requested" >&2
+            exit 75
+        fi
+        sleep "$after_poll"
+    done
+    echo "$(stamp_ns) $GPU_LEASE_AFTER" > "$rec/lease-after-released-utc"
+fi
 requested=$(stamp_ns)
 requested_ns=$(date -u -d "$requested" +%s%N)
 echo "$requested" > "$rec/lock-requested-utc"

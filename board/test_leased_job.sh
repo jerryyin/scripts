@@ -247,4 +247,25 @@ rc2=0; GPU_LEASE_SOLE=$t/soleq "$here/leased-job.sh" "$t/rq6" true 2> /dev/null 
 wait "$first" || fail "R6 first job: $(cat "$t/errq6a")"
 [ -z "$(find "$t/rq6" -mindepth 2 -name lock-requested-utc)" ] && [ -f "$t/rq6/times.txt" ] || fail "R6 a refusal moved records"
 
+# A1. GPU_LEASE_AFTER: the request waits until no `gpu-lease run ... --name NAME` process is left, then records when
+mkdir -p "$t/abin"; printf '#!/usr/bin/env bash\nsleep 2\n' > "$t/abin/gpu-lease"; chmod +x "$t/abin/gpu-lease"
+"$t/abin/gpu-lease" run --gpus 0 --name me-proj-before -- true &
+held=$!
+t0=$(date +%s%N)
+GPU_LEASE_AFTER=me-proj-before GPU_LEASE_AFTER_POLL_S=1 "$here/leased-job.sh" "$t/ra1" true 2> "$t/erra1" || fail "A1: $(cat "$t/erra1")"
+wait "$held" || true
+read -r released name < "$t/ra1/lease-after-released-utc"
+[ "$name" = me-proj-before ] && [[ "$released" =~ $ts_re ]] || fail "A1 record: $(cat "$t/ra1/lease-after-released-utc")"
+req=$(date -u -d "$(cat "$t/ra1/lock-requested-utc")" +%s%N); rel=$(date -u -d "$released" +%s%N)
+[ "$req" -ge "$rel" ] && [ $((rel - t0)) -ge 1000000000 ] || fail "A1 requested before the release"
+grep -q "waiting for lease me-proj-before" "$t/erra1" || fail "A1 message: $(cat "$t/erra1")"
+# A2. a lease that is not running: no wait; past GPU_LEASE_AFTER_MAX_S: 75 and no request; bad values: usage
+GPU_LEASE_AFTER=me-proj-none "$here/leased-job.sh" "$t/ra2" true 2> /dev/null || fail "A2 no wait"
+"$t/abin/gpu-lease" run --gpus 0 --name me-proj-long -- true & held=$!
+rc=0; GPU_LEASE_AFTER=me-proj-long GPU_LEASE_AFTER_POLL_S=0 GPU_LEASE_AFTER_MAX_S=1 "$here/leased-job.sh" "$t/ra3" true 2> "$t/erra3" || rc=$?
+wait "$held" || true
+[ "$rc" -eq 75 ] && [ ! -e "$t/ra3/lock-requested-utc" ] && grep -q "still held after 1 s" "$t/erra3" || fail "A2 bound: rc $rc $(cat "$t/erra3")"
+rc=0; GPU_LEASE_AFTER=x GPU_LEASE_AFTER_POLL_S=1.5 "$here/leased-job.sh" "$t/ra4" true 2> /dev/null || rc=$?
+[ "$rc" -eq 2 ] || fail "A2 usage: rc $rc"
+
 echo "test_leased_job.sh: all passed"
