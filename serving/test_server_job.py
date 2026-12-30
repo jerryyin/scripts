@@ -29,7 +29,7 @@ exit: rank 0 on SIGTERM, rank 1 on SIGINT only (1 s after it), rank 2 never (it 
   each logged, then the group stopped (SIGTERM, SIGKILL); a job whose group ended logs nothing of it.
 
 - GatewayMetrics: SERVER_JOB_GATEWAY_METRICS_EVERY's /metrics snapshots of a server whose stdout log names SMG's
-  metrics listener (a stand-in HTTP server on a port of 26000-26999, read with the real curl), in the form
+  metrics listener (a stand-in HTTP server on a port bound as port 0, read with the real curl), in the form
   tokenspeed/serving/batch_log.py gateway-workers reads; none without the listener line or at 0; usage errors.
 
 - PacketDecoder: the dump's packet decoder alone (the Python it embeds), on AMD barrier-value packets with the words
@@ -483,7 +483,7 @@ process_resident_memory_bytes 1048576
 
 class GatewayMetrics(_Case):
     """SERVER_JOB_GATEWAY_METRICS_EVERY: a TokenSpeed-like server (its stdout log names SMG's metrics listener, a
-    stand-in HTTP server on a port of 26000-26999 that also answers the readiness URL) gets the gateway's /metrics saved
+    stand-in HTTP server on a port bound as port 0 that also answers the readiness URL) gets the gateway's /metrics saved
     every N s into RUN/gateway/metrics-YYYYmmddTHHMMSSZ.txt, kept to the worker and policy lines, which batch_log.py
     gateway-workers reads per rank; the default is 60 s (one snapshot in a short job); a server log naming no listener
     (the reference's jobs) and 0 keep none; a bad value exits 2."""
@@ -513,15 +513,9 @@ class GatewayMetrics(_Case):
             def log_message(self, *args):
                 pass
 
-        start = 26000 + os.getpid() % 1000
-        for port in [*range(start, 27000), *range(26000, start)]:  # this request's port block
-            try:
-                self.http = http.server.ThreadingHTTPServer(("127.0.0.1", port), Handler)
-                break
-            except OSError:
-                continue
-        else:
-            self.fail("no free port in 26000-26999")
+        # port 0: the kernel's choice, or under run_owner_tests.sh's OWNER_TESTS_PORT_RANGE a free port of the
+        # caller's block (a fixed 26000-26999 here kept the suite out of a 13500-14999 block, round 4's c4-tk)
+        self.http = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.port = self.http.server_address[1]
         threading.Thread(target=self.http.serve_forever, daemon=True).start()
         self.env.update(SERVER_JOB_STALL_DUMP="0", SERVER_JOB_STALL_STOP="0", SERVER_JOB_GATEWAY_METRICS_EVERY="1",
