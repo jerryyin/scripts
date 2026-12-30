@@ -433,6 +433,10 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            Requires every dispatch logged at overlap depth one and synchronized indexed timers including dummies.
            D/M/P/I = decode-only/mixed/prompt-only/idle. Matching includes timed, fully participating D and M
            rounds at the stated verify width. Durations include waits. See joint_support and _joint_key for cells.
+       batch_log.py request-work POINT --sent-end-ns NS --ranks N [--engine tokenspeed|vllm] [--verify-rows 6]
+           Join AIPerf exports to server finishes, including unexported work. NS is the profiling sent_end_ns in
+           aiperf.log. Use a drained warmup and a log with every dispatch and full precision acceptance averages.
+           vLLM reports indexed dispatch and endpoint totals only on the server side.
        batch_log.py startup LOG [--engine tokenspeed|vllm] [--json]
            what a server's startup log says shapes a step, one row per finding with the log line it came from
            (STARTUP_RULES, STARTUP_RULE): TokenSpeed (read up to its first batch line): the decode-graph batch
@@ -9502,14 +9506,14 @@ POOL_GAUGES = ("kv_cache_resident_usage_perc", "num_resident_kv_tokens", "num_us
 POOL_COUNTERS = ("cache_releases", "cache_hit_tokens", "prefix_prompt_tokens")
 
 
-def aiperf_request_records(export, chunks=False):
+def aiperf_request_records(export, chunks=False, work=False):
     """The one reader of an AIPerf profile_export.jsonl's records (aiperf_window takes its window from it), all
     phases, as {"x_request_id", "cid" (x_correlation_id, a session; subagents carry their own), "conversation_id",
     "turn_index", "agent_depth", "phase" (benchmark_phase, profiling when absent), "error" (the record has one),
     "start" / "end" (epoch seconds, None when absent), "ttft_s" (time_to_first_token, None when absent), "isl"
     (input_sequence_length), "cache_read" (usage_prompt_cache_read_tokens)}, in file order; with `chunks` also "osl"
     (output_sequence_length, 0 when absent), "itl_ms" (inter_token_latency, None when absent: OSL < 2) and "icl_ms"
-    (inter_chunk_latency, [] when absent), for aiperf_chunk_records."""
+    (inter_chunk_latency, [] when absent), for aiperf_chunk_records. With work, read osl and cancelled only as extras."""
     import json
     out = []
     with open(export) as fh:
@@ -9528,6 +9532,8 @@ def aiperf_request_records(export, chunks=False):
                         "end": md["request_end_ns"] / 1e9 if md.get("request_end_ns") else None,
                         "ttft_s": None if ttft is None else ttft / 1e3, "isl": val("input_sequence_length"),
                         "cache_read": val("usage_prompt_cache_read_tokens")})
+            if work:
+                out[-1].update(osl=val("output_sequence_length"), cancelled=bool(md.get("was_cancelled")))
             if chunks:
                 out[-1].update({"osl": val("output_sequence_length") or 0, "itl_ms": val("inter_token_latency"),
                                 "icl_ms": val("inter_chunk_latency") or []})
@@ -12635,7 +12641,183 @@ def rank_main(argv):
     return 0
 
 
+def request_work(records, requests, acceptance, start, stop, end, replay_window=0, forced=None, drain_rounds=None):
+    """Reconcile a drained profile by request ID, refusing collisions and incomplete server pairs."""
+    def unique(rows, key):
+        out = {}
+        for row in rows:
+            k = row[key][:36]
+            if k in out:
+                raise ValueError(f"ambiguous request ID {k}")
+            out[k] = row
+        return out
+
+    client = unique(records, "x_request_id")
+    accepted, finished = [unique((e for e in requests if e["kind"] == kind), "rid")
+                          for kind in ("accepted", "finished")]
+    if accepted.keys() != finished.keys() or client.keys() - finished.keys():
+        raise ValueError("missing acceptance, finish or exported request's server record")
+    groups = collections.defaultdict(collections.Counter)
+    examples = []
+    expected = [0.]
+    if forced is not None:
+        lo, hi = math.floor(forced), math.ceil(forced)
+        frac = forced - lo
+    for key, f in finished.items():
+        a, r = accepted[key], client.get(key)
+        rid, prompt, cached, generated = (f[k] for k in ("rid", "prompt_tokens", "cached_tokens", "completion_tokens"))
+        if a["rid"] != rid or a["input_tokens"] != prompt or not a["ts"] <= f["ts"]:
+            raise ValueError(f"mismatched request {rid}")
+        profile = start <= a["ts"] < end
+        if profile != (start <= f["ts"] < end) or (r and profile != (r["phase"] == "profiling")):
+            raise ValueError(f"request straddles profile boundary {rid}")
+        if not profile:
+            groups["warmup" if r else "outside"]["requests"] += 1
+            continue
+        avg = acceptance[rid]
+        steps = round((generated - 1) / avg) if avg else 0
+        if (generated < 1 or not 0 <= steps <= generated - 1 or (not steps and (generated != 1 or avg))
+                or (steps and (generated - 1) / steps != avg)):
+            raise ValueError(f"cannot recover integer verify count for {rid}")
+        group = ("unexported" if r is None else "failed" if r["error"] or r["cancelled"] else
+                 "sending" if r["end"] <= stop else "drain")
+        g = groups[group + "/" + f["finish_reason"]]
+        g.update(requests=1, prompt=prompt, cached=cached, new=prompt-cached, output=generated,
+                 requested=a["max_new_tokens"], verifies=steps, one_token=int(generated == 1),
+                 late_accept=int(a["ts"] >= stop), late_finish=int(f["ts"] >= stop),
+                 capped=int(generated == a["max_new_tokens"]))
+        g.update(hits=int(cached > 0), replay=min(cached, replay_window), retained_drafts=generated-1-steps)
+        if drain_rounds is not None:
+            g["min_verifies_dispatched_before_stop"] += max(0, steps-drain_rounds)
+        if forced is not None and generated == a["max_new_tokens"]:
+            # Independent-width expectation, including the last, possibly shortened step.
+            while len(expected) < generated:
+                n = len(expected)
+                expected.append(1 + (1-frac)*expected[max(0, n-lo)] + frac*expected[max(0, n-hi)])
+            g["expected_verifies"] += expected[generated-1]
+            g["max_cut"] += (hi-1) if steps else 0
+        for name, choose in (("first", min), ("last", max)):
+            g[name] = choose(g.get(name, f["ts"]), f["ts"])
+        if r:
+            for field, value in (("isl", prompt), ("osl", generated), ("cache_read", cached)):
+                g[field + "_mismatches"] += int(r[field] != value)
+        elif f["finish_reason"] != "abort" or generated == 1:
+            examples.append(dict(accepted=a, finished=f, average=avg, verifies=steps))
+    totals = collections.defaultdict(collections.Counter)
+    for key, g in groups.items():
+        if "/" in key:
+            bucket = "unscored" if key.startswith(("unexported/", "failed/")) else "scored"
+            totals[bucket].update({k: v for k, v in g.items() if k not in ("first", "last")})
+    for t in totals.values():
+        t["prompt_work"] = t["new"] + t["replay"]
+        t["unfilled"] = t["requested"] - t["output"]
+    return dict(exports=len(client), pairs=len(finished), groups=groups, totals=totals, examples=examples)
+
+
+def request_work_main(argv):
+    import argparse, json, engine_logs
+    from pathlib import Path
+    ap = argparse.ArgumentParser(prog="batch_log.py request-work", description=request_work.__doc__)
+    ap.add_argument("point", type=Path)
+    ap.add_argument("--engine", choices=("tokenspeed", "vllm"), default="tokenspeed")
+    ap.add_argument("--ranks", type=int, required=True)
+    ap.add_argument("--verify-rows", type=int, default=6)
+    ap.add_argument("--sent-end-ns", type=int, required=True)
+    ap.add_argument("--grace-s", type=float, default=30.)
+    ap.add_argument("--replay-window", type=int, default=0, help="tokens replayed per hit up to its size")
+    ap.add_argument("--forced", type=float, help="model independent floor/ceil draws at this mean on capped outputs")
+    ap.add_argument("--endpoint")
+    a = ap.parse_args(argv)
+    root = a.point / "aiperf"
+    metrics = engine_logs.read_aiperf_server_metrics(root / "server_metrics_export.json", a.endpoint)
+    start, end = (metrics["phase_ns"][k] / 1e9 for k in ("start_ns", "end_ns"))
+    stop = a.sent_end_ns / 1e9
+    if not start < stop <= end or min(a.ranks, a.verify_rows) < 1 or a.grace_s < 0:
+        ap.error("need a sending boundary within the profile, positive ranks and width, nonnegative grace")
+    if a.replay_window < 0 or (a.forced is not None and not 1 <= a.forced <= a.verify_rows):
+        ap.error("need a nonnegative replay window and a forced length within the verify width")
+    counters = collections.Counter()
+    by_rank = {}
+    for name, m in metrics["metrics"].items():
+        if m["type"] != "counter" or "_per_pos" in name:
+            continue
+        for s in m["series"]:
+            labels = s["labels"]
+            key = "/".join([name] + [labels[k] for k in ("source", "finished_reason", "mode", "phase") if k in labels])
+            counters[key] += s["stats"]["total"]
+            if name in ("tokenspeed:target_forward_dispatches", "tokenspeed:spec_decode_num_drafts"):
+                by_rank.setdefault(name, {})[labels["dp_rank"]] = s["stats"]["total"]
+    records = aiperf_request_records(root / "profile_export.jsonl", work=True)
+    clients = collections.defaultdict(collections.Counter)
+    for r in records:
+        group = ("cancelled" if r["cancelled"] else r["phase"] + "_error" if r["error"] else
+                 r["phase"] if r["phase"] != "profiling"
+                 else "sending" if r["end"] <= stop else "drain")
+        clients[group].update(n=1, prompt=r["isl"] or 0, output=r["osl"] or 0, cached=r["cache_read"] or 0,
+                              missing_cache=int(r["cache_read"] is None))
+    dispatch = collections.defaultdict(collections.Counter)
+    result = dict(phase=metrics["phase_ns"], endpoint=metrics["endpoint"], endpoints=metrics["endpoints"],
+                  counters=counters, clients=clients, dispatch=dispatch, by_rank=by_rank)
+
+    def phase(t):
+        return "sending" if t < stop else "grace" if t < stop + a.grace_s else "cancel_wait"
+
+    if a.engine == "tokenspeed":
+        log = a.point / "server.stderr.log"
+        with log.open() as fh:
+            requests = request_lines(fh)
+        with log.open() as fh:
+            events = parse_lines(line for line in fh if "batch." in line)
+        averages = acceptance_by_rid([log])
+        warm = engine_logs.read_aiperf_server_metrics(root / "server_metrics_export.json", a.endpoint, phase="warmup")
+        result["warm_ranks"] = {name: [s["labels"]["dp_rank"] for s in warm["metrics"].get(name, {}).get("series", [])]
+                                for name in ("tokenspeed:spec_decode_num_drafts", "tokenspeed:generation_tokens")}
+        drain_rounds = 0
+        for rd in dp_rounds(events):
+            if start <= rd["ts"] < end:
+                lines = rd["lines"]
+                d = dispatch[phase(rd["ts"])]
+                partial = set(lines) != set(range(a.ranks))
+                d["partial" if partial else "complete"] += 1
+                drain_rounds += max(e["ts"] for e in lines.values()) >= stop
+                for rank, e in lines.items():
+                    d.update(lines=1, rows=line_decode_rows(e), prompt=line_prompt_tokens(e, a.verify_rows),
+                             cached=e.get("cached_token", 0), crossed=int(phase(e["ts"]) != phase(rd["ts"])))
+                    d[f"rank_{rank}"] += 1
+                    if partial:
+                        d.update(partial_rows=line_decode_rows(e), partial_prompt=line_prompt_tokens(e, a.verify_rows))
+        result["join"] = request_work(records, requests, averages, start, stop, end, a.replay_window, a.forced,
+                                      drain_rounds)
+    else:
+        with (a.point / "server.stderr.log").open() as fh:
+            dropped = [m[1] for line in fh if "auto-aborting request due to dropped stream" in line
+                       if (m := re.search(r'request_id="chatcmpl-([0-9a-f-]{36})-', line))]
+        result["dropped_streams"] = dict(lines=len(dropped), distinct=len(set(dropped)),
+                                         exported=len(set(dropped).intersection(r["x_request_id"] for r in records)))
+        with (a.point / "server.stdout.log").open() as fh:
+            steps, _, _ = parse_vllm_steps(fh)
+        dp = vllm_dp_steps(steps, start, end, index_ranks=a.ranks)
+        audit = dp["index_audit"]
+        result["indices"] = [audit["first"], audit["last"]]
+        first = {}
+        for s in steps:
+            if start <= s["start"] < end:
+                first[s["i"]] = min(first.get(s["i"], s["start"]), s["start"])
+        for t in first.values():
+            dispatch[phase(t)]["complete"] += 1
+        for s in steps:
+            if start <= s["start"] < end:
+                group = phase(first[s["i"]])
+                dispatch[group].update(lines=1, rows=s["gen_reqs"], prompt=s["ctx_tokens"],
+                                       gen_tokens=s["gen_tokens"], crossed=int(phase(s["start"]) != group))
+    result["all_dispatch"] = sum(dispatch.values(), collections.Counter())
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["request-work"]:
+        sys.exit(request_work_main(sys.argv[2:]))
     sys.argv[1:] = join_utc_offset(sys.argv[1:])  # a negative --log-utc-offset given apart, in every mode
     if sys.argv[1:2] == ["joint-work"]:
         sys.exit(joint_work_main(sys.argv[2:]))

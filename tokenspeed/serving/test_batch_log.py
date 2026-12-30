@@ -598,6 +598,33 @@ def test_request_lines_reads_accepted_and_finished_lines_with_their_rank_when_na
                     "prompt_tokens": 900, "completion_tokens": 16, "cached_tokens": 512}]
 
 
+def test_request_work_counts_unexported_length_and_abort() -> None:
+    ids = ["a"*36, "b"*36, "c"*36]
+    lines = []
+    for i, rid in enumerate(ids):
+        lines.append(log_fixtures.request_accepted(T+1, rid, 20, max_new=6))
+        line = request_finished(T+2+i, rid, 20, 10, out=1 if i == 2 else 6)
+        lines.append(line.replace("length", "abort") if i == 2 else line)
+    records = [dict(x_request_id=ids[0], phase="profiling", error=False, cancelled=False,
+                    end=T+2, isl=20, cache_read=10, osl=6)]
+    averages = dict(zip(ids, [2.5, 2.5, 0]))
+    args = (batch_log.request_lines(lines), averages, T, T+2.5, T+5)
+    out = batch_log.request_work(records, *args, replay_window=8, forced=3.5, drain_rounds=1)
+    g = out["groups"]
+    assert g["sending/length"]["expected_verifies"] == 2
+    assert g["unexported/length"]["verifies"] == 2 and g["unexported/length"]["retained_drafts"] == 3
+    assert g["unexported/length"]["min_verifies_dispatched_before_stop"] == 1
+    assert g["unexported/abort"]["verifies"] == 0 and g["unexported/abort"]["replay"] == 8
+    assert out["totals"]["unscored"]["prompt_work"] == 36 and out["totals"]["scored"]["max_cut"] == 3
+    assert out["totals"]["unscored"]["unfilled"] == 5
+    for bad in (records * 2, [dict(records[0], x_request_id="other")]):
+        try:
+            batch_log.request_work(bad, *args)
+        except ValueError:
+            continue
+        raise AssertionError("ambiguous or missing ID accepted")
+
+
 def test_pressure_cli() -> None:
     lines = [batch(T + 1, "Mix", 0, new_seq=1, new_token=8192, running_req=4, queue_req=1),
              batch(T + 1.1, "Mix", 0, new_seq=1, new_token=8192, running_req=4), _decode_pages(T + 2, 0, 3, 40, 10),
