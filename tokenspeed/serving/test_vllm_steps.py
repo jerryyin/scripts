@@ -127,10 +127,47 @@ def test_pool_audit_respects_timer_index(tmp_path, capsys) -> None:
         batch_log.pool_audit_main(args)
 
 
+def test_joint_support_requires_both_dimensions_and_tracks_rank_pairs():
+    def row(g, p, ms):
+        return batch_log._work_round(0, ms, g, p, 1, 2, 0, 6 * sum(g), ms, live=10)
+    a = row((1, 3), (8, 0), 12)
+    b = row((3, 1), (8, 0), 10)
+    c = row((2, 2), (8, 0), 11)
+    d = row((1, 3), (4, 4), 9)
+    assert batch_log.joint_support([[a], [b]], 1, "vector")[0] == 0
+    assert batch_log.joint_support([[a], [b]], 1, "exact")[0] == 1
+    assert batch_log.joint_support([[a], [c, d]], 1, "exact")[0] == 0
+    assert batch_log.joint_support([[a], [b], [d]], 1, "exact")[0] == 0
+    assert batch_log.joint_support([[a], [a]], 1, "exact", minimum=2)[0] == 0
+    e = row((4, 4), (8, 0), 20)
+    cells, (left, right) = batch_log.joint_support([[a, e, c], [b, b, e]], 1, "exact")
+    assert (cells, left["rows"], right["rows"]) == (2, 12, 16)
+    assert (left["ms"], right["ms"]) == (16, 15)
+    assert left["reverse"] == (12 + 40) / 3
+
+
+def test_joint_dispatch_partial_and_untimed_tail():
+    events = [dict(kind="Mix", running=3, new_seq=1, new_token=21, ts=0, dp_rank=0)]
+    events += [dict(kind="Decode", running=2, ts=t, dp_rank=d) for t in (.01, .11, .15) for d in range(2)]
+    a, b, c, d = batch_log._dispatch_work(events, 2, 6, .002)
+    assert (a["G"], a["P"], a["active"], a["kind"]) == (2, 9, 1, "M")
+    assert (a["ms"], a["alt"], b["G"], c["ms"], d["ms"]) == (100, 10, 4, None, None)
+    batch_log._work_demand([a, b, c, d], [
+        dict(phase="profiling", error=False, start=0, end=.11, ttft_s=.01, isl=500)])
+    assert [(r["live"], r["isl"]) for r in (a, b, c)] == [(1, None), (1, 500), (0, None)]
+
+
 class VllmStepsTest(unittest.TestCase):
     def setUp(self) -> None:
         with open(FIXTURE) as fh:
             self.steps, self.anchors, self.delayer = batch_log.parse_vllm_steps(fh)
+
+    def test_joint_timer_work(self):
+        rows, audit = batch_log._timer_work(self.steps, T0, T0 + 4, 2, 6)
+        self.assertEqual((len(rows), audit["nearest_wrong_pairs"]), (40, 0))
+        self.assertEqual((rows[20]["active"], rows[5]["kind"]), (1, "M"))
+        self.assertAlmostEqual(rows[5]["ms"], 540)
+        self.assertAlmostEqual(rows[5]["alt"], 540.2, places=3)
 
     def test_index_alignment(self) -> None:
         # Rank 0 starts late. Both its starts are closer to rank 1's second step.

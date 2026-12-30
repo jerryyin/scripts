@@ -428,6 +428,11 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            the extra decode-only or prompt-carrying ms a round that would close it. A cadence candidate's spacing
            (RANK_SPACING_RULE; --spacing builds it from an itl-budget --hold-replay result) prices a time hold's
            change of spacing spread at a mean interval from the replay's ms a token and tail-band ITL p90.
+       batch_log.py joint-work --tokenspeed POINT --vllm POINT --ranks N --verify-rows N --hold-ms MS
+           Repeat each engine's point for independent runs. Compare sending and full profiles, including drain.
+           Requires every dispatch logged at overlap depth one and synchronized indexed timers including dummies.
+           D/M/P/I = decode-only/mixed/prompt-only/idle. Matching includes timed, fully participating D and M
+           rounds at the stated verify width. Durations include waits. See joint_support and _joint_key for cells.
        batch_log.py startup LOG [--engine tokenspeed|vllm] [--json]
            what a server's startup log says shapes a step, one row per finding with the log line it came from
            (STARTUP_RULES, STARTUP_RULE): TokenSpeed (read up to its first batch line): the decode-graph batch
@@ -8631,6 +8636,283 @@ def render_vllm_phase_marks(name, r):
     return "\n".join(out)
 
 
+def _work_round(t, ms, g, p, chunks, active, skew, verify, alt, **extra):
+    kind = ("M" if sum(g) else "P") if sum(p) else ("D" if sum(g) else "I")
+    return dict(t=t, ms=ms, alt=alt, g=g, p=p, G=sum(g), P=sum(p), gm=max(g), pm=max(p), chunks=chunks,
+                active=active, skew=skew, kind=kind, verify=verify, **extra)
+
+
+def _dispatch_work(events, ranks, width, tol):
+    rounds = dp_rounds(events, tol, ROUND_LAG)
+    out = []
+    for i, r in enumerate(rounds):
+        lines = r["lines"]
+        if any(d not in range(ranks) for d in lines):
+            raise ValueError("unexpected dispatch rank")
+        g = tuple(line_decode_rows(lines[d]) if d in lines else 0 for d in range(ranks))
+        p = tuple(line_prompt_tokens(lines[d], width) if d in lines else 0 for d in range(ranks))
+        if any(e["kind"] != "Decode" and (not p[d] or e["running"] < e["new_seq"]) for d, e in lines.items()):
+            raise ValueError("check verify width and dispatch fields")
+        skew = 1000 * (max(e["ts"] for e in lines.values()) - r["ts"])
+        alt = (rounds[i + 1]["ts"] - r["ts"]) * 1000 if i + 1 < len(rounds) else None
+        ctx = sum(g[d] * e.get("avg_seq_len", 0) for d, e in lines.items())
+        out.append(_work_round(r["ts"], r["ms"], g, p, sum(e.get("new_seq", 0) for e in lines.values()),
+                               len(lines), skew, sum(g) * width, alt, ctx=ctx,
+                               queued=sum(e.get("queue", 0) for e in lines.values())))
+    return out
+
+
+def _timer_work(steps, start, end, ranks, width):
+    # Validate the complete streams before slicing at the sending boundary, which can split an index.
+    dp = vllm_dp_steps(steps, start, end, index_ranks=ranks)
+    audit = dp["index_audit"]
+    ordered = sorted((s for s in steps if start <= s["start"] < end), key=lambda s: (s["i"], s["dp"]))
+    out = []
+    for j in range(0, len(ordered), ranks):
+        group = ordered[j:j + ranks]
+        g = tuple(s["gen_reqs"] for s in group)
+        p = tuple(s["ctx_tokens"] for s in group)
+        if any(s["dummy"] and (s["gen_reqs"] or s["ctx_tokens"] or s["gen_tokens"] or s["ctx_reqs"])
+               for s in group):
+            raise ValueError("dummy with scheduled work")
+        t = min(s["start"] for s in group)
+        ms = sum(s["gpu_ms"] for s in group) / ranks
+        alt = (max(s["end"] for s in group) - t) * 1000
+        out.append(_work_round(t, ms, g, p, sum(s["ctx_reqs"] for s in group),
+                               ranks - sum(s["dummy"] for s in group), 1000 * (max(s["start"] for s in group) - t),
+                               sum(s["gen_tokens"] for s in group), alt, index=group[0]["i"],
+                               end_skew=1000 * (max(s["end"] for s in group) - min(s["end"] for s in group)),
+                               read_ms=min((s["read"] - s["end"]) * 1000 for s in group),
+                               short=sum(s["gen_tokens"] != width * s["gen_reqs"] for s in group),
+                               longest=max(s["gpu_ms"] for s in group)))
+    return out, audit
+
+
+def _work_demand(rounds, records):
+    """Attach successful client requests in flight and mean input length after first token (a proxy for context)."""
+    changes = []
+    for r in records:
+        if r["phase"] != "profiling" or r["error"] or r["start"] is None or r["end"] is None:
+            continue
+        changes.extend([(r["start"], 1, 0, 0), (r["end"], -1, 0, 0)])
+        if r["ttft_s"] is not None and r["isl"] is not None and r["start"] + r["ttft_s"] < r["end"]:
+            changes.extend([(r["start"] + r["ttft_s"], 0, 1, r["isl"]), (r["end"], 0, -1, -r["isl"])])
+    changes.sort(reverse=True)
+    live = decoding = tokens = 0
+    for r in rounds:
+        while changes and changes[-1][0] <= r["t"]:
+            _, n, d, p = changes.pop()
+            live += n
+            decoding += d
+            tokens += p
+        r.update(live=live, isl=tokens / decoding if decoding else None)
+
+
+def _work_dist(xs):
+    d = _dist4(xs)
+    return "/".join(f"{d[k]:.3f}" for k in ("mean", "p50", "p90", "p99")) if xs else "-"
+
+
+def _work_account(name, rows, start, end, ranks, width, hold_ms, holds):
+    timed = [r for r in rows if r["ms"] is not None]
+    span = end - start
+    seconds = sum(r["ms"] for r in timed) / 1000
+    g = sum(r["G"] for r in timed)
+    exposure = sum(r["G"] * r["ms"] for r in timed)
+    prompts = [i for i, r in enumerate(rows) if r["P"]]
+    pairs = list(zip(prompts, prompts[1:]))
+    spacing = [1000 * (rows[j]["t"] - rows[i]["t"]) for i, j in pairs]
+    print("wall", name, f"{span:.6f}", len(rows), f"{seconds:.6f}", f"{span-seconds:.6f}",
+          f"{rows[0]['t']-start:.6f}", f"{end-rows[-1]['t']:.6f}", f"{exposure/g:.4f}" if g else "-",
+          _work_dist([r["skew"] for r in rows]), f"{max(r['skew'] for r in rows):.3f}",
+          sum(r["t"] + r["skew"] / 1000 >= end for r in rows))
+    print("cadence", name, len(prompts), _work_dist(spacing), sum(x < hold_ms for x in spacing),
+          _work_dist([j - i - 1 for i, j in pairs]), sum(r["P"] for r in rows),
+          f"{sum(r['P'] for r in rows)/span:.1f}", _work_dist([rows[i]["P"] for i in prompts]))
+    if holds is not None:
+        h = vllm_hold_summary(holds, start, end)
+        print("hold", name, h["decisions"], f"{h['held_s']:.3f}", h["releases_after_hold"],
+              h["release_reasons"], h["held_s_before_release"]["mean"])
+        print("timer", name, rows[0]["index"], rows[-1]["index"], _work_dist([r["end_skew"] for r in rows]),
+              f"{min(r['read_ms'] for r in rows):.3f}", f"{sum(r['longest'] for r in rows)/1000:.4f}",
+              f"{sum(r['alt'] for r in rows)/1000:.4f}")
+    else:
+        print("queue", name, _work_dist([rows[i]["queued"] for i in prompts]),
+              sum(r["queued"] > 0 and r["kind"] == "D" for r in rows))
+    for kind in "DMPI":
+        rs = [r for r in rows if r["kind"] == kind]
+        if not rs:
+            continue
+        ts = [r for r in rs if r["ms"] is not None]
+        partial = [r for r in rs if r["active"] != ranks]
+        if kind in ("D", "M"):
+            print("participation", name, kind, "active", dict(sorted(collections.Counter(
+                r["active"] for r in rs).items())), "extend", dict(sorted(collections.Counter(
+                    sum(x > 0 for x in r["p"]) for r in rs).items())))
+        total = lambda key: sum(r[key] for r in rs)  # noqa: E731
+        work = lambda seq: "/".join(str(sum(r[k] for r in seq)) for k in ("G", "P"))  # noqa: E731
+        exp = sum(r["G"] * r["ms"] for r in ts)
+        gen = sum(r["G"] for r in ts)
+        print("kind", name, kind, len(rs), f"{len(rs)/span:.4f}", len(ts), f"{sum(r['ms'] for r in ts)/1000:.5f}",
+              _work_dist([r["ms"] for r in ts]), work(rs), total("chunks"), total("verify"),
+              f"{exp:.2f}", f"{exp/gen:.4f}" if gen else "-", f"{exp/g:.4f}" if g else "-",
+              len(partial), work(partial), f"{sum(r['ms'] or 0 for r in partial)/1000:.5f}",
+              work([r for r in rs if r["ms"] is None]))
+        def rank_sums(key):
+            return ",".join(str(sum(v)) for v in zip(*(r[key] for r in rs)))
+        print("ranks", name, kind, rank_sums("g"), rank_sums("p"))
+        def peak(key, field):
+            return f"{total(key)/len(rs):.2f}/{ranks*total(key)/total(field):.3f}" if total(field) else "-"
+        print("shape", name, kind, peak("gm", "G"), peak("pm", "P"),
+              sum(r["active"] for r in rs), sum(sum(x > 0 for x in r["g"]) for r in rs),
+              sum(sum(x > 0 for x in r["p"]) for r in rs),
+              max(max(r["g"]) for r in rs), max(max(r["p"]) for r in rs),
+              max(max(a * width + b for a, b in zip(r["g"], r["p"])) for r in rs),
+              sum(r.get("short", 0) for r in rs),
+              _work_dist([r["live"] for r in rs]), _work_dist([r["isl"] for r in rs if r["isl"] is not None]),
+              f"{total('ctx')/total('G'):.1f}" if kind == "D" and "ctx" in rs[0] else "-")
+    isolated = [r for a, r, b in zip(rows, rows[1:], rows[2:])
+                if a["kind"] == b["kind"] == "D" and r["kind"] == "M" and r["ms"] is not None]
+    print("isolated", name, len(isolated), _work_dist([r["ms"] for r in isolated]),
+          _work_dist([r["alt"] for r in isolated]))
+
+
+def _joint_key(r, mode, scale):
+    g, p, m, n = r["G"], r["P"], r["gm"], r["pm"]
+    if mode == "exact":
+        return g, m, p, n
+    if mode == "vector":
+        return tuple(sorted(zip(r["g"], r["p"])))
+    if mode == "sum":
+        return p if p else g
+    if mode == "peak":
+        return n if p else m
+    if mode == "prompt":
+        return p // 16384, n // 4096
+    base = (g // (64 // scale), m // (16 // scale), p // (16384 // scale), n // (4096 // scale))
+    if mode == "split":
+        return base, min(r["g"]) // 16, sorted(r["g"])[len(r["g"]) // 2] // 16
+    if mode == "ranks":
+        return base, tuple(sorted((x // 32, y // 8192) for x, y in zip(r["g"], r["p"])))
+    if mode == "demand":
+        return base, r["live"] // 64, None if r["isl"] is None else int(r["isl"] // 32768)
+    if mode == "chunks":
+        return base, r["chunks"] // 8, sum(x > 0 for x in r["p"])
+    return base
+
+
+def joint_support(samples, ref_start, mode, scale=1, minimum=1):
+    """Compare row-weighted durations on cells present in every sample. Reference samples start at ref_start."""
+    tables = []
+    for sample in samples:
+        table = collections.defaultdict(list)
+        for r in sample:
+            table[_joint_key(r, mode, scale)].append(r)
+        tables.append(table)
+    common = sorted(set.intersection(*({k for k, v in t.items() if len(v) >= minimum} for t in tables)), key=str)
+    mass = [[sum(r["G"] for r in t[k]) for k in common] for t in tables]
+    weights = [list(map(sum, zip(*side))) for side in (mass[ref_start:], mass[:ref_start])]
+    out = []
+    for t, counts in zip(tables, mass):
+        vs = [r for k in common for r in t[k]]
+        row = dict(rounds=len(vs), rows=sum(counts), prompt=sum(r["P"] for r in vs),
+                   seconds=sum(r["ms"] for r in vs) / 1000)
+        if common:
+            for field in ("ms", "alt", "G", "gm", "P", "pm", "live"):
+                means = [sum(r[field] * r["G"] for r in t[k]) / n for k, n in zip(common, counts)]
+                row[field] = sum(x * w for x, w in zip(means, weights[0])) / sum(weights[0])
+                if field == "ms":
+                    row["reverse"] = sum(x * w for x, w in zip(means, weights[1])) / sum(weights[1])
+        out.append(row)
+    return len(common), out
+
+
+def _work_matches(hours, ref_start, ranks, width):
+    for kind in "DM":
+        samples = [[r for r in rs if r["kind"] == kind and r["ms"] is not None and r["active"] == ranks
+                    and not r.get("short")] for rs in hours]
+        modes = [("sum", 1, 1), ("peak", 1, 1), ("exact", 1, 1), ("vector", 1, 1),
+                 ("joint", 1, 1), ("joint", 2, 1), ("joint", 1, 10), ("ranks", 1, 1), ("split", 1, 1), ("demand", 1, 1)]
+        if kind == "M":
+            modes.extend([("prompt", 1, 1), ("chunks", 1, 1)])
+        for mode, scale, minimum in modes:
+            cells, results = joint_support(samples, ref_start, mode, scale, minimum)
+            label = f"{mode}/{scale}/{minimum}"
+            print("match", kind, label, cells, *(f"{r['rounds']}:{r['rows']}:{r['prompt']}:{r['seconds']:.2f}"
+                                               for r in results))
+            if cells:
+                for k in ("ms", "reverse", "alt"):
+                    x = [r[k] for r in results]
+                    diff = statistics.mean(x[:ref_start]) - statistics.mean(x[ref_start:])
+                    print(k, kind, label, *(f"{v:.4f}" for v in x), f"{diff:+.4f}")
+                for k in ("G", "gm", "P", "pm", "live"):
+                    if kind == "M" or k not in ("P", "pm"):
+                        print(k, kind, label, *(f"{r[k]:.2f}" for r in results))
+
+
+def joint_work_main(argv):
+    import argparse
+    from pathlib import Path
+    ap = argparse.ArgumentParser(prog="batch_log.py joint-work",
+                                 description="Compare synchronized TokenSpeed dispatches and indexed vLLM timers "
+                                             "on joint work cells, sending and through AIPerf drain.")
+    for name in ("tokenspeed", "vllm"):
+        ap.add_argument("--" + name, type=Path, action="append", required=True, help="kept point, repeat per hour")
+    ap.add_argument("--ranks", type=int, required=True)
+    ap.add_argument("--verify-rows", type=int, required=True)
+    ap.add_argument("--peer-tol-ms", type=float, default=20)
+    ap.add_argument("--hold-ms", type=float, required=True, help="threshold for prompt-spacing counts")
+    a = ap.parse_args(argv)
+    if min(a.ranks, a.verify_rows, a.peer_tol_ms, a.hold_ms) <= 0:
+        ap.error("all numeric options must be positive")
+    print("wall: span_s rounds covered_s residual_s first_offset_s last_to_end_s ms/row start_skew_ms max split")
+    print("cadence: prompts spacing_ms under_threshold intervening tokens tokens/s size")
+    print("kind: rounds Hz timed seconds ms rows/tokens chunks verify row_ms ms/row contribution partial "
+          "partial_rows/tokens partial_s untimed_rows/tokens")
+    print("shape: mean_peak/ratio G P active generating extending max_G max_P max_inputs atypical_width "
+          "live mean_ISL decode_context")
+    print("distributions: mean/p50/p90/p99")
+    hours = {"send": [], "full": []}
+    for engine, points in (("T", a.tokenspeed), ("V", a.vllm)):
+        for i, point in enumerate(points, 1):
+            label = engine + str(i)
+            marks = re.findall(r"PhaseRecordsStats\(phase=CreditPhase.PROFILING, .*?\bstart_ns=(\d+), "
+                               r"sent_end_ns=(\d+), requests_end_ns=(\d+)", (point / "aiperf/aiperf.log").read_text())
+            if len(marks) != 1:
+                ap.error(f"{point}: need one profiling phase with sending and drain boundaries")
+            start, stop, end = (int(x) / 1e9 for x in marks[0])
+            print("phase", label, *marks[0])
+            holds = None
+            if engine == "T":
+                with (point / "server.stderr.log").open(errors="replace") as fh:
+                    events = [e for e in parse_lines(l for l in fh if " batch." in l)
+                              if e["kind"] in ROUND_LINE_KINDS and start <= e["ts"] < end]
+                rows = _dispatch_work(events, a.ranks, a.verify_rows, a.peer_tol_ms / 1000)
+                print("dispatch", label, len(events), len(rows), len(dp_rounds(events, a.peer_tol_ms / 10000)))
+                del events
+            else:
+                holds = []
+                with (point / "server.stdout.log").open(errors="replace") as fh:
+                    steps, anchors, _ = parse_vllm_steps(fh, holds)
+                rows, audit = _timer_work(steps, start, end, a.ranks, a.verify_rows)
+                print("index", label, audit["first"], audit["last"], audit["nearest_wrong_pairs"],
+                      audit["nearest_changed_rounds"], len(anchors), max(x["sync_us"] for x in anchors))
+                del steps
+            _work_demand(rows, aiperf_request_records(point / "aiperf/profile_export.jsonl"))
+            for window, cutoff in (("send", stop), ("full", end)):
+                selected = [r for r in rows if r["t"] < cutoff]
+                if not selected:
+                    ap.error(f"{point}: empty {window} round stream")
+                _work_account(label + "-" + window, selected, start, cutoff, a.ranks, a.verify_rows, a.hold_ms, holds)
+                hours[window].append(selected)
+    print("match fields: kind, mode/scale/minimum, cells, rounds:rows:prompt:seconds per point in T then V order")
+    print("ms, reverse, alt: per point then T mean minus V mean. G/gm/P/pm/live: per point.")
+    for window, samples in hours.items():
+        print("support", window)
+        _work_matches(samples, len(a.tokenspeed), a.ranks, a.verify_rows)
+    return 0
+
+
 def vllm_steps_main(argv):
     import argparse, json
     ap = argparse.ArgumentParser(prog="batch_log.py vllm-steps", description="vLLM's per-step records "
@@ -12192,6 +12474,8 @@ def rank_main(argv):
 
 if __name__ == "__main__":
     sys.argv[1:] = join_utc_offset(sys.argv[1:])  # a negative --log-utc-offset given apart, in every mode
+    if sys.argv[1:2] == ["joint-work"]:
+        sys.exit(joint_work_main(sys.argv[2:]))
     if sys.argv[1:2] == ["vllm-steps"]:
         sys.exit(vllm_steps_main(sys.argv[2:]))
     if sys.argv[1:2] == ["atom-steps"]:
