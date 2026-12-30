@@ -661,6 +661,20 @@ def test_membership_opening_lag_and_holdout():
         assert scores["p99_error"] == 1000 - observed
 
 
+def test_membership_prices_select_predicted_tail():
+    import numpy as np
+
+    y = np.arange(1, 12)
+    start = y - 1
+    scores = batch_log._membership_scores(start, y ** 2, y % 2 == 0, start, start, np.ones_like(y), y,
+                                          y[::-1], 200, 0., np.ones((11, 1)), np.zeros_like(y))
+    assert scores["band"] == [1, 1, 0]
+    prices = scores["pricing"]
+    assert prices["pooled"]["prompt"] == dict(steps_per_token=5 / 66, ms_per_token=220 / 66)
+    assert prices["tail"]["prompt"] == dict(steps_per_token=1 / 10, ms_per_token=10.)
+    assert prices["tail"]["decode"]["steps_per_token"] == prices["tail"]["offset_ms"] == 0.
+
+
 def test_membership_cuts_respect_rank_and_minimum():
     import numpy as np
     start, rank = np.array([0, 1, 1]), np.array([0, 0, 1])
@@ -4656,3 +4670,13 @@ def test_replay_prices_close_on_predicted_scores_without_measured_decode_times()
     pt, pr = .9 * 38 / 3 + .1 * 46 / 5, .9 * 26 / 4 + .1 * 4 / 2
     assert abs(sum(prices["p90_ms"].values()) - (pt - pr)) < 1e-10
     assert abs(sum(prices["interactivity"].values()) - (1000 / pr - 1000 / pt)) < 1e-10
+
+    members = {k: dict(seen=book["rounds"][k]["seen"], tests={key: {"pricing": audit["forced_replay"]}})
+               for k, key, audit in [("t", "first", side(4, 30, [3, 5])), ("r", "short", side(2, 20, [2, 4]))]}
+    for reverse in (False, True):
+        result = batch_log.replay_prices({"this": "t", "ref": "r"}, members,
+                                         {"inputs": [workload("t", 4, 12), workload("r", 3, 10)]},
+                                         allocations={"t": "first", "r": "short"}, reverse_weights=reverse)
+        assert result["pooled_ms"]["prompt_duration"] == (1 / 6 if reverse else 2 / 8) * 10
+        for key in ("pooled_ms", "p90_ms", "total", "interactivity"):
+            assert abs(sum(result[key].values()) - sum(prices[key].values())) < 1e-10
