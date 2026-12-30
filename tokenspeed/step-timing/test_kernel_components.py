@@ -4787,6 +4787,21 @@ def test_symbol_sum_part_counts_only_the_parts_own_launches():
     assert draft["DSpark draft"] == 0.75 and draft["(idle)"] == 0.25
 
 
+def test_capture_work_requires_explicit_width(monkeypatch, capsys):
+    pair = ["--capture-work", "point", "trace", "steps", "parts", "--controls", "h1", "h2"]
+    for extra in ([], ["--bins-verify-rows", "5"]):
+        monkeypatch.setattr(sys, "argv", ["kernel_components.py", *pair, *pair, *extra])
+        with pytest.raises(SystemExit) as exc:
+            kc.main()
+        assert exc.value.code == 2
+        assert "--capture-work requires --bins-verify-rows 6" in capsys.readouterr().err
+    with pytest.raises(ValueError, match="6 verification rows"):
+        kc.capture_work([], [], 50, 5)
+    monkeypatch.setattr(sys, "argv", ["kernel_components.py", *pair, *pair, "--bins-verify-rows", "6"])
+    monkeypatch.setattr(kc, "capture_work", lambda captures, controls, slack, width: (slack, width))
+    assert kc.main() == (50, 6)
+
+
 def test_capture_dispatch_lag_and_grid(capsys):
     def row(t, n, p=0):
         return dict(t=t, g=[n]*8, p=[p]*8, active=8, ms=20)

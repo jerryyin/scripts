@@ -433,7 +433,7 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            Requires every dispatch logged at overlap depth one and synchronized indexed timers including dummies.
            D/M/P/I = decode-only/mixed/prompt-only/idle. Matching includes timed, fully participating D and M
            rounds at the stated verify width. Durations include waits. See joint_support and _joint_key for cells.
-       batch_log.py request-work POINT --sent-end-ns NS --ranks N [--engine tokenspeed|vllm] [--verify-rows 6]
+       batch_log.py request-work POINT --sent-end-ns NS --ranks N --verify-rows N [--engine tokenspeed|vllm]
            Join AIPerf exports to server finishes, including unexported work. NS is the profiling sent_end_ns in
            aiperf.log. Use a drained warmup and a log with every dispatch and full precision acceptance averages.
            vLLM defaults to indexed dispatch and endpoint totals. With --events-dir DIR --requests-out FILE
@@ -14587,7 +14587,7 @@ def request_work_main(argv):
     ap.add_argument("point", type=Path)
     ap.add_argument("--engine", choices=("tokenspeed", "vllm"), default="tokenspeed")
     ap.add_argument("--ranks", type=int, required=True)
-    ap.add_argument("--verify-rows", type=int, default=6)
+    ap.add_argument("--verify-rows", type=int, required=True, help="draft proposals plus one target position")
     ap.add_argument("--sent-end-ns", type=int, help="required unless --events-dir reads it from aiperf.log")
     ap.add_argument("--grace-s", type=float, default=30.)
     ap.add_argument("--replay-window", type=int, default=0, help="tokens replayed per hit up to its size")

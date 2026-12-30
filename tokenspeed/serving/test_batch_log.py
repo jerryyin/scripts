@@ -759,7 +759,7 @@ def _ts_run(point, streams, credits=True):
     for path, rows in streams.items():
         path.write_text("".join(json.dumps(row) + "\n" for row in rows))
     return batch_log.request_work_main([str(point), "--engine", "tokenspeed", "--ranks", "8", "--replay-window", "2",
-                                        "--forced", "3.51",
+                                        "--verify-rows", "6", "--forced", "3.51",
                                         "--events-dir", str(point / "events"), "--requests-out", str(point / "requests"),
                                         "--batches-out", str(point / "batches"), "--grace-s", "0.25",
                                         *(["--credit-db", str(point / "credits")] if credits else [])])
@@ -937,7 +937,8 @@ def test_membership_rejects_observer_mode(tmp_path, capsys):
     import pytest
     with pytest.raises(SystemExit):
         batch_log.request_work_main([str(tmp_path), "--ranks", "8", "--engine", "vllm", "--forced", "3.51",
-                                     "--membership", "--events-dir", str(tmp_path), "--requests-out", "requests"])
+                                     "--verify-rows", "6", "--membership", "--events-dir", str(tmp_path),
+                                     "--requests-out", "requests"])
     assert "--membership cannot be combined" in capsys.readouterr().err
 
 

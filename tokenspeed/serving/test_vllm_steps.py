@@ -155,7 +155,19 @@ def _request_work_point(point):
     (root / "profile_export.jsonl").write_text("\n".join(records))
     (point / "server.stderr.log").write_text("".join(lines))
     (point / "server.stdout.log").write_text(FIXTURE.read_text())
-    return [str(point), "--sent-end-ns", str(stop), "--ranks", "2"]
+    return [str(point), "--sent-end-ns", str(stop), "--ranks", "2", "--verify-rows", "6"]
+
+
+def test_request_work_requires_width(tmp_path, capsys):
+    import pytest
+    args = [str(tmp_path), "--ranks", "2", "--sent-end-ns", "1800000002000000000"]
+    with pytest.raises(SystemExit) as exc:
+        batch_log.request_work_main(args)
+    assert exc.value.code == 2
+    assert "required: --verify-rows" in capsys.readouterr().err
+    with pytest.raises(SystemExit):
+        batch_log.request_work_main(args + ["--membership", "--forced", "3.51", "--verify-rows", "5"])
+    assert "width 6" in capsys.readouterr().err
 
 
 def test_request_work_cli_cancelled_export_and_dropped_stream(tmp_path):
@@ -862,7 +874,7 @@ def _write_observer_streams(point, streams):
 
 def _join_events(point, streams):
     _write_observer_streams(point, streams)
-    return batch_log.request_work_main([str(point), "--engine", "vllm", "--ranks", "8",
+    return batch_log.request_work_main([str(point), "--engine", "vllm", "--ranks", "8", "--verify-rows", "6",
                                         "--events-dir", str(point), "--requests-out",
                                         str(point / "requests"), "--batches-out", str(point / "batches")])
 
