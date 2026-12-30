@@ -7,7 +7,18 @@ by answer length, with the session rule (requests per second from request time a
                    [--window [LABEL=]START,END]...
                    [--feedback WEKA_JSONL [--feedback-families] [--feedback-grace SEC] [--feedback-idle SEC]]
                    [LABEL=]PROFILE_EXPORT_JSONL_OR_POINT...
+  request_times.py --credit-events DIR --credit-db NEW_FILE [--credit-log AIPERF_LOG] EXPORT_OR_POINT
   request_times.py --agentx-replay WEKA_JSONL A=POINT B=POINT [C=POINT D=POINT ...]
+
+--credit-events verifies one AgentX v1 diagnostic launch, including warmup, drain and late returns. Reads the
+profile export and its sibling aiperf.log (or logs/aiperf.log), writes coverage JSON to stdout and builds a
+new SQLite file. Use lifecycle for one row per (phase_index, credit), exports for line numbers and metadata,
+events for the observed edges (data is JSON, content.arrivals_perf_ns replaces deltas), roots for lane reuse,
+handoffs for resumed warmup state and branches for child prerequisites. Join turn observations by phase_index,
+corr and turn. arm_seq identifies a timer through handle replacements. release_evidence gives event, manager
+sequence and, where observed, timer arm, releasing credit or last join condition. NULL means unknown or absent.
+A push does not prove export. Only exports.included uses this tool's ordinary profiling filter. For a content
+arrival t, wall ns = send.timestamp_ns + (t - send.start_perf_ns). Verify engine IDs separately.
 
 --agentx-replay uses agentx-harness 1.0.14 in a dedicated offline process. For each pair of standard AgentX
 points it advances the installed timing manager on a virtual clock. Only one hour supplies each simulation's
@@ -107,6 +118,13 @@ SESSION_RULE = ("busy sessions = (sum of request times + sum of in-session gaps 
 BUCKETS = [(2, 100), (100, 300), (300, 1000), (1000, 3000), (3000, 10**9)]
 
 
+def _profile_included(record):
+    metadata = record["metadata"]
+    if metadata.get("benchmark_phase") != "profiling" or metadata.get("was_cancelled"):
+        return False
+    return not record.get("error") or (record["metrics"].get("request_latency") or {}).get("value") is not None
+
+
 def load(path, *, warm=None, families=False, events=None):
     """The profiling, not-cancelled records of an AIPerf profile_export.jsonl (the explainer's load()), less the
     failed ones: a record with an error and no request_latency (an HTTP error from the server) has no times."""
@@ -129,9 +147,7 @@ def load(path, *, warm=None, families=False, events=None):
                 warm[m["root_correlation_id"]].append(source)
             if m.get("benchmark_phase") == "profiling" and r.get("error"):
                 continue
-        if m.get("benchmark_phase") != "profiling" or m.get("was_cancelled"):
-            continue
-        if r.get("error") and (x.get("request_latency") or {}).get("value") is None:
+        if not _profile_included(r):
             continue
         g = lambda k: (x.get(k) or {}).get("value")  # noqa: E731
         rows.append(dict(sess=m.get("x_correlation_id") or m.get("conversation_id"), turn=m.get("turn_index"),
@@ -1446,6 +1462,700 @@ def _agentx_pairs(inputs, path):
     return [r[0] for r in results]
 
 
+# AgentX credit observer v1. Keep joins on disk: a profile can contain millions of
+# events, and a push may finish long after the corresponding credit was returned.
+_PHASES = ("warmup", "profiling")
+_BOUNDARIES = ("setup", "workers_ready", "phase_start", "sending_stop", "phase_end")
+_TIMERS = {"arm", "shift_all", "shift_group", "fire", "timer_cancel"}
+_JOINS = {"join_wait", "deadline", "deadline_expired", "satisfied", "rollback", "join_release"}
+_MANAGER = set(_BOUNDARIES) | _TIMERS | _JOINS | set("""
+    phase_cancel drain_timeout worker_ready worker_shutdown cancel_send cancel_sent first_release
+    lane_release quota_defer primer accelerated_warmup accelerated handoff resume continuation
+    recycle_attempt recycle schedule tree_open descendant_done root_done tree_release barriers_active
+    pause_releases frontier deferred predecessor_done released seed abandoned submit pre_child branch
+    spawn_child delay_child child_stopped child_error lane_slot ready session_slot prefill_wait
+    prefill_slot refused issue assign dispatched receive unregistered late counted session_release
+""".split())
+_WORKER = set("""
+    drop task_done retry_return cancel_receive return return_sent request first_sent content
+    result_queued result_pushed result_failed send http_end
+""".split())
+_PROCESS = {"start", "end", "shutdown"}
+_NUMBERED = _WORKER | set("""
+    issue assign dispatched receive unregistered late counted session_release first_release
+    predecessor_done spawn_child
+""".split())
+_CLOCK_SLACK = 1_000_000_000  # sanity bound for preemptible clock samples
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _json_lines(path):
+    with open(path, "rb") as stream:
+        for n, line in enumerate(stream, 1):
+            _require(line.endswith(b"\n"), f"{path}:{n}: partial line")
+            try:
+                r = json.loads(line)
+            except ValueError as e:
+                raise ValueError(f"{path}:{n}: {e}") from e
+            _require(isinstance(r, dict), f"{path}:{n}: expected an object")
+            yield n, r
+
+
+def _credit_stream(path, service, pid):
+    previous = 0
+    ended = False
+    allowed = {"spawn"} if service == "controller" else _MANAGER if service == "timing_manager" else _WORKER
+    allowed = allowed.union(_PROCESS)
+    for n, r in _json_lines(path):
+        name = r["event"]
+        where = f"{path.name}:{n} {name}"
+        _require(not ended and r["v"] == 1 and r["seq"] == n and r["service"] == service
+                 and r["pid"] == pid and (name == "start") == (n == 1), f"{where}: identity/sequence")
+        _require(name in allowed, f"{where}: unexpected event or observation loss")
+        if name in _NUMBERED:
+            _require(type(r["credit"]) is int and r["credit"] >= 0, f"{where}: credit")
+            if name not in ("first_release", "cancel_receive") and not name.startswith("result_"):
+                _require(type(r["issued_ns"]) is int and r["corr"] and type(r["turn"]) is int,
+                         f"{where}: credit identity")
+        else:
+            _require("credit" not in r, f"{where}: unexpected credit")
+        mono, wall, end = r["mono_ns"], r["wall_ns"], r["anchor_end_ns"]
+        _require(all(type(x) is int and x > 0 for x in (mono, wall, end)) and previous <= mono <= end,
+                 f"{where}: monotonic anchor")
+        if name in ("start", "end"):
+            _require(0 <= mono - r["perf_ns"] <= _CLOCK_SLACK, f"{where}: perf clock")
+        if name in ("shutdown", "end"):
+            _require(r["dropped"] == 0, f"{where}: dropped events")
+        if name == "end":
+            _require(r["previous"] == n - 1, f"{where}: footer sequence")
+            ended = True
+        previous = end
+        yield r
+    _require(ended, f"{path}: missing end")
+
+
+def _credit_roster(directory):
+    import re
+    files = {}
+    pids = set()
+    for path in sorted(directory.glob("*.jsonl")):
+        with path.open("rb") as stream:
+            header = json.loads(stream.readline())
+        service, pid = header["service"], header["pid"]
+        _require(service in ("controller", "timing_manager") or re.fullmatch(r"worker_[0-9a-f]{8}", service),
+                 f"{path}: unknown service {service}")
+        _require(type(pid) is int and pid > 0 and service not in files and pid not in pids,
+                 f"{path}: duplicate or invalid service/PID")
+        files[service] = (pid, path)
+        pids.add(pid)
+    return files
+
+
+def _credit_timer(live, r):
+    name, timer, handle = r["event"], r["timer"], r["handle"]
+    target = tuple(r.get(k) for k in ("phase_index", "action", "corr", "turn", "lane"))
+    _require(r["action"] and r["loop_s"] >= 0 and math.isfinite(r["loop_s"])
+             and (r["when_s"] is None or math.isfinite(r["when_s"])),
+             "invalid timer clock")
+    if name == "arm":
+        _require(timer not in live, "duplicate live timer")
+        live[timer] = (handle, target, r["seq"], r["loop_s"])
+    else:
+        _require(timer in live, "timer without arm")
+        expected, identity, arm, loop = live.pop(timer)
+        _require((handle, target) == (expected, identity) and r["loop_s"] >= loop, "timer handle/clock mismatch")
+        if name.startswith("shift_"):
+            _require(0 < r["shift_s"] < math.inf and math.isfinite(r["target_s"]) and r["replacement"] != handle,
+                     "invalid timer shift")
+            live[timer] = (r["replacement"], target, arm, r["loop_s"])
+        return arm
+    return r["seq"]
+
+
+def _credit_arrivals(r):
+    from itertools import accumulate
+    first, count, deltas = r["first_perf_ns"], r["count"], r.pop("delta_ns")
+    _require(type(count) is int and count >= 0 and len(deltas) == max(0, count - 1)
+             and (first is None if not count else type(first) is int)
+             and all(type(d) is int and d >= 0 for d in deltas), "invalid content deltas")
+    r["arrivals_perf_ns"] = list(accumulate(deltas, initial=first)) if count else []
+
+
+def _credit_schema(db):
+    db.executescript("""
+        PRAGMA cache_size=-16384;
+        PRAGMA temp_store=FILE;
+        CREATE TABLE events (phase_index, credit, corr, turn, root, lane, event, seq, arm_seq, data);
+        CREATE INDEX edges ON events(phase_index,credit) WHERE credit IS NOT NULL;
+        CREATE INDEX scheduling ON events(phase_index,corr,turn) WHERE credit IS NULL;
+        CREATE TABLE roots (phase_index, root, lane, open_seq, release_seq, cause, lane_release_seq,
+                            reused_from, PRIMARY KEY(phase_index,root)) WITHOUT ROWID;
+        CREATE TABLE handoffs (corr, turn, root, lane, dataset, parent, blocked, offset_ms, handoff_seq, resume_seq,
+                               PRIMARY KEY(corr,turn)) WITHOUT ROWID;
+        CREATE TABLE branches (phase_index, child, parent, turn, prerequisite, seq, resolved_seq,
+                               UNIQUE(phase_index,child,parent,turn,prerequisite));
+        CREATE UNIQUE INDEX child_background ON branches(phase_index,child) WHERE prerequisite IS NULL;
+        CREATE TABLE exports (phase_index, credit, line, request TEXT UNIQUE NOT NULL, metadata, error, included,
+                              PRIMARY KEY(phase_index,credit)) WITHOUT ROWID;
+        CREATE TABLE attempts (phase_index, credit, issued_ns, root, corr, turn, worker,
+                               request TEXT UNIQUE, result_request TEXT UNIQUE, response_id, response_header,
+                               issued_perf_ns, send_perf_ns, receive_mono_ns, issued_during, sent_during, received_during,
+                               disposition, cancel_found, cancelled, error, prefill_release, result,
+                               content_count, partial, release_evidence,
+                               PRIMARY KEY(phase_index,credit), UNIQUE(phase_index,corr,turn)) WITHOUT ROWID;
+        CREATE VIEW lifecycle AS
+          SELECT a.*,CASE a.phase_index WHEN 0 THEN 'warmup' ELSE 'profiling' END AS phase,
+                 r.lane,r.reused_from,r.release_seq,r.cause AS tree_release,
+                 x.line AS export_line,x.included,x.error AS export_error
+          FROM attempts a LEFT JOIN roots r USING(phase_index,root)
+                          LEFT JOIN exports x USING(phase_index,credit);
+    """)
+
+
+def _credit_tree(db, lanes, r):
+    name, i, seq, root = r["event"], r["phase_index"], r["seq"], r["root"]
+    key = i, root
+    db.execute("INSERT OR IGNORE INTO roots(phase_index,root) VALUES (?,?)", key)
+    if r.get("lane") is not None:
+        lane = r["lane"]
+        _require(db.execute("UPDATE roots SET lane=? WHERE phase_index=? AND root=? AND (lane IS NULL OR lane=?)",
+                            (lane, *key, lane)).rowcount, "conflicting root lane")
+    if name in ("handoff", "resume"):
+        _require(i == (0 if name == "handoff" else 1), "handoff phase")
+        if "turn" in r:
+            state = tuple(r[k] for k in ("corr", "turn", "root", "lane", "dataset", "parent", "blocked", "offset_ms"))
+            if name == "handoff":
+                db.execute("INSERT INTO handoffs VALUES(?,?,?,?,?,?,?,?,?,NULL)", (*state, seq))
+            else:
+                # A lane with no live warmup state can resume a freshly drawn root.
+                db.execute("UPDATE handoffs SET resume_seq=? WHERE corr=? AND turn=? AND root=? AND lane=? "
+                           "AND dataset=? AND parent IS ? AND blocked=? AND offset_ms=? AND resume_seq IS NULL",
+                           (seq, *state))
+    elif name == "tree_open":
+        _require(db.execute("UPDATE roots SET open_seq=? WHERE phase_index=? AND root=? AND open_seq IS NULL",
+                            (seq, *key)).rowcount, "duplicate tree open")
+    elif name == "tree_release":
+        cause = "teardown" if r["teardown"] else "drained"
+        _require(db.execute("UPDATE roots SET release_seq=?,cause=? WHERE phase_index=? AND root=? "
+                            "AND open_seq IS NOT NULL AND release_seq IS NULL", (seq, cause, *key)).rowcount,
+                 "tree release without live tree")
+    elif name == "lane_release":
+        _require(db.execute("UPDATE roots SET lane_release_seq=? WHERE phase_index=? AND root=? "
+                            "AND lane_release_seq IS NULL AND (open_seq IS NULL OR cause='drained')",
+                            (seq, *key)).rowcount, "lane release before tree drain or duplicate")
+        if r["lane"] is not None:
+            _require((i, lane) not in lanes, "ambiguous lane release")
+            lanes[i, lane] = root
+    elif name == "recycle":
+        old = lanes.pop((i, lane), None)
+        _require(old is not None and old != root, "recycle without unique lane release")
+        db.execute("UPDATE roots SET reused_from=? WHERE phase_index=? AND root=?", (old, *key))
+
+
+def _credit_branch(db, r):
+    name, i = r["event"], r["phase_index"]
+    if name == "branch":
+        db.execute("INSERT INTO branches VALUES(?,?,?,?,?,?,NULL)",
+                   (i, r["child"], r["parent"], r["turn"], r["prerequisite"], r["seq"]))
+        return
+    if name in ("satisfied", "rollback"):
+        _require(db.execute("UPDATE branches SET resolved_seq=? WHERE phase_index=? AND child=? AND parent=? "
+                            "AND turn=? AND prerequisite=? AND resolved_seq IS NULL",
+                            (r["seq"], i, r["child"], r["corr"], r["turn"], r["prerequisite"])).rowcount == 1,
+                 "missing or ambiguous branch edge")
+    waiting = []
+    seen = set()
+    for key, expected, completed, registered in r["requirements"]:
+        _require(key not in seen and 0 <= completed <= expected and type(registered) is bool,
+                 "invalid branch requirement")
+        seen.add(key)
+        if not registered or completed < expected:
+            waiting.append(key)
+    if name in ("satisfied", "rollback"):
+        _require(r["prerequisite"] in seen, "unknown branch prerequisite")
+    r["waiting_for"] = waiting
+    if name == "join_release":
+        _require(not waiting and r["deadline_elapsed"], "join released before requirements or deadline")
+
+
+def _credit_log(path, phases, workers, cancellations):
+    import re
+    marks, batches, registrations = [], [], set()
+    with path.open() as stream:
+        for line in stream:
+            m = re.search(r"PhaseRecordsStats\(phase=CreditPhase.PROFILING, .*?\bstart_ns=(\d+), "
+                          r"sent_end_ns=(\d+), requests_end_ns=(\d+)", line)
+            if m:
+                marks.append(tuple(map(int, m.groups())))
+            m = re.search(r"Sent cancellation requests for (\d+) in-flight credits across (\d+) workers", line)
+            if m:
+                batches.append(tuple(map(int, m.groups())))
+            m = re.search(r"Worker registered: (worker_[0-9a-f]{8})\b", line)
+            if m:
+                registrations.add(m[1])
+    profile = phases[1]
+    _require(marks == [(profile["start_ns"], profile["stop_ns"], profile["end_ns"])], "profile log boundaries")
+    _require(not registrations or registrations == workers, "client log worker roster")
+    _require(batches == [(sum(group.values()), len(group)) for group in cancellations if group],
+             "client log cancellation totals")
+    return len(registrations)
+
+
+class _CreditRouting:
+    def __init__(self, workers):
+        self.workers = workers
+        self.registered = set()
+        self.ready = set()
+        self.live = {}
+        self.snapshot = {}
+        self.pending = {}
+        self.batches = [{}, {}]
+        self.sending = None
+
+    def register(self, r):
+        w = r["worker"]
+        _require(w in self.workers and (w in self.ready) == (r["event"] == "worker_shutdown"),
+                 "worker registration")
+        if r["event"] == "worker_ready":
+            self.registered.add(w)
+            self.ready.add(w)
+        else:
+            self.ready.remove(w)
+
+    def route(self, r):
+        i, c, name = r["phase_index"], r["credit"], r["event"]
+        if name == "first_release":
+            _require((i, c) in self.live, "first-token notice without unique live assignment")
+        elif name == "assign":
+            _require(r["worker"] in self.ready and (i, c) not in self.live,
+                     f"unregistered or ambiguous assignment {i}/{c}")
+            self.live[i, c] = r["worker"], r["issued_ns"]
+        else:
+            _require(self.live.pop((i, c), None) == (r["worker"], r["issued_ns"]), f"unmatched receive {i}/{c}")
+
+    def cancel_batch(self, r):
+        i, w, ids = r["phase_index"], r["worker"], r.pop("credits")
+        _require(ids and len(ids) == len(set(ids)), "empty or duplicate cancellation")
+        batch = i, w, set(ids)
+        if r["event"] == "cancel_sent":
+            _require(self.sending == batch, "cancel batch completion mismatch")
+            self.sending = None
+            return ids
+        # StickyCreditRouter snapshots every worker before the first await.
+        # A later worker can finish between that snapshot and its send.
+        if not self.batches[i]:
+            _require(not self.snapshot, "incomplete cancellation snapshot")
+            self.snapshot = self.live.copy()
+        _require(self.sending is None and w not in self.batches[i], "duplicate worker cancel batch")
+        self.sending = batch
+        self.batches[i][w] = len(ids)
+        for c in ids:
+            match = self.snapshot.pop((i, c), None)
+            _require(match and match[0] == w and (w, c) not in self.pending,
+                     f"cancel without unique live assignment {i}/{c}")
+            self.pending[w, c] = i, match[1]
+        return ids
+
+    def cancel_receive(self, r):
+        key = r["service"], r["credit"]
+        _require(r["worker"] == r["service"] and key in self.pending, "unmatched cancellation")
+        i, issued = self.pending.pop(key)
+        if r["found"]:
+            _require((r["phase_index"], r["issued_ns"]) == (i, issued), "wrong cancelled task")
+        else:
+            _require(r["phase_index"] is None, "absent task with credit identity")
+        return i  # Identifies the batch even when there is no longer a task.
+
+
+def _read_credit_events(db, directory, log):
+    import heapq
+    from collections import Counter
+    from contextlib import ExitStack, closing
+
+    roster = _credit_roster(directory)
+    workers = set(roster) - {"controller", "timing_manager"}
+    _require(workers and len(roster) == len(workers) + 2, "missing controller, timing manager or workers")
+    spawned, timers, lanes = {}, {}, {}
+    routing = _CreditRouting(workers)
+    phases = [dict(phase=p, issued=0, phase_cancel=False) for p in _PHASES]
+    boundaries = iter((i, name) for i in range(2) for name in _BOUNDARIES)
+    expected = next(boundaries)
+    counts = Counter()
+    offset_low = offset_high = None
+    max_perf_lag = max_bracket = 0
+    active = None
+    with ExitStack() as stack:
+        streams = [stack.enter_context(closing(_credit_stream(path, s, pid))) for s, (pid, path) in roster.items()]
+        for r in heapq.merge(*streams, key=lambda r: r["mono_ns"]):
+            s, seq, name = r["service"], r["seq"], r["event"]
+            counts[name] += 1
+            i, phase, credit = r["phase_index"], r["phase"], r.get("credit")
+            _require((i is None and phase is None) or (type(i) is int and i in (0, 1) and phase == _PHASES[i]),
+                     f"{s}:{seq}: phase identity")
+            mono, wall = r["mono_ns"], r["wall_ns"]
+            # Every wall sample lies inside its own monotonic bracket. Compare
+            # their offset intervals, not point estimates from different processes.
+            low, high = wall - r["anchor_end_ns"], wall - mono
+            offset_low = low if offset_low is None else max(low, offset_low)
+            offset_high = high if offset_high is None else min(high, offset_high)
+            max_bracket = max(max_bracket, high - low)
+            _require(offset_low - offset_high <= 1_000_000, f"{s}:{seq}: inconsistent wall clock")
+            if name in ("start", "end"):
+                max_perf_lag = max(max_perf_lag, mono - r["perf_ns"])
+            arm = None
+            ids = [credit]
+            if name == "spawn":
+                child = r["child"]
+                _require(child not in spawned and child != "controller", "duplicate spawn")
+                spawned[child] = r["child_pid"]
+            elif name in ("worker_ready", "worker_shutdown"):
+                routing.register(r)
+            elif name in _BOUNDARIES:
+                _require(expected == (i, name), f"expected phase boundary {expected}, got {i} {name}")
+                expected = next(boundaries, None)
+                active = i
+                p = phases[i]
+                if name == "workers_ready":
+                    _require(routing.ready, "no registered workers")
+                if name in ("phase_start", "sending_stop", "phase_end"):
+                    field = {"phase_start": "start", "sending_stop": "stop", "phase_end": "end"}[name]
+                    p[field + "_ns"] = stamp = r[field + "_ns"]
+                    p[field + "_mono_ns"] = mono
+                    _require(0 <= wall - stamp <= _CLOCK_SLACK, "phase wall clock")
+                    if name == "phase_start":
+                        p["start_perf_ns"] = r["start_perf_ns"]
+                        _require(0 <= mono - p["start_perf_ns"] <= _CLOCK_SLACK, "phase perf clock")
+                    elif name == "sending_stop":
+                        _require(p["start_ns"] <= stamp, "sending stop before phase start")
+                        p["timeout"] = r["timeout"]
+                    else:
+                        _require(p["stop_ns"] <= stamp, "phase end before sending stop")
+                        p["grace"] = r["grace"]
+            elif name not in _PROCESS:
+                _require(i is not None or name == "cancel_receive", f"{s}:{seq}: missing phase")
+                if s == "timing_manager" and credit is None:
+                    _require(i == active, f"wrong scheduler phase at {seq}")
+                if name in _TIMERS:
+                    arm = _credit_timer(timers, r)
+                if name in _JOINS or name == "branch":
+                    _credit_branch(db, r)
+                if name in ("primer", "accelerated", "resume", "handoff", "schedule", "recycle",
+                            "tree_open", "tree_release", "lane_release"):
+                    _credit_tree(db, lanes, r)
+                if name == "issue":
+                    p = phases[i]
+                    _require(i == active and "start_ns" in p and "end_ns" not in p and credit == p["issued"],
+                             f"missing, duplicate or out-of-phase credit {i}/{credit}")
+                    p["issued"] += 1
+                if name == "phase_cancel":
+                    phases[i]["phase_cancel"] = True
+                if name in ("assign", "receive", "first_release"):
+                    routing.route(r)
+                if name in ("cancel_send", "cancel_sent"):
+                    ids = routing.cancel_batch(r)
+                    phases[i].setdefault("cancel_mono_ns", mono)
+                if name == "cancel_receive":
+                    i = routing.cancel_receive(r)
+                if name == "content":
+                    _credit_arrivals(r)
+            for c in ids:
+                db.execute("INSERT INTO events VALUES(?,?,?,?,?,?,?,?,?,?)",
+                           (i, c, r.get("corr"), r.get("turn"), r.get("root"), r.get("lane"), name, seq, arm,
+                            json.dumps(r, separators=(",", ":"))))
+    _require(spawned == {s: roster[s][0] for s in roster if s != "controller"} and routing.registered == workers,
+             "spawn/start/registration roster mismatch")
+    _require(expected is None and all(p["issued"] for p in phases), f"incomplete phases, next {expected}")
+    _require(not routing.live and not routing.pending and not routing.snapshot and not routing.sending and not timers,
+             f"unmatched assignments={len(routing.live)}, cancellations={len(routing.pending)}, "
+             f"unsent={len(routing.snapshot)}, timers={len(timers)}")
+    _require(not db.execute("SELECT 1 FROM roots WHERE open_seq IS NOT NULL AND release_seq IS NULL LIMIT 1").fetchone(),
+             "unreleased tree")
+    _require(not db.execute("SELECT 1 FROM handoffs WHERE resume_seq IS NULL LIMIT 1").fetchone(),
+             "unmatched warmup handoff")
+    logged = _credit_log(log, phases, workers, routing.batches)
+    return dict(phases=phases, events=dict(counts), workers=len(workers), logged_registrations=logged,
+                max_anchor_width_ns=max_bracket, max_perf_lag_ns=max_perf_lag,
+                wall_offset_disagreement_ns=max(0, offset_low - offset_high))
+
+
+def _read_credit_exports(db, path):
+    n = 0
+    for n, r in _json_lines(path):
+        m = r["metadata"]
+        i = m["phase_index"]
+        _require(type(i) is int and i in (0, 1) and m["benchmark_phase"] == _PHASES[i]
+                 and type(m["session_num"]) is int and m["x_request_id"] and m["request_start_ns"] <= m["request_end_ns"],
+                 f"export line {n}: identity or clock")
+        db.execute("INSERT INTO exports VALUES(?,?,?,?,?,?,?)",
+                   (i, m["session_num"], n, m["x_request_id"], json.dumps(m), bool(r.get("error")),
+                    _profile_included(r)))
+    _require(n > 0, "empty export")
+    return n
+
+
+def _credit_schedule(db, issue):
+    evidence = []
+    i = issue["phase_index"]
+    query = ("SELECT data,arm_seq FROM events WHERE phase_index=? AND credit IS NULL AND corr=? AND turn=? "
+             "AND seq<? ORDER BY rowid")
+    admission = []
+    waiting = False
+    blocked = False
+    join_cause = None
+    for data, arm in db.execute(query, (i, issue["corr"], issue["turn"], issue["seq"])):
+        r = json.loads(data)
+        name = r["event"]
+        if "root" in r:
+            _require((r["root"], r["dataset"]) == (issue["root"], issue["dataset"]), "scheduler turn identity")
+        if name == "fire":
+            evidence.append([name, r["seq"], arm])
+        elif name == "frontier":
+            blocked = r["paused"] or any(not complete for _, _, complete in r["predecessors"])
+        elif name == "deferred":
+            _require(blocked and not waiting, "deferred without blocked frontier")
+            waiting = True
+        elif name == "released":
+            prev = db.execute("SELECT issued_ns,root FROM attempts WHERE phase_index=? AND credit=?",
+                              (i, r["by"])).fetchone()
+            completed = db.execute("SELECT seq FROM events WHERE phase_index=? AND credit=? "
+                                   "AND event='predecessor_done'", (i, r["by"])).fetchone()
+            _require(waiting and prev == (r["by_issued_ns"], issue["root"]) and completed
+                     and completed[0] < r["seq"], "wrong predecessor release")
+            waiting = blocked = False
+            evidence.append([name, r["seq"], r["by"]])
+        elif name == "join_release":
+            evidence.append([name, r["seq"], join_cause])
+        elif name in _JOINS:
+            if r["blocked"] and r["deadline_elapsed"] and not r["waiting_for"] and name != "join_wait":
+                join_cause = name
+            evidence.append([name, r["seq"]])
+        elif name in ("recycle", "primer", "resume", "accelerated", "continuation", "schedule"):
+            evidence.append([name, r["seq"]])
+        elif name in ("submit", "ready", "session_slot", "prefill_wait", "prefill_slot"):
+            admission.append(name)
+            _require(not r.get("stopped") and r.get("acquired", True), "stopped or refused credit issued")
+        elif name in ("refused", "abandoned"):
+            raise ValueError("refused or abandoned turn issued")
+    # A root resumed at a nonzero turn can also start a session.
+    needs_slot = not issue["depth"] and (issue["turn"] == 0 or "session_slot" in admission)
+    session = ["session_slot"] if needs_slot else []
+    _require(not blocked and admission == ["submit", "ready", *session, "prefill_wait", "prefill_slot"],
+             f"missing or ambiguous admission: {admission}")
+    return evidence
+
+
+def _credit_http(edges, request):
+    send = edges.get("send")
+    http = edges.get("http_end")
+    content = edges.get("content")
+    _require(bool(send) == bool(http) and (not content or http), "unpaired HTTP edges")
+    if not send:
+        return
+    _require(request and request == send["request"] == http["request"] == send["header"]
+             and http["header"] in (None, request), "HTTP request/header mismatch")
+    start = send["start_perf_ns"]
+    _require(edges["request"]["mono_ns"] <= start <= send["mono_ns"] <= http["mono_ns"]
+             and 0 <= send["wall_ns"] - send["timestamp_ns"] <= _CLOCK_SLACK, "send clock")
+    # A non-2xx return can bypass end_perf_ns. The ack and the end of
+    # sending are independent when an error arrives during upload.
+    end = http["end_perf_ns"] if http["end_perf_ns"] is not None else http["mono_ns"]
+    for names in (("send_start", "headers", "sent"), ("ack", "first_chunk", "last_chunk")):
+        times = [http[k + "_perf_ns"] for k in names if http[k + "_perf_ns"] is not None]
+        chain = [send["mono_ns"], *times, end, http["mono_ns"]]
+        _require(chain == sorted(chain), "HTTP perf clock")
+    if content:
+        arrivals = content["arrivals_perf_ns"]
+        _require(content["partial"] == http["cancelled"] and content["seq"] > http["seq"]
+                 and (not arrivals or start <= arrivals[0] <= arrivals[-1] <= end), "content clock or partial flag")
+
+
+def _credit_result(edges, issue, worker, request, export):
+    q = edges.get("result_queued")
+    outcomes = [name for name in ("result_pushed", "result_failed") if name in edges]
+    _require(len(outcomes) == int(bool(q)) == int(edges["task_done"]["record_emitted"]), "result push or queue")
+    if not q:
+        _require(not export, "export without result")
+        return None, "no_record"
+    outcome, = outcomes
+    result = edges[outcome]
+    keys = ("request", "issued_ns", "turn", "origin_request", "origin_issued_ns", "origin_turn", "error")
+    _require(q["seq"] < result["seq"] and all(q.get(k) == result.get(k) for k in keys), "result push identity")
+    origin = q.get("origin_request"), q.get("origin_issued_ns"), q.get("origin_turn")
+    expected = (request, issue["issued_ns"], issue["turn"]) if request else (None, None, None)
+    _require(origin == expected and q["request"], "result origin identity")
+    if q["issued_ns"] is None:
+        _require(q["error"] and q["request"] != request and q["turn"] in (0, issue["turn"]),
+                 "invalid synthetic error")
+    else:
+        _require(q["request"] == request and q["issued_ns"] == issue["issued_ns"] and q["turn"] == issue["turn"],
+                 "result request identity")
+    if not export:
+        return q["request"], "push_failed" if outcome == "result_failed" else "pushed_unexported"
+    m = json.loads(export[0])
+    _require(outcome == "result_pushed" and m["x_request_id"] == q["request"] and m["worker_id"] == worker
+             and m["x_correlation_id"] == issue["corr"] and m["turn_index"] == q["turn"]
+             and m["conversation_id"] == issue["dataset"] and m.get("credit_issued_ns") == q["issued_ns"],
+             "export identity")
+    if q["issued_ns"] is not None:
+        _require(m["root_correlation_id"] == issue["root"] and m.get("parent_correlation_id") == issue["parent"]
+                 and m["agent_depth"] == issue["depth"], "export tree identity")
+        if "send" in edges and not m.get("was_cancelled"):
+            send, http = edges["send"], edges["http_end"]
+            _require(m["request_start_ns"] == send["timestamp_ns"], "export start clock")
+            end = send["start_perf_ns"] + m["request_end_ns"] - m["request_start_ns"]
+            _require(end <= (http["end_perf_ns"] or http["mono_ns"]), "export end clock")
+    return q["request"], "exported"
+
+
+def _credit_interval(p, stamp):
+    if stamp is None:
+        return None
+    if stamp >= p["end_mono_ns"]:
+        return "after_phase"
+    if stamp >= p.get("cancel_mono_ns", math.inf):
+        return "cancelling"
+    return "grace" if stamp >= p["stop_mono_ns"] else "sending"
+
+
+def _credit_attempt(db, p, key, records):
+    i, credit = key
+    edges = {}
+    for _, _, data in records:
+        r = json.loads(data)
+        name = r["event"]
+        if name == "spawn_child":
+            _require(db.execute("SELECT 1 FROM branches WHERE phase_index=? AND child=? AND parent=? LIMIT 1",
+                                (i, r["child"], r["corr"])).fetchone(), "spawn without branch")
+        else:
+            _require(name not in edges, f"duplicate {name}")
+            edges[name] = r
+        if name == "issue":
+            issue = r
+        else:
+            _require("issue" in edges, f"{name} without issue")
+        if "issued_ns" in r and not name.startswith("result_") and name != "cancel_receive":
+            _require(all(r[k] == issue[k] for k in ("issued_ns", "corr", "turn", "root", "dataset", "parent", "depth")),
+                     f"{name} credit identity")
+        if name.startswith("result_"):
+            _require(r["corr"] == issue["corr"], "result correlation")
+    required = {"issue", "assign", "dispatched", "drop", "task_done", "receive"}
+    _require(required <= edges.keys(), f"missing {sorted(required - edges.keys())}")
+    worker = edges["assign"]["worker"]
+    for name, r in edges.items():
+        _require(r.get("worker", worker) == worker and (name not in _WORKER or r["service"] == worker),
+                 f"{name} worker identity")
+    start = p["start_perf_ns"] + issue["issued_ns"] - p["start_ns"]
+    _require(p["start_perf_ns"] <= start <= issue["mono_ns"] <= edges["assign"]["mono_ns"]
+             <= edges["drop"]["drop_perf_ns"] <= edges["drop"]["mono_ns"]
+             and edges["assign"]["seq"] < edges["dispatched"]["seq"], "issue/route clock")
+    received, done = edges["receive"], edges["task_done"]
+    retry = "retry_return" in edges
+    _require(done["returned"] == ("return_sent" in edges) == (not retry), "return completion")
+    returning = edges["retry_return" if retry else "return"]
+    if retry:
+        _require(done["seq"] < returning["seq"], "retry before task completion")
+    else:
+        _require(returning["seq"] < edges["return_sent"]["seq"] < done["seq"], "return/task order")
+    _require(edges["drop"]["seq"] < done["seq"] and returning["record_emitted"] == done["record_emitted"],
+             "task completion mismatch")
+    _require(returning["mono_ns"] <= received["mono_ns"]
+             and all(returning[k] == received[k] for k in ("cancelled", "error", "first_token", "output_tokens")),
+             "return/receive mismatch")
+    dispositions = edges.keys() & {"counted", "late", "unregistered"}
+    _require(len(dispositions) == 1, "missing or ambiguous receive disposition")
+    disposition, = dispositions
+    _require(received["seq"] < edges[disposition]["seq"], "receive disposition order")
+    when = received["mono_ns"]
+    during = _credit_interval(p, when)
+    _require((disposition == "counted") == (during != "after_phase"), "receive outside phase")
+    first = received["first_token"]
+    _require(first == ("first_sent" in edges) == ("first_release" in edges), "missing first-token edge")
+    if first:
+        _require(edges["first_sent"]["ttft_ns"] == edges["first_release"]["ttft_ns"] >= 0
+                 and edges["send"]["seq"] < edges["first_sent"]["seq"] < edges["http_end"]["seq"],
+                 "first-token mismatch")
+    if disposition == "counted":
+        _require(edges["counted"]["prefill_released"] != first, "conflicting prefill release")
+    prefill = "first_release" if first else "counted" if disposition == "counted" else None
+    if edges.keys() & {"cancel_send", "cancel_sent", "cancel_receive"}:
+        cancel = edges["cancel_receive"]
+        _require(edges["cancel_send"]["mono_ns"] <= cancel["mono_ns"]
+                 and edges["cancel_send"]["seq"] < edges["cancel_sent"]["seq"]
+                 and (not cancel["found"] or edges["drop"]["seq"] < cancel["seq"] < done["seq"]), "cancel order")
+    request = edges.get("request", {}).get("request")
+    _require(request or received["cancelled"] or received["error"], "missing request")
+    if "request" in edges:
+        _require(request, "empty request ID")
+    if not received["cancelled"] and not received["error"]:
+        _require("send" in edges and done["record_emitted"], "completed without HTTP or result")
+    for name in ("request", "send", "http_end", "content", "first_sent", "result_queued"):
+        if name in edges:
+            _require(edges["drop"]["seq"] < edges[name]["seq"] < done["seq"], f"{name} outside task")
+    _credit_http(edges, request)
+    export = db.execute("SELECT metadata FROM exports WHERE phase_index=? AND credit=?", key).fetchone()
+    result_id, result = _credit_result(edges, issue, worker, request, export)
+    http, content = edges.get("http_end", {}), edges.get("content", {})
+    evidence = _credit_schedule(db, issue)
+    sent = edges.get("send", {}).get("start_perf_ns")
+    values = (i, credit, issue["issued_ns"], issue["root"], issue["corr"], issue["turn"], worker, request,
+              result_id, http.get("response_id"), http.get("response_header"), start, sent, when,
+              _credit_interval(p, start), _credit_interval(p, sent), during, disposition,
+              edges.get("cancel_receive", {}).get("found"), received["cancelled"], received["error"], prefill, result,
+              content.get("count"), content.get("partial"), json.dumps(evidence) if evidence else None)
+    db.execute("INSERT INTO attempts VALUES(" + ",".join("?" for _ in values) + ")", values)
+
+
+def credit_lifecycle(directory, path, output, log=None):
+    """Verify one v1 AgentX launch and build a new SQLite file. Return coverage by phase."""
+    import sqlite3
+    from contextlib import closing
+    from itertools import groupby
+    from pathlib import Path
+
+    path = Path(point_files(path)[0] if os.path.isdir(path) else path)
+    if log is None:
+        log = path.with_name("aiperf.log")
+        if not log.exists():
+            log = path.parent / "logs/aiperf.log"
+    output = Path(output)
+    output.touch(exist_ok=False)
+    try:
+        with closing(sqlite3.connect(output)) as db:
+            _credit_schema(db)
+            summary = _read_credit_events(db, Path(directory), Path(log))
+            summary["exports"] = _read_credit_exports(db, path)
+            rows = db.execute("SELECT phase_index,credit,data FROM events WHERE credit IS NOT NULL "
+                              "ORDER BY phase_index,credit,rowid")
+            for key, group in groupby(rows, key=lambda row: row[:2]):
+                try:
+                    _credit_attempt(db, summary["phases"][key[0]], key, group)
+                except (KeyError, ValueError, TypeError, sqlite3.IntegrityError) as e:
+                    raise ValueError(f"credit {key}: {e}") from e
+            _require(not db.execute("SELECT 1 FROM exports LEFT JOIN attempts USING(phase_index,credit) "
+                                    "WHERE attempts.credit IS NULL LIMIT 1").fetchone(), "export without issue")
+            _require(not db.execute("SELECT 1 FROM attempts a JOIN attempts b ON a.result_request=b.request "
+                                    "WHERE a.request IS NOT b.request LIMIT 1").fetchone(), "ambiguous request ID")
+            for i, p in enumerate(summary["phases"]):
+                for field in ("issued_during", "sent_during", "received_during", "disposition", "result",
+                              "prefill_release"):
+                    p[field] = dict(db.execute(f"SELECT coalesce({field},'unknown'),count(*) FROM attempts "
+                                               f"WHERE phase_index=? GROUP BY {field}", (i,)))
+                p["exports"], p["included"] = db.execute(
+                    "SELECT count(*),coalesce(sum(included),0) FROM exports WHERE phase_index=?", (i,)).fetchone()
+                p["cancelled"], p["errors"], p["unknown_content"], p["unknown_response_id"] = db.execute(
+                    "SELECT sum(cancelled),sum(error),sum(content_count IS NULL),sum(response_id IS NULL) "
+                    "FROM attempts WHERE phase_index=?", (i,)).fetchone()
+            db.commit()
+            return summary
+    except BaseException:
+        output.unlink()
+        raise
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("inputs", nargs="+", metavar="[LABEL=]PROFILE_EXPORT_JSONL")
@@ -1481,7 +2191,22 @@ def main(argv=None):
     ap.add_argument("--feedback-grace", type=float, default=30, help="seconds to drain after sending")
     ap.add_argument("--feedback-idle", type=float, default=300, help="idle limit per stream or family in seconds")
     ap.add_argument("--agentx-replay", metavar="WEKA_JSONL", help="offline installed AgentX scheduler on pairs of kept points (JSON stdout)")
+    ap.add_argument("--credit-events", metavar="DIR", help="verify AgentX v1 streams for one whole launch")
+    ap.add_argument("--credit-db", metavar="NEW_FILE", help="--credit-events SQLite output (required)")
+    ap.add_argument("--credit-log", metavar="FILE", help="--credit-events client log (default near the export)")
     a = ap.parse_args(argv)
+    if a.credit_events or a.credit_db or a.credit_log:
+        import sqlite3
+        if (not a.credit_events or not a.credit_db or len(a.inputs) != 1 or a.agentx_replay or a.window
+                or a.feedback or a.json or a.group or a.pair or a.effect or a.steer or a.throughput_split
+                or a.feedback_families or a.steer_fit or a.steer_price):
+            ap.error("--credit-events DIR --credit-db NEW_FILE needs one whole export or point")
+        try:
+            summary = credit_lifecycle(a.credit_events, a.inputs[0], a.credit_db, a.credit_log)
+        except (ValueError, KeyError, TypeError, OSError, sqlite3.Error) as e:
+            ap.error(f"credit observation: {e}")
+        print(json.dumps(summary, indent=2))
+        return
     if a.agentx_replay:
         if (len(a.inputs) % 2 or a.window or a.feedback or a.json or a.group or a.pair or a.effect or a.steer
                 or a.throughput_split or a.feedback_families):
