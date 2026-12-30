@@ -359,6 +359,16 @@ def test_route_i8_reference_sparse_refresh(petit_cpu):
     print("rank 0 refresh 0 [1, 175]", "BF16", float(bf16[1, 175]), "route-i8", float(expected[1, 175]))
 
 
+def write_records(tmp_path, records):
+    paths = []
+    for record in records:
+        name = record["phase"] if "phase" in record else record["args"]["out"]
+        path = tmp_path / name
+        path.write_text(json.dumps(record))
+        paths.append(str(path))
+    return paths
+
+
 def test_compare_exact_checks_all_ranks_separately_from_reference(tmp_path, capsys):
     key = "TOKENSPEED_PETIT_SHARE_INPUT"
     rank = {"shared_expert_check": {"input_sha256": "x", "routed_sha256": "y", "out_sha256": "z",
@@ -373,9 +383,7 @@ def test_compare_exact_checks_all_ranks_separately_from_reference(tmp_path, caps
     on = copy.deepcopy(off)
     on["args"]["out"] = "on"
     on["petit_switches"][key] = "1"
-    for record in (off, on):
-        (tmp_path / record["args"]["out"]).write_text(json.dumps(record))
-    assert petit_layer.main(["--compare-exact", str(tmp_path / "off"), str(tmp_path / "on")]) == 0
+    assert petit_layer.main(["--compare-exact", *write_records(tmp_path, (off, on))]) == 0
     assert "exact_io=True off_pass=False on_pass=False" in capsys.readouterr().out
     changed = copy.deepcopy(on)
     changed["args"]["reference"] = "route-i8"
@@ -470,8 +478,7 @@ def test_compare_exact_ready_cli(tmp_path, capsys, mode):
     off, on = ready_pair(mode)
     for record in (off, on):
         assert not petit_layer.record_rows(record)
-        (tmp_path / record["args"]["out"]).write_text(json.dumps(record))
-    pair = ["--compare-exact", str(tmp_path / "off"), str(tmp_path / "on")]
+    pair = ["--compare-exact", *write_records(tmp_path, (off, on))]
     assert petit_layer.main([*pair, "--switch", "TOKENSPEED_PETIT_READY_TILES"]) == 0
     assert "exact_io=True off_pass=True on_pass=True" in capsys.readouterr().out
     for extra in ([], ["--switch", "OTHER"], ["--switch", "TOKENSPEED_PETIT_SHARE_INPUT"]):
@@ -640,8 +647,7 @@ def test_compare_exact_fused_prompt_cli(tmp_path, capsys, check_only):
         rows = petit_layer.record_rows(record)
         assert len(rows) == (0 if check_only else 3)
         assert all("experiment=fused_prompt" in row["petit_switches"] for row in rows)
-        (tmp_path / record["args"]["out"]).write_text(json.dumps(record))
-    cmd = ["--compare-exact", str(tmp_path / "off"), str(tmp_path / "on")]
+    cmd = ["--compare-exact", *write_records(tmp_path, (off, on))]
     assert petit_layer.main([*cmd, "--switch", "TOKENSPEED_PETIT_FUSED_PROMPT"]) == 0
     out = capsys.readouterr().out
     assert "experiment=fused_prompt selection=off,on" in out
@@ -2678,11 +2684,7 @@ def common_record(monkeypatch, phase):
 
 
 def test_common_prompt_reader(monkeypatch, tmp_path, capsys):
-    paths = []
-    for phase in ("check", "timed", "diagnostic"):
-        path = tmp_path / (phase + ".json")
-        path.write_text(json.dumps(common_record(monkeypatch, phase)))
-        paths.append(str(path))
+    paths = write_records(tmp_path, (common_record(monkeypatch, phase) for phase in ("check", "timed", "diagnostic")))
     assert petit_layer.main(["--read-common", *paths]) == 0
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == "experiment=common_prompt exact_io=True phases=3 cases=48"
@@ -2773,11 +2775,38 @@ def test_joint_matrix():
     assert [v["moved"] for v in prompt] == [False] * 29 + [True] * 29
     for edge in (26933, 26934):
         assert {v["rows"].index(edge) for v in prompt if v["case"].startswith(f"edge{edge}")} == set(range(8))
+    assert j.ARMS == {"decode": ("off", "routed", "shared", "joint"),
+                      "prompt": ("unchanged", "prologue", "shared", "joint")}
     for kind in j.ARMS:
         order = list(j.schedule(kind, "timed", 0))
         reps = 4 if kind == "decode" else 3
         assert len(order) == reps * 8 and [entry[2] for entry in order[::8]] == list(j.ARMS[kind])[:reps]
         assert [entry[1] for entry in order[::8]] == (["post", "next"] * 2)[:reps]
+
+
+def test_nonzero_case_rotation():
+    import petit_joint as j
+    assert list(petit_layer.common_schedule("diagnostic", 1, 5)) == [
+        (0, "diagnostic", arm) for arm in ("common", "off", "local")]
+    assert list(j.schedule("decode", "timed", 3))[:8] == [
+        (0, end, arm) for end in ("next", "post") for arm in ("joint", "off", "routed", "shared")]
+    assert list(j.schedule("prompt", "diagnostic", 1, residual=True)) == [
+        (0, "diagnostic", "reader"), (0, "diagnostic", "off"), (1, "diagnostic", "off"),
+        (1, "diagnostic", "reader"), (2, "diagnostic", "reader"), (2, "diagnostic", "off")]
+
+
+def test_joint_reader_selection_limits():
+    import petit_joint as j
+    for kind, sizes in (("decode", [(426, False), (432, True), (433, False), (498, True), (504, False)]),
+                        ("prompt", [(26933, False), (26934, True), (32768, True), (32769, False)])):
+        for n, eligible in sizes:
+            case = dict(rows=[n] * 8, counts=[n] * 8, layers=[9])
+            assert (j.expected(kind, "joint", n, n)["mode"] == "joint") is eligible
+            assert j.residual_launch(kind, "reader", case, 0)["readers"] == ([9] if eligible else [])
+            if kind == "prompt":
+                assert petit_layer.expected_common_launch("local", n, case["counts"])["fused"] is eligible
+                case["counts"][7] += 1
+                assert j.residual_launch(kind, "reader", case, 0)["readers"] == []
 
 
 def test_joint_real_launches(petit_cpu, monkeypatch):
@@ -2903,6 +2932,28 @@ def test_joint_decode_rows(monkeypatch):
         routed[372, 0] = 0.
 
 
+def test_joint_snapshot_signed_zero(monkeypatch):
+    import torch
+    import petit_joint as j
+
+    ns = types.SimpleNamespace
+    zeros = torch.zeros((1, 2), dtype=torch.bfloat16)
+    route = ns(sends=torch.zeros(416), ids=zeros, weights=zeros)
+    layer = ns(i=9, route=route, moe=ns(experts=ns(slot_ids=zeros)))
+    run = ns(n=1, live=1, rank=0, arm="off", mode="off", route="ordinary",
+             mod=ns(_joint_received=lambda *_: ()), progress=ns(wire=zeros[:, None], raw=None, layout=None, slot=0))
+    monkeypatch.setattr(torch.distributed, "all_reduce", lambda _: None)
+    monkeypatch.setattr(j, "check_rows", lambda *_: None)
+    monkeypatch.setattr(j, "ordered_sum", lambda *_: zeros)
+    for name, routed, added in (("ordered sum", -zeros, zeros), ("BF16 add", zeros, -zeros)):
+        args = (run, layer, dict(routed=routed, down=zeros), zeros, zeros, added, zeros, zeros)
+        run.residual = False
+        j.details(*args)
+        run.residual = True
+        with pytest.raises(ValueError, match=f"{name} bytes rank=0 .*actual=128 expected=0"):
+            j.details(*args)
+
+
 def test_joint_decode_checkpoint_routes(petit_cpu):
     import torch
     import petit_joint as j
@@ -2971,9 +3022,14 @@ def joint_records(monkeypatch, *, residual=False):
             arms[arm] = dict(eager=spec, capture=copy.deepcopy(spec), exact=True, replay=True, progress=True)
         checks.append(dict(rank=rank, sha256=hashes, sends=[sends], arms=arms))
     records = []
-    for phase in j.PHASES:
+    # Fixed first-case orders keep the reader fixture independent of the scheduler.
+    orders = (("off reader", "reader off", "off reader") if residual else
+              ("unchanged prologue shared joint", "prologue shared joint unchanged", "shared joint unchanged prologue"))
+    first = "boundary" if residual else "post"
+    for phase, ends in (("check", ()), ("timed", (first, "next")), ("diagnostic", ("diagnostic",))):
         blocks = []
-        for rep, end, arm in j.schedule("prompt", phase, 0, residual=residual):
+        for rep, end, arm in ((i, e, a) for i, order in enumerate(orders)
+                              for e in (ends[::-1] if i == 1 else ends) for a in order.split()):
             per_rank = []
             for rank, row in enumerate(checks):
                 if phase == "diagnostic":
@@ -3000,11 +3056,7 @@ def joint_records(monkeypatch, *, residual=False):
 def test_joint_reader(monkeypatch, tmp_path, capsys):
     import petit_joint as j
     records = joint_records(monkeypatch)
-    files = []
-    for record in records:
-        path = tmp_path / record["phase"]
-        path.write_text(json.dumps(record))
-        files.append(str(path))
+    files = write_records(tmp_path, records)
     assert petit_layer.main(["--read-joint", *files]) == 0
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert len(rows) == 1 + 8 + 12
@@ -3013,6 +3065,22 @@ def test_joint_reader(monkeypatch, tmp_path, capsys):
     for paths in ([], files[1:], files[::-1], [*files, files[-1]]):
         with pytest.raises(ValueError):
             j.read(petit_layer, paths)
+
+
+def test_joint_reader_resolution(monkeypatch, tmp_path, capsys):
+    check, timed, _ = joint_records(monkeypatch)
+    for block in timed["results"][0]["blocks"]:
+        if block["arm"] == "joint":
+            ms = 4.0 if block["end"] == "post" else [4., 5., 7.][block["rep"]]
+            block["per_rank"] = [[ms] * 50 for _ in range(8)]
+    assert petit_layer.main(["--read-joint", *write_records(tmp_path, [check, timed])]) == 0
+    results = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    post, nxt = [r for r in results if r.get("arm") == "joint"]
+    assert post["vs_control"] == dict(ratio=0.5, lo=0.5, hi=0.5, verdict="lower")
+    assert post["twice_relative_sd"] == 0 and post["resolved"] is True
+    assert nxt["vs_control"] == dict(ratio=5 / 8, lo=4 / 8, hi=7 / 8, verdict="lower")
+    assert nxt["twice_relative_sd"] == pytest.approx(21**0.5 / 8)
+    assert nxt["resolved"] is False
 
 
 def test_joint_reader_refuses(monkeypatch):
@@ -3221,11 +3289,7 @@ def test_residual_cli_and_reader(monkeypatch, tmp_path, capsys):
                 with pytest.raises(SystemExit):
                     j.parse([*cmd, "--phase", phase, *bad])
     records = joint_records(monkeypatch, residual=True)
-    files = []
-    for record in records:
-        path = tmp_path / record["phase"]
-        path.write_text(json.dumps(record))
-        files.append(str(path))
+    files = write_records(tmp_path, records)
     assert petit_layer.main(["--read-residual", *files]) == 0
     rows = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert rows[0]["experiment"] == "EXPERIMENT residual"

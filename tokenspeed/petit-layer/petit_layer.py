@@ -76,17 +76,17 @@ import textwrap
 import time
 import types
 from contextlib import ExitStack, contextmanager
+from functools import cache
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parents[1] / "profiling"))
 import dist_timing  # noqa: E402
 import petit_hops  # noqa: E402
+import petit_joint  # noqa: E402
 
 TEST_REL = "tokenspeed-kernel/test/amd/gfx950/ops/moe/test_gluon_petit_distributed.py"
-# Petit's per-rank token capacity: MegaMoeConfig.max_tokens_per_rank = 1024
-# (tokenspeed-kernel/python/tokenspeed_kernel/thirdparty/gluon_petit/petit_kernel/__init__.py:251,
-# enforced at :375 "invalid MegaMoE token capacity" and :420 "invalid MegaMoE token count").
+# Default CLI limit. At this value apply_capacity leaves the test's workspace plan unchanged.
 PETIT_MAX_TOKENS_PER_RANK = 1024
 GEOMETRIES = ("cta56", "cta64", "cta128", "cta192")
 # Stage-1 tile -> the (m64, w8) arguments of MegaMoESolutionAdapter.Kernels.
@@ -1842,6 +1842,7 @@ def rank_loads(share, phys2log, slots_per_rank: int, routes_total: float):
     return routes, hot
 
 
+@cache
 def _range_compare():
     """numerics/range_compare.py (the owner of fits), loaded by path."""
     spec = importlib.util.spec_from_file_location("range_compare", HERE.parent.parent / "numerics" / "range_compare.py")
@@ -2816,19 +2817,11 @@ def common_settings(args, switches):
 
 
 def common_schedule(phase, reps, index):
-    if phase == "check":
-        return
-    for rep in range(reps):
-        offset = (index + rep) % 3
-        order = COMMON_ARMS[offset:] + COMMON_ARMS[:offset]
-        endpoints = COMMON_ENDPOINTS if (index + rep) % 2 == 0 else COMMON_ENDPOINTS[::-1]
-        for endpoint in (("diagnostic",) if phase == "diagnostic" else endpoints):
-            for arm in order:
-                yield rep, endpoint, arm
+    yield from petit_joint.rotation(phase, reps, index, COMMON_ARMS, COMMON_ENDPOINTS)
 
 
 def expected_common_launch(arm, rows, counts):
-    eligible = 26934 <= rows <= 32768
+    eligible = petit_joint.eligible_rows("prompt", rows)
     fused = eligible and (arm == "local" or arm == "common" and min(counts) >= 26934)
     decode = 0 < rows <= 1024
     kernels = (["Stage12Combine"] if fused else ["Stage12", "Combine"] if decode
@@ -2923,11 +2916,27 @@ def common_load(per_rank, rows):
                 tiles128=[sum((x + 127) // 128 for x in group) for group in by_rank])
 
 
+def exact_digests(hashes, fields):
+    return set(hashes) == set(fields) and all(re.fullmatch("[0-9a-f]{64}", h) for h in hashes.values())
+
+
+def valid_times(samples, iters):
+    return len(samples) == iters and all(type(x) in (int, float) and math.isfinite(x) and x > 0 for x in samples)
+
+
+def compare_repetitions(a, b):
+    """Compare lists of per-repetition medians using the toolkit's range verdict."""
+    def summary(values):
+        return statistics.median(values), min(values), max(values)
+
+    return _range_compare().compare(summary(a), summary(b))
+
+
 def common_rank_check(v, rank, rows, counts):
     if v["rank"] != rank or v["reference"] is not True or v["one_stream"] is not True:
         raise ValueError(f"rank {rank}: unsuccessful independent check")
     keys = {"input", "wire", "routed", "add", "consumer", "logical"}
-    if set(v["sha256"]) != keys or any(not re.fullmatch("[0-9a-f]{64}", h) for h in v["sha256"].values()):
+    if not exact_digests(v["sha256"], keys):
         raise ValueError(f"rank {rank}: incomplete exact outputs")
     for arm in COMMON_ARMS:
         check = v["arms"][arm]
@@ -3011,8 +3020,7 @@ def check_common_record(record, phase, baseline=None):
                 for rank, diag in enumerate(samples):
                     common_diagnostic_check(diag, checks[rank]["arms"][arm]["eager"], rows[rank])
             else:
-                if any(len(s) != args["iters"] or any(type(x) not in (int, float) or not math.isfinite(x)
-                                                      or x <= 0 for x in s) for s in samples):
+                if any(not valid_times(s, args["iters"]) for s in samples):
                     raise ValueError(f"{name}: invalid timing")
                 reduced = dist_timing.reduce_repetition(samples)
                 summary.append(dict(experiment="common_prompt", plan=plan, case=name, endpoint=endpoint,
@@ -3026,7 +3034,7 @@ def read_common(paths):
         raise ValueError("use --read-common CHECK.json [TIMED.json [DIAGNOSTIC.json]]")
     check = None
     summaries = []
-    for path, phase in zip(paths, ("check", "timed", "diagnostic")):
+    for path, phase in zip(paths, petit_joint.PHASES):
         record = json.loads(Path(path).read_text())
         summaries.extend(check_common_record(record, phase, check))
         if check is None:
@@ -3042,18 +3050,16 @@ def read_common(paths):
                 print(json.dumps(dict(experiment="common_prompt", case=result["case"], plan=result["plan"], **block),
                                  allow_nan=False))
     if summaries:
-        compare = _range_compare().compare
         for result in check["results"]:
             for endpoint in COMMON_ENDPOINTS:
                 key = dict(plan=result["plan"], case=result["case"], endpoint=endpoint)
                 values = {}
                 for arm in COMMON_ARMS:
-                    ms = [s["max_over_ranks_median_ms"] for s in summaries if s["arm"] == arm
-                          and all(s[k] == v for k, v in key.items())]
-                    values[arm] = (statistics.median(ms), min(ms), max(ms))
+                    values[arm] = [s["max_over_ranks_median_ms"] for s in summaries
+                                   if s["arm"] == arm and all(s[k] == v for k, v in key.items())]
                 for a, b in (("common", "local"), ("common", "off"), ("local", "off")):
                     print(json.dumps(dict(experiment="common_prompt", **key, comparison=f"{a}/{b}",
-                                          **compare(values[a], values[b]))))
+                                          **compare_repetitions(values[a], values[b]))))
 
 
 def common_closures(source):
@@ -3323,7 +3329,6 @@ def main(argv=None) -> int:
     argv = sys.argv[1:] if argv is None else argv
     if (any(a.split("=", 1)[0] in ("--joint", "--residual") for a in argv)
             or (argv and argv[0] in ("--read-joint", "--read-residual", "--joint-export"))):
-        import petit_joint
         return petit_joint.main(sys.modules[__name__], argv)
     if argv and argv[0] == "--read-common":
         try:
