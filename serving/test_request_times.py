@@ -463,3 +463,17 @@ def test_feedback_unique_warm_trees():
     check = request_times.warm_tree_check(a, b)
     assert check["equal"] == check["different"] == check["equal_multistream"] == check["last_stream_changed"] == 1
     assert check["example"]["a"][1]["end_s"] == 2e-9
+
+
+def test_feedback_tree_idle_uses_only_activity_before_the_first_jump():
+    def row(session, turn, start, end, root="a"):
+        return dict(root=root, sess=session, turn=turn, start=start*10**9, end=end*10**9,
+                    credit=start*10**9 - 1, source=(session, turn))
+    turns = {("s", 0): (1, 2, 10), ("s", 1): (20, 0, 10)}
+    rows = [row("s", 0, 0, 1), row("s", 1, 8, 10), row("other", 0, 2, 12, root="b"),
+            row("peer", 0, 3, 5), row("late", 0, 8, 11)]
+    check = request_times.tree_idle_check(rows, turns, 3)
+    assert check["later_s"] == 4 and check["tree_later_s"] == 0
+    assert check["example"]["peer_end"] == 5*10**9
+    rows[3]["start"] = 4*10**9  # Already eligible for the first timer advance.
+    assert request_times.tree_idle_check(rows, turns, 3)["shifted"] == 0
