@@ -584,3 +584,391 @@ def test_agentx_missing_draw_across_wrap():
     assert check["aligned"] and check["observed"] == 2
     assert check["gaps"] == [dict(key=("a", 0), lengths=(30, 7), before=draws[1], after=draws[2])]
     assert not request_times._agentx_draws(draws, list("abcd"), 1, 1, {})["aligned"]
+
+
+def _credit_fixture(tmp_path, cancel="partial"):
+    """One launch. The same worker gets credit zero in both phases."""
+    w, tm = "worker_1234abcd", "timing_manager"
+    streams = {"controller": [], tm: [], w: []}
+    pids = {"controller": 1, tm: 2, w: 3}
+    base = 1_700_000_000_000_000_000
+    now = 100000
+    phase = dict(phase=None, phase_index=None)
+    exports = []
+
+    def emit(service, name, **fields):
+        nonlocal now
+        now += 100
+        stream = streams[service]
+        r = dict(v=1, service=service, pid=pids[service], seq=len(stream) + 1, event=name,
+                 mono_ns=now, wall_ns=base + now, anchor_end_ns=now + 1, phase=None, phase_index=None)
+        if service == tm:
+            r.update(phase)
+        r.update(fields)
+        stream.append(r)
+        return r
+
+    for service in streams:
+        if service != "controller":
+            emit("controller", "spawn", child=service, child_pid=pids[service])
+        emit(service, "start", perf_ns=now + 90, ppid=1)
+    emit(tm, "worker_ready", worker=w)
+
+    def issue(n, turn, deferred=False):
+        if not deferred:
+            emit(tm, "submit", **turn)
+        emit(tm, "ready", **turn, stopped=False)
+        if turn["turn"] == 0 and not turn["depth"]:
+            emit(tm, "session_slot", **turn, acquired=True)
+        emit(tm, "prefill_wait", **turn)
+        emit(tm, "prefill_slot", **turn, acquired=True)
+        if phase["phase_index"] and turn["turn"] == 0 and not turn["depth"]:
+            emit(tm, "tree_open", root=turn["root"], root_pending=True, children=0)
+        c = dict(**turn, **phase, credit=n, issued_ns=base + now + 50)
+        emit(tm, "issue", **c, turns=4, max_override=None, target=True)
+        emit(tm, "assign", **c, worker=w)
+        emit(tm, "dispatched", **c, worker=w)
+        emit(w, "drop", **c, worker=w, drop_perf_ns=now + 85)
+        return c
+
+    def stop():
+        emit(tm, "sending_stop", stop_ns=base + now + 90, timeout=True)
+        emit(tm, "cancel_send", worker=w, credits=[3])
+        emit(tm, "cancel_sent", worker=w, credits=[3])
+
+    def cancel_task(c):
+        emit(w, "cancel_receive", **phase, worker=w, credit=3, issued_ns=c["issued_ns"], found=True)
+
+    def http(c, rid, partial=False):
+        emit(w, "request", **c, request=rid, worker=w)
+        t = now + 90
+        emit(w, "send", **c, request=rid, header=rid, start_perf_ns=t, timestamp_ns=base + t)
+        if rid == "one":
+            emit(w, "first_sent", **c, ttft_ns=55)
+            emit(tm, "first_release", credit=0, ttft_ns=55)
+        if partial:
+            stop()
+            cancel_task(c)
+        emit(w, "http_end", **c, request=rid, header=rid, status=200, error=partial, cancelled=partial,
+             end_perf_ns=now + 85, headers_perf_ns=t + 25, send_start_perf_ns=t + 20, sent_perf_ns=t + 30,
+             ack_perf_ns=t + 40, first_chunk_perf_ns=t + 50, last_chunk_perf_ns=t + 60, chunks=2, messages=4,
+             response_id="chat-" + rid, response_header=None)
+        emit(w, "content", **c, count=3, partial=partial, first_perf_ns=t + 55, delta_ns=[0, 8])
+        return base + t
+
+    def result(c, rid, start, outcome="result_pushed", synthetic=False, export=True):
+        info = {k: c[k] for k in ("phase", "phase_index", "credit", "issued_ns", "turn", "corr")}
+        info.update(origin_request=rid, origin_issued_ns=c["issued_ns"], origin_turn=c["turn"],
+                    request=rid, error=synthetic)
+        if synthetic:
+            info.update(request="secondary", turn=0, issued_ns=None)
+        emit(w, "result_queued", **info)
+        emit(w, outcome, **info)
+        if export:
+            metadata = dict(phase_index=c["phase_index"], benchmark_phase=c["phase"], session_num=c["credit"],
+                            x_correlation_id=c["corr"], worker_id=w, turn_index=info["turn"],
+                            x_request_id=info["request"], conversation_id=c["dataset"], was_cancelled=False,
+                            request_start_ns=start, request_end_ns=start + 63, credit_issued_ns=info["issued_ns"],
+                            agent_depth=c["depth"], parent_correlation_id=c["parent"])
+            if not synthetic:
+                metadata.update(root_correlation_id=c["root"])
+            exports.append(dict(metadata=metadata, error={"code": 500} if synthetic else None, metrics={}))
+
+    def finish(c, cancelled=False, error=False, retry=False, first=False, late=False):
+        fields = dict(**c, worker=w, cancelled=cancelled, error=error, first_token=first,
+                      output_tokens=None if error or cancelled else 7)
+        if not retry:
+            emit(w, "return", **fields, record_emitted=not cancelled)
+            emit(w, "return_sent", **c)
+        emit(w, "task_done", **c, returned=not retry, task_cancelled=retry, record_emitted=not cancelled)
+        if retry:
+            emit(w, "retry_return", **fields, record_emitted=False)
+        emit(tm, "receive", **fields)
+        if late:
+            emit(tm, "late", **c)
+        else:
+            emit(tm, "counted", **c, prefill_released=not first)
+
+    def start_phase(i):
+        phase.update(phase=("warmup", "profiling")[i], phase_index=i)
+        emit(tm, "setup", phase_id=str(i))
+        emit(tm, "workers_ready")
+        emit(tm, "phase_start", start_ns=base + now + 90, start_perf_ns=now + 90)
+
+    root = dict(root="a", dataset="A", corr="a", parent=None, turn=0, depth=0)
+    start_phase(0)
+    emit(tm, "primer", **root, lane=5)
+    warm = issue(0, root)
+    result(warm, "warm", http(warm, "warm"))
+    emit(tm, "sending_stop", stop_ns=base + now + 90, timeout=False)
+    finish(warm)
+    emit(tm, "phase_end", end_ns=base + now + 90, grace=False)
+    state = dict(corr="a", root="a", lane=5, dataset="A", parent=None, turn=0, blocked=False, offset_ms=0)
+    emit(tm, "handoff", **state)
+    start_phase(1)
+    emit(tm, "resume", **state)
+    c = issue(0, root)
+    start = http(c, "one")
+    result(c, "one", start)
+    emit(tm, "spawn_child", **c, child="b", child_dataset="B", branch="fork", mode="fork",
+         offset_ms=10, overlap=True)
+    emit(tm, "branch", child="b", parent="a", turn=1, prerequisite="dep")
+    child = dict(root="a", dataset="B", corr="b", parent="a", turn=0, depth=1)
+    timer = dict(timer=41, handle=9, action="dispatch", corr="b", turn=0, loop_s=0.1, when_s=0.2)
+    emit(tm, "arm", **timer, group="a")
+    emit(tm, "shift_all", **timer, replacement=10, shift_s=0.1, target_s=0.1)
+    timer.update(handle=10, when_s=None)
+    emit(tm, "fire", **timer)
+    emit(tm, "submit", **child)
+    emit(tm, "frontier", **child, paused=False, predecessors=[["A", 0, False]])
+    emit(tm, "deferred", **child)
+    finish(c, first=True)
+    emit(tm, "predecessor_done", **c)
+    emit(tm, "released", **child, by=0, by_issued_ns=c["issued_ns"])
+    b = issue(1, child, deferred=True)
+    result(b, "child", http(b, "child"), "result_failed", export=False)
+    finish(b)
+    join = dict(corr="a", turn=1, blocked=True, deadline_elapsed=True, requirements=[["dep", 1, 1, True]])
+    emit(tm, "satisfied", **join, child="b", prerequisite="dep")
+    emit(tm, "join_release", **join)
+    parent = issue(2, dict(root, turn=1))
+    emit(w, "request", **parent, request="original", worker=w)
+    result(parent, "original", base + now, synthetic=True)
+    finish(parent, error=True)
+    emit(tm, "root_done", root="a", children=0)
+    emit(tm, "tree_release", root="a", teardown=False)
+    emit(tm, "lane_release", root="a", lane=5)
+    emit(tm, "recycle_attempt", lane=5)
+    fresh = dict(root, root="new", corr="new")
+    emit(tm, "recycle", **fresh, lane=5)
+    last = issue(3, fresh)
+    if cancel == "partial":
+        http(last, "partial", partial=True)
+    elif cancel == "retry":
+        stop()
+        cancel_task(last)
+        finish(last, cancelled=True, retry=True)
+    else:
+        result(last, "race", http(last, "race"), export=False)
+        stop()
+        finish(last)
+        emit(w, "cancel_receive", worker=w, credit=3, found=False)
+    emit(tm, "tree_release", root="new", teardown=True)
+    emit(tm, "phase_end", end_ns=base + now + 90, grace=True)
+    if cancel == "partial":
+        finish(last, cancelled=True, late=True)
+    emit(tm, "worker_shutdown", worker=w)
+    for service, stream in streams.items():
+        emit(service, "shutdown", dropped=0)
+        emit(service, "end", previous=len(stream), dropped=0, perf_ns=now + 90)
+    paths = tmp_path / "credit-events"
+    paths.mkdir()
+    marks = {r["event"]: r for r in streams[tm] if r["phase_index"] == 1}
+    (tmp_path / "aiperf.log").write_text(
+        f"Worker registered: {w} (total=1, virtual_credits=0)\n"
+        "Sent cancellation requests for 1 in-flight credits across 1 workers\n"
+        f"PhaseRecordsStats(phase=CreditPhase.PROFILING, phase_index=1, start_ns={marks['phase_start']['start_ns']}, "
+        f"sent_end_ns={marks['sending_stop']['stop_ns']}, requests_end_ns={marks['phase_end']['end_ns']})\n")
+    return streams, exports
+
+
+def _write_credit_fixture(tmp_path, streams, exports):
+    directory = tmp_path / "credit-events"
+    path = tmp_path / "profile_export.jsonl"
+    for service, stream in streams.items():
+        (directory / (service + ".jsonl")).write_text("".join(json.dumps(r) + "\n" for r in stream))
+    path.write_text("".join(json.dumps(r) + "\n" for r in reversed(exports)))
+    return directory, path, tmp_path / "attempts.db"
+
+
+def test_credit_events_lifecycle(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    streams, exports = _credit_fixture(tmp_path)
+    directory, path, db = _write_credit_fixture(tmp_path, streams, exports)
+    run = subprocess.run(TOOL + ["--credit-events", directory, "--credit-db", db, path], capture_output=True)
+    assert run.returncode == 0, run.stderr
+    summary = json.loads(run.stdout)
+    assert summary["workers"] == summary["logged_registrations"] == 1
+    assert summary["exports"] == 3
+    warm, profile = summary["phases"]
+    assert warm["issued"] == 1 and profile["issued"] == 4
+    assert warm["received_during"] == {"grace": 1}
+    assert warm["included"] == 0 and profile["included"] == 1
+    assert profile["received_during"] == {"sending": 3, "after_phase": 1}
+    assert profile["result"] == {"exported": 2, "push_failed": 1, "no_record": 1}
+    with closing(sqlite3.connect(db)) as con:
+        assert con.execute("SELECT request,result_request,export_line,included,content_count,partial,prefill_release "
+                           "FROM lifecycle ORDER BY phase_index,credit").fetchall() == [
+            ("warm", "warm", 3, 0, 3, 0, "counted"), ("one", "one", 2, 1, 3, 0, "first_release"),
+            ("child", "child", None, None, 3, 0, "counted"), ("original", "secondary", 1, 0, None, None, "counted"),
+            ("partial", None, None, None, 3, 1, None)]
+        assert con.execute("SELECT lane,reused_from,tree_release,response_id,disposition FROM lifecycle "
+                           "WHERE credit=3").fetchone() == (5, "a", "teardown", "chat-partial", "late")
+        data, = con.execute("SELECT data FROM events WHERE credit=3 AND event='content'").fetchone()
+        times = json.loads(data)["arrivals_perf_ns"]
+        assert times == [times[0], times[0], times[0] + 8]
+        arm, = con.execute("SELECT seq FROM events WHERE event='arm'").fetchone()
+        assert con.execute("SELECT arm_seq FROM events WHERE arm_seq IS NOT NULL").fetchall() == [(arm,)] * 3
+        evidence = [json.loads(row[0]) for row in con.execute(
+            "SELECT release_evidence FROM attempts WHERE credit IN (1,2) ORDER BY credit")]
+        assert [[item[0] for item in row] for row in evidence] == [["fire", "released"], ["satisfied", "join_release"]]
+        assert evidence[1][-1][2] == "satisfied"
+        assert con.execute("SELECT corr FROM handoffs WHERE resume_seq > handoff_seq").fetchall() == [("a",)]
+
+
+def test_credit_events_cancellation_outcomes(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    for mode, expected in [
+        ("retry", (None, 1, 1, "no_record", None, None)),
+        ("race", ("race", 0, 0, "pushed_unexported", None, 3)),
+    ]:
+        root = tmp_path / mode
+        root.mkdir()
+        args = _write_credit_fixture(root, *_credit_fixture(root, mode))
+        summary = request_times.credit_lifecycle(*args)
+        assert summary["phases"][1]["received_during"]["cancelling"] == 1
+        with closing(sqlite3.connect(args[2])) as db:
+            assert db.execute("SELECT request,cancel_found,cancelled,result,export_line,content_count "
+                              "FROM lifecycle WHERE credit=3").fetchone() == expected
+
+
+def test_credit_events_cancellation_snapshot():
+    routing = request_times._CreditRouting({"first", "second"})
+    for c, w in enumerate(("first", "second")):
+        routing.register(dict(worker=w, event="worker_ready"))
+        routing.route(dict(phase_index=1, credit=c, worker=w, event="assign", issued_ns=100 + c))
+    for name in ("cancel_send", "cancel_sent"):
+        routing.cancel_batch(dict(event=name, phase_index=1, worker="first", credits=[0]))
+    routing.route(dict(phase_index=1, credit=1, worker="second", event="receive", issued_ns=101))
+    routing.cancel_batch(dict(event="cancel_send", phase_index=1, worker="second", credits=[1]))
+    assert routing.cancel_receive(dict(service="second", worker="second", credit=1, found=False,
+                                       phase_index=None)) == 1
+
+
+def _remove_observation(stream, name):
+    stream.remove(next(r for r in stream if r["event"] == name))
+    for n, row in enumerate(stream, 1):
+        row["seq"] = n
+    stream[-1]["previous"] = len(stream) - 1
+
+
+def test_credit_events_unknown_is_not_zero(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    streams, exports = _credit_fixture(tmp_path)
+    worker = streams["worker_1234abcd"]
+    _remove_observation(worker, "content")
+    first = next(r for r in worker if r["event"] == "http_end")
+    first.update(response_id=None, header=None)
+    next(r for r in worker if r["event"] == "content").update(count=0, delta_ns=[], first_perf_ns=None)
+    args = _write_credit_fixture(tmp_path, streams, exports)
+    summary = request_times.credit_lifecycle(*args)
+    assert summary["phases"][0]["unknown_content"] == 1
+    assert summary["phases"][0]["unknown_response_id"] == 1
+    with closing(sqlite3.connect(args[2])) as db:
+        assert db.execute("SELECT content_count FROM attempts WHERE credit=0 ORDER BY phase_index").fetchall() == [
+            (None,), (0,)]
+
+
+def test_credit_events_reject_loss_and_conflicts(tmp_path):
+    import pytest
+    import sqlite3
+
+    cases = [
+        ("spawn", {"child_pid": 20}, "roster"),
+        ("end", {"previous": 900}, "footer"),
+        ("shutdown", {"dropped": 1}, "dropped"),
+        ("shutdown", {"event": "kill_request"}, "observation loss"),
+        ("shutdown", {"event": "lost"}, "observation loss"),
+        ("start", {"perf_ns": 123456789}, "perf clock"),
+        ("phase_start", {"anchor_end_ns": 0}, "monotonic anchor"),
+        ("assign", {"wall_ns": 1234}, "wall clock"),
+        ("assign", {"seq": 90}, "identity/sequence"),
+        ("assign", {"worker": "worker_99999999"}, "unregistered"),
+        ("assign", {"phase_index": 1}, "phase identity"),
+        ("dispatched", {"issued_ns": 99}, "credit identity"),
+        ("drop", {"corr": "wrong"}, "credit identity"),
+        ("drop", {"worker": "worker_99999999"}, "worker identity"),
+        ("send", {"header": "different"}, "header mismatch"),
+        ("http_end", {"first_chunk_perf_ns": 1}, "HTTP perf clock"),
+        ("content", {"delta_ns": [0]}, "content deltas"),
+        ("content", {"delta_ns": [0, -1]}, "content deltas"),
+        ("result_queued", {"origin_turn": 44}, "result push identity"),
+        ("first_release", {"credit": 99}, "unique live assignment"),
+        ("cancel_send", {"credits": [3, 3]}, "duplicate cancellation"),
+        ("cancel_receive", {"issued_ns": 1}, "wrong cancelled task"),
+        ("fire", {"handle": 9}, "timer handle"),
+        ("released", {"by_issued_ns": 1}, "predecessor release"),
+        ("resume", {"offset_ms": 1}, "unmatched warmup"),
+        ("join_release", {"requirements": [["dep", 1, 0, True]]}, "requirements"),
+        ("satisfied", {"child": "not-b"}, "branch edge"),
+        ("recycle", {"lane": 6}, "lane release"),
+        ("receive", {"cancelled": True}, "return/receive"),
+        ("counted", {"prefill_released": False}, "prefill release"),
+    ]
+    for index, (event, changes, message) in enumerate(cases):
+        root = tmp_path / str(index)
+        root.mkdir()
+        streams, exports = _credit_fixture(root)
+        next(r for stream in streams.values() for r in stream if r["event"] == event).update(changes)
+        args = _write_credit_fixture(root, streams, exports)
+        with pytest.raises(ValueError, match=message):
+            request_times.credit_lifecycle(*args)
+        assert not args[2].exists()
+
+    for case in ("partial", "footer", "roster", "duplicate", "log", "export", "double_export", "missing",
+                 "repeated", "origin", "lost_timer", "missing_branch"):
+        root = tmp_path / case
+        root.mkdir()
+        streams, exports = _credit_fixture(root)
+        worker = streams["worker_1234abcd"]
+        if case == "footer":
+            worker.pop()
+        elif case == "roster":
+            streams.pop("worker_1234abcd")
+        elif case == "missing":
+            _remove_observation(worker, "drop")
+        elif case == "lost_timer":
+            _remove_observation(streams["timing_manager"], "fire")
+        elif case == "missing_branch":
+            _remove_observation(streams["timing_manager"], "branch")
+        elif case == "repeated":
+            next(r for r in worker if r["event"] == "content")["event"] = "return_sent"
+        elif case == "export":
+            exports[1]["metadata"]["worker_id"] = "wrong"
+        elif case == "double_export":
+            exports.append(exports[1])
+        elif case == "origin":
+            for r in worker:
+                if r.get("request") == "secondary":
+                    r["origin_issued_ns"] = 123
+        elif case == "log":
+            (root / "aiperf.log").write_text("")
+        args = _write_credit_fixture(root, streams, exports)
+        service = args[0] / "timing_manager.jsonl"
+        if case == "partial":
+            service.write_bytes(service.read_bytes()[:-1])
+        elif case == "duplicate":
+            (args[0] / "second.jsonl").write_bytes(service.read_bytes())
+        with pytest.raises((ValueError, sqlite3.IntegrityError)):
+            request_times.credit_lifecycle(*args)
+        assert not args[2].exists()
+
+
+def test_credit_events_timer_identity_with_reuse():
+    # The coroutine address is reusable as soon as its old timer has closed.
+    live = {}
+    timer = dict(phase_index=0, timer=1, action="issue_credit", handle=2, loop_s=4, when_s=12, corr="a", turn=3)
+    assert request_times._credit_timer(live, dict(timer, event="arm", seq=10)) == 10
+    shift = dict(timer, event="shift_group", seq=11, replacement=5, target_s=6, shift_s=6)
+    assert request_times._credit_timer(live, shift) == 10
+    assert request_times._credit_timer(live, dict(timer, event="timer_cancel", seq=12, handle=5, when_s=6)) == 10
+    assert not live
+    assert request_times._credit_timer(live, dict(timer, event="arm", seq=13)) == 13
+    assert request_times._credit_timer(live, dict(timer, event="fire", seq=14, loop_s=12)) == 13
+    assert not live
