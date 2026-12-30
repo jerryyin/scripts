@@ -283,3 +283,7 @@ and `git -C "$INSTR" diff > instrumentation.diff`.
 Check first that timing events survive graph capture on your stack (`profiling/graph_event_smoke.py`),
 then measure with as few timed layers as possible (`STRIDE`): every timed layer adds its markers'
 cost to the step, so compare the instrumented step with the clean one (`overhead`) before using it.
+
+### Comparing DEP8 captures with untraced hours
+
+Give `kernel_components.py` a `--capture-work POINT TRACE_JSON STEPS PARTS --controls H1 H2` pair for TokenSpeed followed by one for vLLM. Reduce each with all step types, `--step-records-pids` and `--clock-offset`. The dispatch join requires consecutive rounds and one dispatch of overlap, the timer join indexed streams. The width is six. Support rows give cells shared by the stated samples and rounds, generation requests, prompt tokens and logged milliseconds per sample. Means weight each shared cell equally and each round equally inside it. The pair is the two captures, all adds the two hours per engine (a,b TokenSpeed and c,d vLLM), and the one-engine checks include the same run outside capture (t or v, one second guard). Parts show raw and overlap-shared milliseconds. The peer split estimates waiting within collective symbols. Neither it nor the logged durations identify isolated kernel costs.
