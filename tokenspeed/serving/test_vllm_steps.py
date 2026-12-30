@@ -66,6 +66,67 @@ def build_fixture() -> str:
     return "\n".join(lines) + "\n"
 
 
+def _pool_audit_fixture(tmp_path):
+    log, export = tmp_path / "server.log", tmp_path / "profile.jsonl"
+    # Rank 0 starts late. Nearest starts reuse rank 1's second step without changing total rows or fit counts.
+    fmt = hook().STEP_LINE
+    lines = []
+    for i, offset in enumerate((0, .11, .2, .3, .4, .5)):
+        for dp in (0, 1):
+            late = i == dp == 0
+            start = T0 + offset + (.08 if late else 0)
+            ms = 20 if late else 100 if i == 0 else 40
+            end = start + ms / 1000
+            rows = 1 if dp else i + 1
+            prompt = int(i % 2 == 0)
+            lines.append(fmt.format(dp=dp, i=i, start=start, end=end, gpu_ms=ms, ctx_reqs=prompt,
+                                    ctx_tokens=prompt * (i + 1), gen_reqs=rows, gen_tokens=6 * rows, dummy=0, read=end))
+    log.write_text("\n".join(lines))
+    export.write_text(json.dumps({
+        "metadata": {"request_start_ns": int(T0 * 1e9), "request_end_ns": int((T0 + 1) * 1e9)},
+        "metrics": {"time_to_first_token": {"value": 1}, "output_sequence_length": {"value": 2},
+                    "inter_token_latency": {"value": 999}, "inter_chunk_latency": {"value": [999]}}}))
+    return log, export, lines
+
+
+def test_pool_audit_respects_timer_index(tmp_path, capsys) -> None:
+    import pytest
+    log, export, lines = _pool_audit_fixture(tmp_path)
+    steps = tmp_path / "steps.json"
+    raw, _, _ = batch_log.parse_vllm_steps(lines)
+    args = [str(log), "--steps", str(steps), "--aiperf", str(export), "--window", f"{T0},{T0 + 1}",
+            "--forced", "1", "--counter", "1"]
+    for ranks, expected in ((None, 30), (2, 60)):
+        dp = batch_log.vllm_dp_steps(raw, T0, T0 + 1, acceptance=1, index_ranks=ranks)
+        steps.write_text(json.dumps(dict(start=T0, end=T0 + 1, dp_steps=dp)))
+        batch_log.pool_audit_main(args)
+        original = json.loads(capsys.readouterr().out)
+        assert original["client"]["rows"] == 27
+        assert original["forced_replay"]["p90_ms"] == original["chunk_replay"]["p90_ms"] == expected
+        assert original.get("index_audit") == dp.get("index_audit")
+    summary_args = [str(log), "--window-from-aiperf", str(export), "--acceptance", "1", "--index-ranks", "2", "--json"]
+    with pytest.raises(SystemExit):
+        batch_log.vllm_steps_main(summary_args)
+    assert "--index-ranks needs --dp-steps" in capsys.readouterr().err
+    batch_log.vllm_steps_main(summary_args + ["--dp-steps"])
+    steps.write_text(capsys.readouterr().out)
+    batch_log.pool_audit_main(args + ["--validate-replay"])
+    checked = json.loads(capsys.readouterr().out)
+    for key in ("forced_replay", "chunk_replay"):
+        assert checked[key].pop("validation")["absolute_sum"] == 999 - 60
+    assert checked == original
+    # A different aligned range has the same rows. Dropping a step breaks alignment itself.
+    other = tmp_path / "other.log"
+    args[0] = str(other)
+    other.write_text("\n".join(line.replace(" i=", " i=1") for line in lines))
+    with pytest.raises(SystemExit):
+        batch_log.pool_audit_main(args)
+    assert "disagree on timer index audit" in capsys.readouterr().err
+    other.write_text("\n".join(lines[1:]))
+    with pytest.raises(ValueError, match="consecutive and aligned"):
+        batch_log.pool_audit_main(args)
+
+
 class VllmStepsTest(unittest.TestCase):
     def setUp(self) -> None:
         with open(FIXTURE) as fh:

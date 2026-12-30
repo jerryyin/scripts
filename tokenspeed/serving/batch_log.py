@@ -185,7 +185,7 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            missing timer indices, how each prompt step was released (VLLM_RELEASE_RULE: inferred from the latest
            delayer FIRE line before its start, with the lag), and the engines' alignment (VLLM_ALIGN_RULE).
            --dp-steps [--fit-max-ms 1000] [--small-tokens 64] [--short-ms 20] [--acceptance A] adds the DP steps
-           (vllm_dp_steps, VLLM_DP_STEPS_RULE):
+           (vllm_dp_steps, VLLM_DP_STEPS_RULE), matched by timer index for synchronized ranks with --index-ranks N:
            the engines' matched steps by kind with mean and max length, wall span, the gap after, summed and largest
            prompt tokens and decode rows, the engine each DP step waits for (last to start, last to end, longest), the
            prompt-step fits (summed and largest prompt tokens, and each engine's own) and decode-only fits (summed and
@@ -406,7 +406,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            the gateway's own requests per attention-DP rank worker from its /metrics snapshots (metrics-YYYYmmddTHHMMSSZ.txt), per
            snapshot and interpolated over a window. Definition: serving/README.md.
        batch_log.py pool-audit LOG --steps JSON --aiperf PROFILE_EXPORT --window START,END --forced K --counter A
-           [--peer-tol-ms 20]: step and client windows, token denominators, fit residuals and a replay from first token.
+           [--peer-tol-ms 20] [--band LO HI] [--validate-replay]: step and client windows, token denominators,
+           fit residuals and a replay from first token, optionally checked against paired request times and row counts.
        batch_log.py books --ts LABEL=ITL_JSON --ref LABEL=STEPS_JSON --ref-itl ITL_JSON --request-times RT_JSON
                     [--steer-fit A,B,...] [--side-hour NAME=SIDES:HOURS]... [--hour] [--spread NAME=ENGINE:A,B]...
                     [--even-spread ENGINE=NAME]... [--even-ref LABEL] [--read LABEL]... --rungs R,...
@@ -8647,6 +8648,8 @@ def vllm_steps_main(argv):
                     help="also the DP steps (the engines' matched steps): kinds, lengths, gaps, the engine each waits "
                          "for, the prompt-step and decode-only fits with residuals, records without a decode row and "
                          "small records (VLLM_DP_STEPS_RULE)")
+    ap.add_argument("--index-ranks", type=int, metavar="N",
+                    help="--dp-steps: group N synchronized timer streams by index, including dummy steps")
     ap.add_argument("--fit-max-ms", type=float, default=1000.0, metavar="MS",
                     help="--dp-steps: steps this long or longer are left out of every fit (default 1000)")
     ap.add_argument("--decode-fit-max-ms", type=float, metavar="MS",
@@ -8675,6 +8678,8 @@ def vllm_steps_main(argv):
         ap.error("--phase-bin-s: expected seconds above 0")
     if any("=" not in x for x in a.phase_marks):
         ap.error("--phase-marks NAME=PATH")
+    if a.index_ranks is not None and not a.dp_steps:
+        ap.error("--index-ranks needs --dp-steps")
     if a.carried_view and not a.dp_steps:
         ap.error("--carried-view needs --dp-steps")
     if bool(a.window) == bool(a.window_from_aiperf):
@@ -8701,7 +8706,8 @@ def vllm_steps_main(argv):
     text = None
     if a.dp_steps:
         res["dp_steps"] = vllm_dp_steps(steps, start, end, a.fit_max_ms, a.small_tokens, a.short_ms, a.acceptance,
-                                        carried=a.carried_view, decode_fit_max_ms=a.decode_fit_max_ms)
+                                        carried=a.carried_view, decode_fit_max_ms=a.decode_fit_max_ms,
+                                        index_ranks=a.index_ranks)
         text = render_vllm_steps(res, a.name) + "\n" + render_vllm_dp_steps(res["dp_steps"])
         if a.carried_view:
             text += "\n\n" + render_carried_view(res["dp_steps"]["carried_view"], a.name)
@@ -10590,8 +10596,11 @@ def _audit_fit(rows, fit, cutoff):
             "excluded_ms": sum(r * e for r, e in outside) / total}
 
 
-def _audit_replay(records, passes, forced, chunks=False, band=None):
-    """Start at the server boundary nearest first token. No observed decode times enter the estimate."""
+def _audit_replay(records, passes, forced, chunks=False, band=None, *, validate=False):
+    """Start at the server boundary nearest first token. No observed decode times enter the estimate.
+    With validate, compare measured and predicted ITL on covered requests, count assignments beyond
+    scheduled rows and bound P90 with missed requests restored (None for an unbounded upper end).
+    """
     ts = [p[0] for p in passes]
     sums = [0.]
     prompt_ms = [0.]
@@ -10602,6 +10611,9 @@ def _audit_replay(records, passes, forced, chunks=False, band=None):
         counts.append(counts[-1] + int(prompt))
     tok = ms_total = skipped = steps = interrupts = mixed_ms = 0
     itls, parts = [], []
+    if validate:
+        actual, missed = [], []
+        occupancy = [0] * (len(ts) + 1)
     for r in records:
         count = r["osl"] - 1
         n = len(r["icl_ms"]) if chunks else math.ceil(count / forced)
@@ -10611,7 +10623,13 @@ def _audit_replay(records, passes, forced, chunks=False, band=None):
             i -= 1
         if not n or i + n > len(ts):
             skipped += 1
+            if validate:
+                missed.append((count, n, len(ts) - i, t, r.get("itl_ms")))
             continue
+        if validate:
+            actual.append(r.get("itl_ms"))
+            occupancy[i] += 1
+            occupancy[i + n] -= 1
         ms = sums[i + n] - sums[i]
         ms_total += ms
         steps += n
@@ -10640,10 +10658,35 @@ def _audit_replay(records, passes, forced, chunks=False, band=None):
                                     "ms_per_token": (ms_total - mixed_ms) / tok},
                          "prompt": {"steps_per_token": interrupts / tok, "ms_per_token": mixed_ms / tok},
                          "offset_ms": 0.}
+    if validate:
+        if not actual or not all(x is not None and x > 0 and math.isfinite(x) for x in actual):
+            raise ValueError("replay validation needs positive measured ITLs on covered requests")
+        from itertools import accumulate
+        excess = [n - p[2] for n, p in zip(accumulate(occupancy), passes)]
+        errors = [abs(a - b) for a, b in zip(actual, itls)]
+        qs = (.1, .5, .89, .9, .91, .95, .99)
+        out["validation"] = check = {
+            "quantiles": list(qs), "actual_ms": [percentile(actual, q) for q in qs],
+            "predicted_ms": [percentile(itls, q) for q in qs],
+            "absolute_sum": sum(errors), "absolute_p99": percentile(errors, .99),
+            "excess_rounds": sum(x > 0 for x in excess), "excess_rows": sum(max(x, 0) for x in excess),
+            "missed_tokens": sum(x[0] for x in missed), "first_miss": next(iter(missed), None),
+            "p90_bounds": [percentile(itls + skipped * [0.], .9),
+                           None if math.ceil(.9 * (len(itls) + skipped - 1)) >= len(itls)
+                           else percentile(itls + skipped * [max(itls)], .9)]}
+        if band:
+            left, right = (percentile(actual, q) for q in band)
+            measured = [i for i, x in enumerate(actual) if left <= x <= right]
+            if not measured:
+                raise ValueError("empty measured band")
+            check.update(actual_band=len(measured), overlap=sum(lo <= itls[i] <= hi for i in measured),
+                         observed_mean_ms=statistics.mean(actual[i] for i in measured),
+                         parts_on_actual=[statistics.mean(col) for col in zip(*(parts[i] for i in measured))])
     return out
 
 
-def pool_audit(records, passes, window, client, fits, limits, acceptance, forced, counter, vllm=False, band=None):
+def pool_audit(records, passes, window, client, fits, limits, acceptance, forced, counter, vllm=False, band=None,
+               *, validate=False):
     """Audit a step book. Passes are (start, prompt, rows, busiest work, ms), sorted by start.
     window is the scheduled interval, client the successful requests' span. vLLM fits the client span,
     TokenSpeed the scheduled span."""
@@ -10677,8 +10720,8 @@ def pool_audit(records, passes, window, client, fits, limits, acceptance, forced
                                     fits[kind], limits[kind]) for kind, prompt in (("decode", False), ("prompt", True))}
     # TokenSpeed timestamps dispatch. Its timed interval starts at the next dispatch.
     replay = full if vllm else [(b[0], *a[1:]) for a, b in zip(full, full[ROUND_LAG:])]
-    out["forced_replay"] = _audit_replay(dec, replay, forced, band=band)
-    out["chunk_replay"] = _audit_replay(dec, replay, forced, chunks=True)
+    out["forced_replay"] = _audit_replay(dec, replay, forced, band=band, validate=validate)
+    out["chunk_replay"] = _audit_replay(dec, replay, forced, chunks=True, validate=validate)
     return out
 
 
@@ -10695,6 +10738,9 @@ def pool_audit_main(argv):
     ap.add_argument("--counter", required=True, type=float, help="server counter tokens per verification")
     ap.add_argument("--band", type=float, nargs=2, metavar=("LO", "HI"),
                     help="also the replayed per-kind exposures in a quantile band around p90 for books --pool-audits")
+    ap.add_argument("--validate-replay", action="store_true",
+                    help="check forced and chunk replay against measured ITL per covered request, scheduled rows "
+                         "and p90 bounds for skipped requests. With --band, check forced replay selection too")
     ap.add_argument("--peer-tol-ms", type=float, default=20.)
     a = ap.parse_args(argv)
     _, start, end = closed_window(ap, "profile=" + a.window)
@@ -10709,7 +10755,10 @@ def pool_audit_main(argv):
         dp = steps["dp_steps"]
         with open(a.log, errors="replace") as fh:
             raw, _, _ = parse_vllm_steps(fh)
-        _, _, rows = _vllm_dp_rows(raw, steps["start"], steps["end"])
+        index_ranks = len(dp["engines"]) if "index_audit" in dp else None
+        _, _, rows, *audit = _vllm_dp_rows(raw, steps["start"], steps["end"], index_ranks=index_ranks)
+        if audit and audit[0] != dp["index_audit"]:
+            ap.error("log and step JSON disagree on timer index audit")
         passes = [(r["first_start"], r["kind"] == "prompt", r["sum_rows"],
                    r["max_ctx"] if r["kind"] == "prompt" else r["max_rows"], r["mean_ms"])
                   for r in rows if r["kind"] != "idle"]
@@ -10734,7 +10783,9 @@ def pool_audit_main(argv):
                         {"decode": fits["decode_by_max_rows"],
                          "prompt": fits["prompt_by_max_tokens" if vllm else "extend_by_max_tokens"]},
                         {"decode": limits["decode_fit_max_ms"] or limits["fit_max_ms"], "prompt": limits["fit_max_ms"]},
-                        acceptance, a.forced, a.counter, vllm, a.band)
+                        acceptance, a.forced, a.counter, vllm, a.band, validate=a.validate_replay)
+    if vllm and audit:
+        result["index_audit"] = audit[0]
     if result["client" if vllm else "profile"]["rows"] != expected:
         ap.error("log, window and step JSON disagree on rows")
     print(json.dumps(result, indent=2))
