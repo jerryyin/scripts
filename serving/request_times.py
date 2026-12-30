@@ -5,6 +5,7 @@ by answer length, with the session rule (requests per second from request time a
   request_times.py [--json FILE|-] [--pair A,B]... [--resolve PCTS] [--group A,B[,C...]]...
                    [--effect A1,A2[,...]:B1[,B2,...]]... [--throughput-split A,B[=SPLIT_JSON]]...
                    [--window [LABEL=]START,END]...
+                   [--feedback WEKA_JSONL [--feedback-grace SEC] [--feedback-idle SEC]]
                    [LABEL=]PROFILE_EXPORT_JSONL_OR_POINT...
 
 Each input is an AIPerf profile_export.jsonl (an AgentX point's aiperf/profile_export.jsonl or
@@ -93,12 +94,18 @@ SESSION_RULE = ("busy sessions = (sum of request times + sum of in-session gaps 
 BUCKETS = [(2, 100), (100, 300), (300, 1000), (1000, 3000), (3000, 10**9)]
 
 
-def load(path):
+def load(path, *, warm=None):
     """The profiling, not-cancelled records of an AIPerf profile_export.jsonl (the explainer's load()), less the
     failed ones: a record with an error and no request_latency (an HTTP error from the server) has no times."""
     rows = []
     for line in open(path):
         r = json.loads(line); m = r["metadata"]; x = r["metrics"]
+        if warm is not None:
+            source = (m["source_trace_id"], m["source_outer_idx"], m.get("source_inner_idx"))
+            if m.get("benchmark_phase") == "warmup":
+                warm[m["root_correlation_id"]].append(source)
+            if m.get("benchmark_phase") == "profiling" and r.get("error"):
+                continue
         if m.get("benchmark_phase") != "profiling" or m.get("was_cancelled"):
             continue
         if r.get("error") and (x.get("request_latency") or {}).get("value") is None:
@@ -108,6 +115,8 @@ def load(path):
                          start=m["request_start_ns"], end=m["request_end_ns"], credit=m["credit_issued_ns"],
                          ttft=g("time_to_first_token"), lat=g("request_latency"), osl=g("output_sequence_length"),
                          isl=g("input_sequence_length"), itl=g("inter_token_latency")))
+        if warm is not None:
+            rows[-1].update(source=source, root=m["root_correlation_id"], conversation=m["conversation_id"])
     return rows
 
 
@@ -687,6 +696,205 @@ def render_steer(st):
     return "\n".join(out)
 
 
+def weka_turns(path):
+    """Index Weka request times, durations and output caps by the export's source coordinates."""
+    turns = {}
+    with open(path) as f:
+        for line in f:
+            trace = json.loads(line)
+            for i, outer in enumerate(trace["requests"]):
+                children = outer.get("requests")
+                for j, r in enumerate(children if children is not None else [outer]):
+                    t = r["t"]
+                    if children is not None and t + 1e-6 < outer["t"]:
+                        t += outer["t"]
+                    duration = r.get("api_time")
+                    key = (trace["id"], i, j if children is not None else None)
+                    if key in turns:
+                        raise ValueError(f"duplicate Weka coordinates {key}")
+                    turns[key] = (t, duration if duration is not None and math.isfinite(duration) else 0,
+                                  max(1, r["out"]))
+    return turns
+
+
+def _by(rows, field):
+    groups = defaultdict(list)
+    for r in rows:
+        groups[r[field]].append(r)
+    return groups
+
+
+def _feedback_summary(rows, stop, gpus):
+    if not rows:
+        raise ValueError("no completed requests inside feedback window")
+    start, end = min(r["start"] for r in rows), max(r["end"] for r in rows)
+    spans = sum(max(r["end"] for r in tree) - min(r["start"] for r in tree)
+                for tree in _by(rows, "root").values())
+    active = sum(r["end"] - r["start"] for r in rows)
+    gaps = sum(max(r["end"] for r in stream) - min(r["start"] for r in stream)
+               for stream in _by(rows, "sess").values()) - active
+    itls = sorted(r["itl"] for r in rows if _positive_itl(r))
+    k = 0.9 * (len(itls) - 1)
+    bracket = [itls[math.floor(k)], itls[math.ceil(k)]] if itls else []
+    late = [r for r in rows if r["end"] > stop]
+    return dict(n=len(rows), inputs=sum(int(r["isl"]) for r in rows), outputs=sum(int(r["osl"]) for r in rows),
+                span_s=(end - start) / 1e9, last_minus_stop_s=(end - stop) / 1e9,
+                late=len(late), late_tokens=sum(int(r["isl"] + r["osl"]) for r in late),
+                active_s=active / 1e9, gaps_s=gaps / 1e9, observed_tree_s=spans / 1e9,
+                itls=len(itls), bracket_ms=bracket, p90_ms=_percentile(itls, 90), **window_aggregate(rows, gpus))
+
+
+def _positive_itl(r):
+    return r["itl"] is not None and math.isfinite(r["itl"]) and r["itl"] > 0
+
+
+def stream_forecast(rows, turns, stop, gpus, grace_s, idle_s):
+    """Carry one donor's streams forward using ordinary trace pauses. No target data enter this calculation."""
+    predicted = []
+    residuals = []
+    breaks = long = mismatch = 0
+    observed = nominal = 0
+    for stream in _by(rows, "sess").values():
+        prev = None
+        for r in sorted(stream, key=lambda x: x["start"]):
+            t, duration, cap = turns[r["source"]]
+            mismatch += r["osl"] != cap
+            if prev is None or r["turn"] != prev["turn"] + 1:
+                # An unobserved intervening turn breaks the chain. Anchor again in the donor.
+                breaks += prev is not None
+                start = r["start"]
+            else:
+                delay = max(0, t - prev_t - prev_api)
+                long += delay > idle_s
+                delay_ns = round(min(delay, idle_s) * 1e9)
+                observed += r["start"] - prev["end"]
+                nominal += delay_ns
+                residuals.append(r["start"] - prev["end"] - delay_ns)
+                start = end + delay_ns
+            end = start + r["end"] - r["start"]
+            if start < stop and end <= stop + round(grace_s * 1e9):
+                predicted.append(dict(r, start=start, end=end))
+            prev, prev_t, prev_api = r, t, duration
+    return dict(pairs=len(residuals), breaks=breaks, over_idle=long, cap_mismatches=mismatch,
+                observed_gap_s=observed / 1e9, assumed_gap_s=nominal / 1e9,
+                earlier_s=-sum(min(x, 0) for x in residuals) / 1e9,
+                later_s=sum(max(x, 0) for x in residuals) / 1e9,
+                earlier_by_1s=sum(x < -1e9 for x in residuals), later_by_1s=sum(x > 1e9 for x in residuals),
+                predicted=_feedback_summary(predicted, stop, gpus))
+
+
+def selection_bounds(donor, target):
+    """Extrema under maximal matching by source turn, allowing arbitrary pairing of repeat visits."""
+    a, b = _by(donor, "source"), _by(target, "source")
+    threshold = _percentile([r["itl"] for r in donor if _positive_itl(r)], 90)
+    lower, upper = [], []
+    overlap = min_tokens = max_tokens = unknown = flips = shared_outputs = 0
+    for key, right in b.items():
+        left = a.get(key, [])
+        n = min(len(left), len(right))
+        overlap += n
+        tokens = sorted(int(r["isl"] + r["osl"]) for r in left)
+        if n:
+            shared_outputs += n * int(left[0]["osl"])
+        min_tokens += sum(tokens[:n])
+        max_tokens += sum(tokens[len(tokens) - n:])
+        x = sorted(r["itl"] for r in left if _positive_itl(r))
+        y = [r["itl"] for r in right if _positive_itl(r)]
+        k = min(len(x), len(y))
+        lower.extend(x[:k])
+        upper.extend(x[len(x) - k:])
+        unknown += len(y) - k
+        # Pair as many occurrences on the same side of the donor threshold as possible.
+        nx, ny = sum(v <= threshold for v in x), sum(v <= threshold for v in y)
+        flips += k - min(nx, ny) - min(len(x) - nx, len(y) - ny)
+    count = len(upper) + unknown
+    # Unseen target ITLs may approach zero or grow without bound.
+    high = _percentile(upper, 90) if not unknown else None
+    if unknown and math.ceil(0.9 * (count - 1)) < len(upper):
+        high = _percentile(upper + [max(upper)] * unknown, 90)
+    return dict(shared=overlap, shared_outputs_if_caps_match=shared_outputs,
+                shared_token_range=[min_tokens, max_tokens], shared_itls=len(lower),
+                new_itls=unknown, min_threshold_crossings=flips,
+                p90_ms_range=[_percentile(lower + [0] * unknown, 90), high])
+
+
+def warm_tree_check(a, b):
+    """Compare trees with a unique, identical multiset of exported warm-up turns in each point."""
+    def index(point):
+        warm, rows, start = point
+        trees = _by(rows, "root")
+        groups = defaultdict(list)
+        for root, keys in warm.items():
+            groups[tuple(sorted(keys))].append(trees.get(root, []))
+        return groups, start
+
+    x, tx = index(a)
+    y, ty = index(b)
+    same = changed = different_last = multiple = 0
+    example = None
+    for keys, trees in x.items():
+        if len(trees) != 1 or len(y.get(keys, [])) != 1:
+            continue
+        left, right = trees[0], y[keys][0]
+        if sorted(r["source"] for r in left) != sorted(r["source"] for r in right):
+            changed += 1
+            continue
+        same += 1
+        if not left or min(len(_by(rs, "sess")) for rs in (left, right)) < 2:
+            continue
+        multiple += 1
+        u, v = (max(rs, key=lambda r: r["end"]) for rs in (left, right))
+        if u["conversation"] == v["conversation"]:
+            continue
+        different_last += 1
+        if example is None:
+            def witness(rows, origin):
+                return [dict(source=r["source"], stream=r["conversation"], turn=r["turn"],
+                             start_s=(r["start"] - origin) / 1e9, end_s=(r["end"] - origin) / 1e9)
+                        for r in rows if r["source"] in (u["source"], v["source"])]
+            example = dict(warm=len(keys), successes=len(left), a=witness(left, tx), b=witness(right, ty))
+    return dict(equal=same, different=changed, equal_multistream=multiple, last_stream_changed=different_last,
+                example=example)
+
+
+def feedback(points, corpus, grace_s, idle_s):
+    """Compare two complete Weka points, separating donor-only forecasts from post-hoc checks."""
+    import re
+    from pathlib import Path
+
+    if points[0][0]["label"] == points[1][0]["label"] or points[0][0].get("num_gpus") != points[1][0].get("num_gpus"):
+        raise ValueError("feedback needs distinct labels and equal GPU counts")
+    turns = weka_turns(corpus)
+    hours, results = [], []
+    for rec, warm, rows in points:
+        log = Path(rec["path"]).with_name("aiperf.log")
+        marks = re.findall(r"PhaseRecordsStats\(phase=CreditPhase.PROFILING, .*?\bstart_ns=(\d+), sent_end_ns=(\d+)",
+                           log.read_text())
+        if len(marks) != 1 or not rec.get("num_gpus"):
+            raise ValueError(f"{log}: need one profiling phase and a point with num_gpus")
+        start, stop = map(int, marks[0])
+        hours.append((warm, rows, start))
+        gpus = rec["num_gpus"]
+        results.append(dict(label=rec["label"], start_ns=start, stop_ns=stop,
+                            measured=_feedback_summary(rows, stop, gpus),
+                            through_stop=_feedback_summary([r for r in rows if r["end"] <= stop], stop, gpus),
+                            forecast=stream_forecast(rows, turns, stop, gpus, grace_s, idle_s)))
+    for i, result in enumerate(results):
+        result["to"] = results[1 - i]["label"]
+        result["selection"] = selection_bounds(hours[i][1], hours[1 - i][1])
+        other = results[1 - i]["measured"]
+        result["error"] = {key: result["forecast"]["predicted"][key] - other[key]
+                           for key in ("n", "span_s", "total_tput_per_gpu", "intvty_p90")}
+        donor = result["measured"]
+        # Replace the numerator first at donor span, then the span at target tokens.
+        scale = donor["span_s"] * points[i][0]["num_gpus"]
+        result["token_effect"] = (other["inputs"] + other["outputs"] - donor["inputs"] - donor["outputs"]) / scale
+        result["span_effect"] = other["total_tput_per_gpu"] - donor["total_tput_per_gpu"] - result["token_effect"]
+    stats = group_stats([dict(r["measured"], label=r["label"]) for r in results],
+                        [[r["label"] for r in results]])
+    return dict(points=results, warm_trees=warm_tree_check(*hours), spread=stats[0]["rows"])
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("inputs", nargs="+", metavar="[LABEL=]PROFILE_EXPORT_JSONL")
@@ -715,7 +923,14 @@ def main(argv=None):
     ap.add_argument("--steer-price", action="append", default=[], metavar="LABEL=NAME:MS[,NAME:MS...]",
                     help="--steer: the total tok/s/GPU ratio at LABEL if its pooled ms per output token were lower by "
                          "each piece MS (repeatable)")
+    ap.add_argument("--feedback", metavar="WEKA_JSONL",
+                    help="two full kept points: donor-only stream forecasts and post-hoc selection bounds")
+    ap.add_argument("--feedback-grace", type=float, default=30, help="seconds to drain after sending")
+    ap.add_argument("--feedback-idle", type=float, default=300, help="assumed idle limit per stream in seconds")
     a = ap.parse_args(argv)
+    if a.feedback and (len(a.inputs) != 2 or a.window or a.feedback_grace < 0 or a.feedback_idle < 0):
+        ap.error("--feedback needs two full points, no --window and nonnegative grace and idle limits")
+    points = []
     quiet = a.json == "-"
     windows = {}
     for w in a.window:
@@ -736,7 +951,8 @@ def main(argv=None):
         agg = None
         if os.path.isdir(path):
             path, agg = point_files(path)
-        rows = load(path)
+        warm = defaultdict(list) if a.feedback else None
+        rows = load(path, warm=warm)
         win = windows.get(label) or windows.get(None)
         if win:
             n_all = len(rows)
@@ -768,6 +984,11 @@ def main(argv=None):
                 rec.update(window_aggregate(rows, doc_.get("num_gpus")))
                 rec["aggregate_over"] = "window"
         recs.append(rec)
+        if a.feedback:
+            points.append((rec, warm, rows))
+    checks = feedback(points, a.feedback, a.feedback_grace, a.feedback_idle) if a.feedback else None
+    if checks and not quiet:
+        print(json.dumps(checks, indent=1))
     pairs = [tuple(p.split(",", 1)) for p in a.pair]
     if any(len(p) != 2 for p in pairs):
         ap.error("--pair takes A,B")
@@ -825,6 +1046,8 @@ def main(argv=None):
             print(render_steer(steer_out))
     if a.json:
         doc = {"session_rule": SESSION_RULE, "inputs": recs}
+        if checks:
+            doc.update(feedback=checks)
         if steer_out:
             doc.update(steer=steer_out)
         if pairs:

@@ -414,3 +414,52 @@ def test_steer_open_and_closed_loop() -> None:
     # a cycle map of slope 1 or more has no fixed point: NaN, not the 200th iterate
     nofp = request_times.steer_predict(18.0, 3.0, fit=fit | {"pause_s": (fit["pause_s"][0], 1.2)})
     assert math.isnan(nofp["cycle_s"]) and math.isnan(nofp["total"])
+
+
+def test_feedback_stream_boundaries_and_source_lookup(tmp_path):
+    path = tmp_path / "turns.jsonl"
+    path.write_text(json.dumps({"id": "t", "requests": [
+        {"t": 0, "out": 0, "api_time": 8},
+        {"t": 5, "requests": [{"t": 2, "out": 4}, {"t": 12, "out": 3}, {"t": 15, "out": 1}]}
+    ]}) + "\n")
+    turns = request_times.weka_turns(path)
+    assert turns["t", 0, None] == (0, 8, 1)
+    assert turns["t", 1, 0] == (7, 0, 4)
+    assert turns["t", 1, 1] == (12, 0, 3)
+    sec = 10**9
+    rows = [dict(source=("t", 1, i), sess="s", root="r", turn=i, start=t*sec, end=(t+1)*sec, isl=10,
+                 osl=n, itl=itl, ttft=50) for i, (t, n, itl) in enumerate([(0, 4, 2), (2, 3, 4), (7, 1, None)])]
+    # A three-second idle limit gives [0,1], [4,5], [8,9]. No new send at the stop.
+    f = request_times.stream_forecast(rows[::-1], turns, 8*sec, 2, 1, 3)
+    assert (f["pairs"], f["over_idle"], f["earlier_s"], f["later_s"]) == (2, 1, 2, 1)
+    assert f["predicted"]["n"] == 2 and f["predicted"]["total_tput_per_gpu"] == 2.7
+    assert f["predicted"]["p90_ms"] == 3.8
+    assert request_times.stream_forecast(rows, turns, 4.5*sec, 2, .5, 3)["predicted"]["late_tokens"] == 13
+    assert request_times.stream_forecast(rows, turns, 4.5*sec, 2, .4, 3)["predicted"]["n"] == 1
+    assert request_times.stream_forecast(rows[::2], turns, 8*sec, 2, 1, 3)["breaks"] == 1
+
+
+def test_feedback_selection_repeats_and_missing_tail():
+    def record(key, latency):
+        return dict(source=key, isl=latency or 0, osl=1, itl=latency)
+    a = [record("a", i) for i in range(1, 11)] + [record("b", None)]
+    b = [record("a", 20)] * 9 + [record("c", 6), record("b", None)]
+    bounds = request_times.selection_bounds(a, b)
+    assert (bounds["shared"], bounds["shared_itls"], bounds["new_itls"]) == (10, 9, 1)
+    assert bounds["shared_token_range"] == [55, 64]
+    assert bounds["min_threshold_crossings"] == 8
+    assert bounds["p90_ms_range"] == [8.1, None]
+    assert request_times.selection_bounds(a, b[:9])["p90_ms_range"] == [8.2, 9.2]
+
+
+def test_feedback_unique_warm_trees():
+    def point(first, second):
+        warm = {"r": [1, 2], "p": [3], "q": [3], "z": [4]}
+        rows = [dict(root="r", sess=i, source=i, conversation=i, turn=0, start=0, end=t)
+                for i, t in enumerate([first, second])]
+        return warm, rows, 0
+    a, b = point(1, 2), point(2, 1)
+    b[1].append(dict(b[1][0], root="z"))
+    check = request_times.warm_tree_check(a, b)
+    assert check["equal"] == check["different"] == check["equal_multistream"] == check["last_stream_changed"] == 1
+    assert check["example"]["a"][1]["end_s"] == 2e-9
