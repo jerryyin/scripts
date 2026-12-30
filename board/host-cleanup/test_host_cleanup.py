@@ -86,6 +86,9 @@ def test_home_prune() -> None:
         make_file(home / "run1/dump/kernel.ttgir", age_seconds=2 * DAY)
         make_file(home / "run1/build/lib.so", age_seconds=2 * DAY)
         make_file(home / "run2/build/lib.so", age_seconds=1 * HOUR)
+        make_file(home / "run3/build/obj.o", age_seconds=3 * DAY)
+        scanned = make_file(home / "run3/build/big.so", 11 * MB, age_seconds=3 * DAY)
+        os.utime(scanned, (time.time(), scanned.stat().st_mtime))  # read by a one-off scan just now
         make_file(home / "run1/site-pr1/pkg.py", age_seconds=30 * HOUR)
         make_file(home / "run1/site-pr1/pkg-1.0.dist-info/METADATA", age_seconds=30 * HOUR)
         make_file(home / "run1/site-pr2/pkg.py", age_seconds=3 * DAY)
@@ -142,6 +145,7 @@ def test_home_prune() -> None:
         assert not (home / "run1/dump/kernel.ttgir").exists()
         assert not (home / "run1/build").exists()
         assert (home / "run2/build").exists()
+        assert not (home / "run3/build").exists(), "a one-off scan's read of a large file is not use"
         assert (home / "run1/site-pr1").exists(), "installs need 48 idle hours"
         assert not (home / "run1/site-pr2").exists()
         assert (home / "venvs/main").exists()

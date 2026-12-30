@@ -54,11 +54,14 @@ hc_lock() {
 }
 
 # "size_kb<TAB>last_use<TAB>path" where last_use is the newest atime or mtime of any regular file under path
-# (0 when it holds none). Directories are left out on purpose: listing one updates its own atime.
+# (0 when it holds none). Directories are left out on purpose: listing one updates its own atime. With "small" as
+# the second argument only files under 10 MB count when there are any: large files are what one-off scans (dedup's
+# comparison, hashing) read, and those reads would make an idle directory look used.
 hc_dir_age() {
-  local path=$1 size newest
+  local path=$1 size newest=""
   size=$(du -sk "$path" 2>/dev/null | cut -f1)
-  newest=$(find "$path" -type f -printf '%A@\n%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1)
+  [ "${2:-}" = small ] && newest=$(find "$path" -type f -size -10M -printf '%A@\n%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1)
+  [ -n "$newest" ] || newest=$(find "$path" -type f -printf '%A@\n%T@\n' 2>/dev/null | sort -n | tail -1 | cut -d. -f1)
   printf '%s\t%s\t%s\n' "${size:-0}" "${newest:-0}" "$path"
 }
 export -f hc_dir_age

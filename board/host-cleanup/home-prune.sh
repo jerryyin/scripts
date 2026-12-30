@@ -77,7 +77,7 @@ proven() {
 grep -vE "^$B/venvs(/|$)|^$B/\.venv" "$out/dir-candidates.txt" | grep -vE '/(lib(64)?/python[0-9.]+|site-packages|dist-packages)/' |
   proven | sort -u > "$out/dir-candidates.tmp" && mv "$out/dir-candidates.tmp" "$out/dir-candidates.txt"
 find "$B/.cache" -maxdepth 1 -type d \( -name pip -o -name uv -o -name '*cargo-target*' \) 2>/dev/null >> "$out/dir-candidates.txt"
-xargs -r -P 32 -d '\n' -I{} bash -c 'hc_dir_age "$1"' _ {} < "$out/dir-candidates.txt" |
+xargs -r -P 32 -d '\n' -I{} bash -c 'hc_dir_age "$1" small' _ {} < "$out/dir-candidates.txt" |
   awk -F'\t' -v c=$cut -v ci=$cut_install -v roots="$out/venv-roots.txt" '
     BEGIN { while ((getline r < roots) > 0) venv[r] = 1 }
     $2 > 0 { env = ($3 ~ /\/(site-[^\/]*|venv[^\/]*|\.venv[^\/]*|[^\/]*[-_.]venv)$/) || ($3 in venv); if ($2 < (env ? ci : c)) print $3 }' > "$out/dirs-idle.txt"
