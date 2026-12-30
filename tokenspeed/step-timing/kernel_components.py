@@ -140,7 +140,9 @@ each side's records into data-parallel passes, takes their prompt tokens from th
 (--bins-log LABEL=SERVER_LOG), bins them by summed and largest-rank prompt tokens with the setter, mean and
 largest-token rank's parts (--group, --rebook, --symbol-sum, --bins-basis kernel|share), and gives A - B per bin,
 fits per part and the excess at a served distribution (--bins-weights, --bins-at; STEP_BINS_RULE, step_passes,
-step_bins).
+step_bins). For DEP8 vLLM use --clock-offset and --step-records-pids at reduction, then --bins-vllm-log
+LABEL=SERVER_STDOUT for indexed generation requests and scheduled context tokens (VLLM_BINS_RULE). Without timers
+the rejection grid includes context requests, and subtracting six times that grid from padded slots is an estimate.
 --collective-skew (with --trace) replaces the parts tables by the collectives' arrival skew across the ranks (collective_skew,
 skew_markdown; --skew-collective NAME=REGEX, --skew-tol-us, --skew-json; --rounds-log with --log-lag, --agent-ranks and
 --chunk joins each rank's step to its batch line): which rank enters each collective last and by how much, every rank's
@@ -1403,7 +1405,7 @@ def typed_steps(agents, spec, anchor=None, window_gap_s=1.0, min_steps=3, mode="
 
 def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock_offset=None, aiperf=None,
                   rounds_log=None, top=12, vllm_log=None, log_offset_s=None, peer_tol_us=1000.0, copies=None,
-                  step_records=None):
+                  step_records=None, record_pids=False):
     """The --trace analysis (see the module doc): {"windows": [...]} with one entry per window and rank. With the parts
     file's "step_type_scope": "dp" a step is typed jointly over the ranks (joint_step_types; "dp_step_tol_us",
     "dp_peer_type"), each type's "own_type_steps" counting its steps by the rank's own type.
@@ -1448,6 +1450,11 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
                 rec = dict(agent=agent, window_index=wi, step=si, start_ns=ks[0]["start"], wall_ms=wall / 1e6,
                            busy_ms=busy, kernel_ms=0.0, type=s["type"], joint_type=t, shape=dict(s["shape"]),
                            parts=defaultdict(float), parts_share=defaultdict(float), symbols={})
+                if record_pids:
+                    pids = {k["pid"] for k in ks}
+                    if len(pids) != 1:
+                        raise ValueError(f"{agent} window {wi} step {si}: ambiguous process IDs {pids}")
+                    rec["pid"] = int(pids.pop())
                 shares = busy_shares_ns(ks, ks[0]["start"], ks[0]["start"] + wall)
                 if clock_offset is not None:
                     rec["start_utc_epoch"] = ks[0]["start"] / 1e9 + clock_offset
@@ -7048,7 +7055,8 @@ STEP_BINS_RULE = (
     "of the pass's first; passes with fewer than --bins-ranks ranks, or fewer than --bins-min-tokens summed prompt tokens, "
     "are dropped and counted; with --bins-merge-prep-ms MS a rank-step shorter than MS without prompt tokens is first "
     "merged into the same rank's next record when that starts where it ends, _merge_prep). A rank's prompt tokens "
-    "are its record's prefill_tokens shape (vLLM: query tokens less 6 a decode request; 0 when absent), or with "
+    "are its record's prefill_tokens shape (vLLM inferred: padded slots less 6 per rejection row, including context "
+    "requests; 0 when absent), or with "
     "--bins-log LABEL=SERVER_LOG the server log's round (batch_log.py dp_rounds of every rank's Prefill/Mix/Decode "
     "lines; line_prompt_tokens at --bins-verify-rows) that is the latest with a Prefill or Mix line at most "
     "--bins-slack-ms after the pass's UTC start and at most --bins-max-lag-ms before it, agents mapped to DP ranks in "
@@ -7132,7 +7140,75 @@ def _record_rows(x, rebook=(), sums=(), basis="kernel", sum_part=None):
     return d
 
 
-def _merge_prep(records, prep_ms):
+VLLM_EDGE_S = 0.015
+VLLM_BINS_RULE = (
+    "DEP8 --bins-vllm-log: PID to DP rank by vllm-step-anchor. Only complete, consecutive indexed timer streams. "
+    "Both ends of every rank interval must be within 15 ms of the same iteration, with one rejection workgroup per "
+    "scheduled request and enough hash slots for the scheduled inputs. Only unique increasing matches. Rows are "
+    "logged generation requests, prompt tokens logged ctx_tokens. Grid rows include context requests, query slots "
+    "include padding, and shape prefill_tokens is inferred. Unmatched passes are excluded.")
+
+
+def _vllm_timers(path, records, windows):
+    """Return the trace agent to rank map and complete indexed timers per capture, retaining whole edge indices."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
+    import batch_log as bl
+    with open(path, errors="replace") as f:
+        steps, anchors, _ = bl.parse_vllm_steps(f)
+    ranks = set(range(8))
+    pid_rank = {a["pid"]: a["dp"] for a in anchors}
+    if len(anchors) != 8 or len(pid_rank) != 8 or set(pid_rank.values()) != ranks:
+        raise ValueError("--bins-vllm-log needs one distinct PID anchor per DEP8 rank")
+    amap = {}
+    spans = {}
+    for r in records:
+        if r.get("pid") not in pid_rank or r.get("start_utc_epoch") is None:
+            raise ValueError("--bins-vllm-log needs --step-records-pids matching the log and --clock-offset")
+        dp = pid_rank[r["pid"]]
+        if amap.setdefault(r["agent"], dp) != dp:
+            raise ValueError("multiple timer ranks for one trace agent")
+        if r["window_index"] not in windows:
+            continue
+        t = r["start_utc_epoch"]
+        lo, hi = spans.get(r["window_index"], (t, t))
+        spans[r["window_index"]] = min(lo, t), max(hi, t)
+    if len(amap) != 8 or set(amap.values()) != ranks:
+        raise ValueError("--bins-vllm-log needs one trace agent per DEP8 rank")
+    # Select by index before validating. A UTC cut through one iteration can split its ranks.
+    timers = {}
+    for wi, (lo, hi) in spans.items():
+        indices = [s["i"] for s in steps if s["dp"] == 0
+                   and lo - VLLM_EDGE_S <= s["start"] <= hi + VLLM_EDGE_S]
+        if not indices:
+            timers[wi] = []
+            continue
+        first, last = min(indices), max(indices)
+        selected = [s for s in steps if first <= s["i"] <= last]
+        by_dp, _, _, _ = bl._vllm_dp_rows(selected, -math.inf, math.inf, index_ranks=8)
+        timers[wi] = list(zip(*(by_dp[d] for d in range(8))))
+    return amap, timers
+
+
+def _vllm_match(cluster, amap, timers):
+    """Return the only compatible iteration or a drop reason. Never break ties by nearest time."""
+    ordered = sorted(cluster, key=lambda x: amap[x["agent"]])
+    if any((x.get("shape") or {}).get(k) is None for x in ordered for k in ("decode_requests", "query_tokens")):
+        return None, "missing_body"
+
+    def matches(x, s):
+        t = x["start_utc_epoch"]
+        return (abs(t - s["start"]) <= VLLM_EDGE_S
+                and abs(t + x["wall_ms"] / 1e3 - s["end"]) <= VLLM_EDGE_S
+                and not s["dummy"] and x["shape"]["decode_requests"] == s["gen_reqs"] + s["ctx_reqs"]
+                and x["shape"]["query_tokens"] >= s["gen_tokens"] + s["ctx_tokens"])
+
+    hits = [g for g in timers if all(matches(x, s) for x, s in zip(ordered, g))]
+    if len(hits) != 1:
+        return None, "ambiguous" if hits else "unmatched"
+    return hits[0], None
+
+
+def _merge_prep(records, prep_ms, fragments_only=False):
     """--bins-merge-prep-ms: a rank-step shorter than prep_ms with no prompt tokens whose same-rank successor record
     starts where it ends (a step's preparation the anchor split off, e.g. vLLM's _prepare_prefill_inputs_kernel before
     its _expand_idx_mapping_kernel) is merged into that successor: walls, busy, kernel, idle, overlap, parts and symbols
@@ -7165,7 +7241,9 @@ def _merge_prep(records, prep_ms):
             elif pend is not None:
                 out.append(pend)
                 pend = None
-            if r["wall_ms"] < prep_ms and not (r.get("shape") or {}).get("prefill_tokens") and "merged_prep_ms" not in r:
+            shape = r.get("shape") or {}
+            if (r["wall_ms"] < prep_ms and not shape.get("prefill_tokens") and "merged_prep_ms" not in r
+                    and (not fragments_only or ("decode_requests" not in shape and "query_tokens" not in shape))):
                 pend = r
             else:
                 out.append(r)
@@ -7176,7 +7254,7 @@ def _merge_prep(records, prep_ms):
 
 def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=None, slack_ms=50.0, max_lag_ms=600.0,
                 groups=None, windows=None, rebook=(), sums=(), prep_ms=0.0, min_tokens=1.0, basis="kernel",
-                sum_part=None, decode_rows=False):
+                sum_part=None, decode_rows=False, vllm_log=None):
     """--step-bins: one side's data-parallel passes from its --step-records records (STEP_BINS_RULE). Returns
     (passes, info): each pass {window, start_ns, start_utc_epoch, ranks, tokens {rank: T}, rows {rank: decode rows},
     T, Tmax, tmax_rank, setter_rank, wall_ms, wall_spread_ms, log_ms, log_lag_ms, views {setter|mean|tmax: {row:
@@ -7193,9 +7271,19 @@ def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=Non
             by_win[r["window_index"]].append(r)
     stamps = [x[0] for x in rounds] if rounds else None
     passes, info = [], dict(few_ranks=0, few_rank_records=0, no_log_round=0, below_min_tokens=0, merged_prep=0, ranks=nr)
+    if vllm_log is not None:
+        if rounds is not None or agent_ranks is not None or nr != 8:
+            raise ValueError("--bins-vllm-log needs DEP8 without another log or rank mapping")
+        amap, timers = _vllm_timers(vllm_log, records, by_win)
+        info.update(work_source=VLLM_BINS_RULE, agent_ranks=amap, dropped={}, matched=0)
+        last_index = -1
+    elif rounds is None and any("query_tokens" in (r.get("shape") or {}) and
+                                any(k.endswith("\t_rejection_kernel") for k in r.get("symbols", {})) for r in records):
+        info["shape_warning"] = ("Inferred vLLM work: rejection rows include context requests. "
+                                 "Prompt tokens use padded hash slots less six per rejection row.")
     if prep_ms:
         for wi in list(by_win):
-            by_win[wi], n = _merge_prep(by_win[wi], prep_ms)
+            by_win[wi], n = _merge_prep(by_win[wi], prep_ms, fragments_only=vllm_log is not None)
             info["merged_prep"] += n
     for wi in sorted(by_win):
         rs = sorted(by_win[wi], key=lambda r: r["start_ns"])
@@ -7207,6 +7295,13 @@ def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=Non
                 continue
             cur = [r]
             clusters.append(cur)
+        if vllm_log is not None:
+            matches = [_vllm_match(c, amap, timers[wi]) for c in clusters if len(c) == nr]
+            uses = defaultdict(int)
+            for g, _ in matches:
+                if g:
+                    uses[g[0]["i"]] += 1
+            matched = iter(matches)
         for c in clusters:
             if len(c) < nr:
                 info["few_ranks"] += 1
@@ -7214,7 +7309,28 @@ def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=Non
                 continue
             p = dict(window=wi, start_ns=c[0]["start_ns"], start_utc_epoch=c[0].get("start_utc_epoch"),
                      ranks=len(c), log_ms=None, log_lag_ms=None)
-            if rounds is not None:
+            if vllm_log is not None:
+                g, reason = next(matched)
+                if g and (g[0]["i"] <= last_index or uses[g[0]["i"]] > 1):
+                    reason = "reused_or_reversed"
+                if g and decode_rows and any(s["ctx_reqs"] for s in g):
+                    reason = "not_decode"
+                if reason:
+                    info["no_log_round"] += 1
+                    info["dropped"][reason] = info["dropped"].get(reason, 0) + 1
+                    continue
+                last_index = g[0]["i"]
+                info["matched"] += 1
+                p.update(iteration=last_index, rows={s["dp"]: s["gen_reqs"] for s in g},
+                         tokens={s["dp"]: s["ctx_tokens"] for s in g},
+                         context_requests={s["dp"]: s["ctx_reqs"] for s in g},
+                         generation_tokens={s["dp"]: s["gen_tokens"] for s in g},
+                         rejection_rows={amap[x["agent"]]: x["shape"]["decode_requests"] for x in c},
+                         query_slots={amap[x["agent"]]: x["shape"]["query_tokens"] for x in c},
+                         inferred_prompt={amap[x["agent"]]: x["shape"].get("prefill_tokens") for x in c},
+                         log_ms=statistics.mean(s["gpu_ms"] for s in g),
+                         log_lag_ms=(p["start_utc_epoch"] - min(s["start"] for s in g)) * 1e3)
+            elif rounds is not None:
                 t = p["start_utc_epoch"]
                 j = bisect.bisect_right(stamps, t + slack_ms / 1e3) - 1 if t is not None else -1
                 if j < 0 or t - stamps[j] > max_lag_ms / 1e3:
@@ -7254,6 +7370,18 @@ def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=Non
             p["views"] = dict(setter=dict(per[p["setter_rank"]]), tmax=dict(per[p["tmax_rank"]]),
                               mean={q: sum(g.get(q, 0.0) for g in per.values()) / len(per) for q in names})
             passes.append(p)
+    if vllm_log is not None:
+        info["windows"] = {}
+        for wi in sorted(by_win):
+            kept = [p for p in passes if p["window"] == wi]
+            if kept:
+                summary = dict(passes=len(kept), first=kept[0]["iteration"], last=kept[-1]["iteration"],
+                               wall_ms=sum(p["wall_ms"] for p in kept), log_ms=sum(p["log_ms"] for p in kept))
+                for k in ("rows", "context_requests", "generation_tokens", "rejection_rows", "query_slots",
+                          "inferred_prompt", "tokens"):
+                    values = [v for p in kept for v in p[k].values()]
+                    summary[k] = sum(values) if None not in values else None
+                info["windows"][wi] = summary
     return passes, info
 
 
@@ -7265,6 +7393,8 @@ def step_bins(sides, sum_edges=STEP_BINS_SUM_EDGES, max_edges=STEP_BINS_MAX_EDGE
     rows = list(dict.fromkeys(q for _, ps, _ in sides for p in ps for v in p["views"].values() for q in v))
     out = dict(rule=STEP_BINS_RULE, sides={}, bins={}, fits={}, served={}, rows=rows, fit_from=fit_from,
                views=list(views))
+    if any("work_source" in info for _, _, info in sides):
+        out["rule"] += ". " + VLLM_BINS_RULE
     for lab, ps, info in sides:
         lags = sorted(p["log_lag_ms"] for p in ps if p.get("log_lag_ms") is not None)
         out["sides"][lab] = dict(info, passes=len(ps), setter_is_tmax=(
@@ -7341,6 +7471,11 @@ def step_bins_markdown(sb, top=40):
                  f"{s['few_ranks']} ({s['few_rank_records']}) | "
                  f"{s['no_log_round']} | {s['below_min_tokens']} | "
                  + (f"{lg['p10']:.1f} / {lg['p50']:.1f} / {lg['p90']:.1f} / {lg['max']:.1f}" if lg else "-") + " |")
+    for lab, s in sb["sides"].items():
+        if "shape_warning" in s:
+            L += ["", f"{lab}: {s['shape_warning']}"]
+        if "work_source" in s:
+            L += ["", f"{lab}: {s['work_source']} Matched {s['matched']}, dropped by reason {s['dropped']}."]
     for key in ("sum_tokens", "max_tokens"):
         L += ["", f"## bins by {key}", "", "| bin | side | passes | T | Tmax | decode rows | wall ms (sd) | log ms |",
               "|---|---|---|---|---|---|---|---|"]
@@ -7771,6 +7906,8 @@ def main():
     ap.add_argument("--host-gaps-json", help="--host-gaps: result JSON")
     ap.add_argument("--step-records", metavar="FILE", help="--trace: also write one record per rank-step of "
                     "--step-records-types with its own parts (STEP_RECORDS_RULE)")
+    ap.add_argument("--step-records-pids", action="store_true",
+                    help="--step-records: include the launching process ID for --bins-vllm-log")
     ap.add_argument("--step-records-types", default="prefill-carrying,prefill-only", metavar="TYPE,...",
                     help="--step-records: the joint step types recorded")
     ap.add_argument("--step-bins", action="append", default=[], metavar="LABEL=RECORDS_JSON",
@@ -7782,6 +7919,9 @@ def main():
                          "dropping passes with missing rank shapes. Give --bins-sum-edges and --bins-max-edges in rows")
     ap.add_argument("--bins-log", action="append", default=[], metavar="LABEL=SERVER_LOG",
                     help="--step-bins: the side's prompt tokens from this TokenSpeed server log's rounds")
+    ap.add_argument("--bins-vllm-log", action="append", default=[], metavar="LABEL=SERVER_LOG",
+                    help="--step-bins: DEP8 server.stdout.log indexed timers for generation rows and prompt tokens. "
+                         "Needs --step-records-pids and --clock-offset at capture reduction. No grid fallback")
     ap.add_argument("--bins-windows", action="append", default=[], metavar="LABEL=I,J,...",
                     help="--step-bins: only these windows of the side")
     ap.add_argument("--bins-tol-us", type=float, default=5000.0, help="--step-bins: a pass's ranks start within this")
@@ -7841,6 +7981,10 @@ def main():
                          "directory (repeatable; analyze_trace.py LDS_RULE): the parts table's and CSV's lds_bytes")
     ap.add_argument("--top", type=int, default=30, help="launch shapes listed in the --parts table")
     a = ap.parse_args()
+    if a.step_records_pids and not (a.trace and a.step_records):
+        ap.error("--step-records-pids needs --trace and --step-records")
+    if a.bins_vllm_log and not a.step_bins:
+        ap.error("--bins-vllm-log needs --step-bins")
     if a.copy_sites:
         try:
             edges = parse_edges(a.copy_bins, ())
@@ -7867,6 +8011,10 @@ def main():
             ap.error("--step-bins needs two or more LABEL=RECORDS_JSON")
         groups = {g.split("=", 1)[0]: g.split("=", 1)[1].split(",") for g in a.group}
         logs = dict(x.split("=", 1) for x in a.bins_log)
+        vlogs = dict(x.split("=", 1) for x in a.bins_vllm_log)
+        labels = [x.split("=", 1)[0] for x in a.step_bins]
+        if len(vlogs) != len(a.bins_vllm_log) or any(labels.count(k) != 1 or k in logs for k in vlogs):
+            ap.error("--bins-vllm-log needs a unique --step-bins side without --bins-log")
         wins = {x.split("=", 1)[0]: window_set(x.split("=", 1)[1]) for x in a.bins_windows}
         kv = lambda text, conv: {k: conv(v) for k, v in (x.split("=", 1) for x in text.split(","))} if text else None
         sides = []
@@ -7884,7 +8032,8 @@ def main():
             ps, info = step_passes(recs["records"], a.bins_tol_us, a.bins_ranks, rounds,
                                    parse_agent_ranks(a.agent_ranks) if lab in logs else None, a.bins_slack_ms,
                                    a.bins_max_lag_ms, groups, wins.get(lab), rb, sums, a.bins_merge_prep_ms,
-                                   a.bins_min_tokens, a.bins_basis, a.symbol_sum_part, a.bins_decode_rows)
+                                   a.bins_min_tokens, a.bins_basis, a.symbol_sum_part, a.bins_decode_rows,
+                                   vllm_log=vlogs.get(lab))
             sides.append((lab, ps, info))
         try:
             sum_edges, max_edges = parse_edges(a.bins_sum_edges, STEP_BINS_SUM_EDGES), parse_edges(a.bins_max_edges,
@@ -7894,7 +8043,8 @@ def main():
         sb = step_bins(sides, sum_edges, max_edges,
                        a.bins_fit_from, kv(a.bins_weights, float), kv(a.bins_at, float))
         if a.bins_decode_rows:
-            sb["rule"] += ". Decode-only: T and all token fields count decode requests from the trace shape."
+            sb["rule"] += (". Decode-only: T counts generation requests on indexed sides, grid rows elsewhere."
+                           if vlogs else ". Decode-only: T and all token fields count decode requests from the trace shape.")
             sb["decode_rows"] = True
         if a.bins_json:
             with open(a.bins_json, "w") as f:
@@ -8219,7 +8369,8 @@ def main():
                             a.rounds_log, a.top, a.vllm_log,
                             None if a.log_utc_offset is None else a.log_utc_offset * 3600,
                             copies=load_copies(a.copies) if a.copies else None,
-                            step_records=set(a.step_records_types.split(",")) if a.step_records else None)
+                            step_records=set(a.step_records_types.split(",")) if a.step_records else None,
+                            record_pids=a.step_records_pids)
         if a.step_records:
             recs = res.pop("step_records")
             with open(a.step_records, "w") as f:

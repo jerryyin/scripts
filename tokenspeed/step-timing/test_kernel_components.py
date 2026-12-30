@@ -4407,6 +4407,11 @@ def test_step_records_book_each_rank_step_as_the_aggregate(tmp_path):
     a2 = [r for r in recs if r["agent"] == "Agent 2"]
     for q in ("comm", "gemm", kc.PEER_WAIT):
         assert sum(r["parts"].get(q, 0.0) for r in a2) == pytest.approx(w1["parts"].get(q, 0.0))
+    assert "pid" not in recs[0]
+    tagged = kc.trace_windows([str(p)], _bins_spec(), clock_offset=10.0, step_records={"prefill-carrying"},
+                              record_pids=True)
+    assert [r.pop("pid") for r in tagged["step_records"]] == [1] * 4
+    assert tagged == res
     assert "step_records" not in kc.trace_windows([str(p)], _bins_spec())
 
 
@@ -4430,6 +4435,87 @@ def test_decode_bins_require_each_rank_shape_and_allow_zero_rows():
     recs[0]["shape"] = {}
     ps, info = kc.step_passes(recs, decode_rows=True)
     assert not ps and info["missing_rows"] == 1
+
+
+def _dep8_records(tmp_path, iterations=(15368,), decode=False):
+    log = tmp_path / "server.stdout.log"
+    records, lines = [], []
+    for dp in range(8):
+        lines.append(f"vllm-step-anchor dp={dp} wall=998 sync_us=90 pid={123 + dp}")
+        n = 79 + dp
+        ctx, tokens = (0, 0) if decode else (6, 22138)
+        for j, i in enumerate(iterations):
+            t = 1000 + .010 * j + .0001 * dp
+            lines.append(f"vllm-step dp={dp} i={i} start={t} end={t + .010} gpu_ms=10 ctx_reqs={ctx} "
+                         f"ctx_tokens={tokens} gen_reqs={n} gen_tokens={6*n} dummy=0 read=1001")
+        r = _bins_record(f"Agent {10 - dp}", 0, 3000000 + 100000 * dp, 0 if decode else 22114, 10, 5, 1)
+        r["pid"] = 123 + dp
+        r["shape"].update(decode_requests=n + ctx, query_tokens=768 if decode else 22624 + 32 * dp)
+        if decode:
+            r["joint_type"] = "decode-only"
+        records.append(r)
+    log.write_text("\n".join(lines))
+    return log, records
+
+
+def test_vllm_indexed_work_and_prep(tmp_path):
+    log, records = _dep8_records(tmp_path)
+    prep = _bins_record("Agent 10", 0, 0, 0, 3, 1, 0)
+    prep.update(pid=123, shape={}, joint_type="prefill-only")
+    records.append(prep)
+    proxy, _ = kc.step_passes(records, prep_ms=100)
+    ps, info = kc.step_passes(records, prep_ms=100, vllm_log=log)
+    p, = ps
+    assert info["merged_prep"] == 1 and info["agent_ranks"]["Agent 10"] == 0
+    assert p["iteration"] == 15368 and p["rows"][0] == 79 and p["context_requests"][0] == 6
+    assert p["tokens"][0] == 22138 and p["rejection_rows"][0] == 85 and p["inferred_prompt"][0] == 22114
+    assert p["wall_ms"] == proxy[0]["wall_ms"] and p["views"]["mean"] == proxy[0]["views"]["mean"]
+    assert info["windows"][0]["rows"] == sum(range(79, 87))
+    assert "inferred" in info["work_source"]
+
+
+def test_vllm_duplicate_pass_and_grid_warning(tmp_path):
+    log, records = _dep8_records(tmp_path)
+    records[0]["symbols"]["verify\t_rejection_kernel"] = [1, 0]
+    assert "Inferred" in kc.step_passes(records)[1]["shape_warning"]
+    duplicate = [dict(r, start_ns=r["start_ns"] + 10000000, start_utc_epoch=r["start_utc_epoch"] + .010)
+                 for r in records]
+    ps, info = kc.step_passes(records + duplicate, vllm_log=log)
+    assert not ps and info["dropped"] == {"reused_or_reversed": 2}
+
+
+def test_vllm_decode_rows_and_split_edge(tmp_path):
+    log, records = _dep8_records(tmp_path, decode=True)
+    clipped = [dict(r, window_index=1) for r in records[:-1]]
+    ps, info = kc.step_passes(records + clipped, decode_rows=True, vllm_log=log)
+    assert len(ps) == 1 and ps[0]["T"] == sum(range(79, 87)) and info["few_rank_records"] == 7
+    assert ps[0]["query_slots"][0] == 768 and ps[0]["generation_tokens"][0] == 474
+
+
+@pytest.mark.parametrize("fault", ["ambiguous", "fragment", "wrong_grid", "wrong_end", "no_clock", "no_pid",
+                                   "rank_swap", "missing_timer", "gap", "duplicate"])
+def test_vllm_no_substitution(tmp_path, fault):
+    indices = {"ambiguous": (1, 2), "gap": (1, 3), "duplicate": (1, 1)}.get(fault, (1,))
+    log, records = _dep8_records(tmp_path, indices)
+    if fault == "fragment":
+        records[0]["shape"] = {}
+    if fault == "wrong_grid":
+        records[0]["shape"]["decode_requests"] = 79
+    if fault == "wrong_end":
+        records[0]["wall_ms"] = 100
+    if fault == "rank_swap":
+        records[0]["pid"], records[1]["pid"] = records[1]["pid"], records[0]["pid"]
+    if fault == "missing_timer":
+        log.write_text(log.read_text().split("vllm-step dp=7")[0])
+    if fault in ("no_pid", "no_clock"):
+        del records[0]["pid" if fault == "no_pid" else "start_utc_epoch"]
+    if fault in ("no_pid", "no_clock", "missing_timer", "gap", "duplicate"):
+        with pytest.raises(ValueError, match="needs|timer"):
+            kc.step_passes(records, vllm_log=log)
+    else:
+        ps, info = kc.step_passes(records, vllm_log=log)
+        reason = {"ambiguous": "ambiguous", "fragment": "missing_body"}.get(fault, "unmatched")
+        assert not ps and info["dropped"] == {reason: 1}
 
 
 def test_step_bins_passes_tokens_setter_and_excess(tmp_path):
