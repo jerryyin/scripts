@@ -12770,9 +12770,11 @@ def _observer_events(path, dp, role, counts):
     """Read one v1 stream. A truncated stream cannot certify even a zero drop count."""
     import json
     pid = int(path.stem.split("-")[-1])
-    last, closed = 0, False
+    last, closed, unindexed = 0, False, 0
     with path.open() as f:
         for seq, line in enumerate(f, 1):
+            if not line.endswith("\n"):
+                raise ValueError(f"{path.name}:{seq}: partial line")
             e = json.loads(line)
             phase = e["phase"]
             if (phase not in ("open", "close", "receive", "add", "schedule", "finish", "terminal", "result", "send",
@@ -12781,13 +12783,18 @@ def _observer_events(path, dp, role, counts):
                                                            "output", "experts"))
                     or closed or (seq == 1) != (phase == "open") or e["v"] != 1 or e["seq"] != seq
                     or (e["role"], e["dp"], e["pid"]) != (role, dp, pid)
+                    or type(e["mono_ns"]) is not int or type(e["wall_ns"]) is not int
                     or e["mono_ns"] < last or e["wall_ns"] <= 0 or e["dropped"]):
                 raise ValueError(f"{path.name}:{seq}: identity, clock, sequence or drops ({e['dropped']})")
             last = e["mono_ns"]
             counts[phase] += 1
+            if phase == "timer" and e["i"] is None:
+                unindexed += 1
             if phase == "close":
                 closed = True
-                for field in ("live", "batches", "ready", "intake", "active", "missing_timers", "windows"):
+                if type(e["missing_timers"]) is not int or e["missing_timers"] != unindexed:
+                    raise ValueError(f"{path.name}: missing_timers={e['missing_timers']}, unindexed={unindexed}")
+                for field in ("live", "batches", "ready", "intake", "active", "windows"):
                     if e[field]:
                         raise ValueError(f"{path.name}: partial close: {field}={e[field]}")
             yield e
@@ -12795,26 +12802,46 @@ def _observer_events(path, dp, role, counts):
         raise ValueError(f"{path.name}: missing close")
 
 
-def _observer_timers(db, path, dp, role, counts):
+def _observer_timers(db, path, dp, role, counts, first_send=None):
     """Index a worker by the wire call ID (local executor: core batch key). Replies may arrive later."""
     import json
     active, index, last_start, last_rpc = None, 0, -1, -1
     mp = role == "worker"
+    startup = True
+    startup_timers = startup_empty = 0
     for e in _observer_events(path, dp, role, counts):
         phase = e["phase"]
+        if not mp and phase in ("receive", "add", "schedule"):
+            startup = False
         if phase == "dispatch":
             if active is not None or mp != (e["rpc"] is not None):
                 raise ValueError(f"rank {dp}: overlapping dispatch or wrong executor")
+            # compile_or_warm_up_model calls the worker directly, including empty cleanup.
+            # Only the enclosing RPC is visible. Service may begin with a dummy on this rank.
             if mp:
-                if e["rpc"] <= last_rpc or e["b"] is not None:
+                startup = startup and first_send is not None and e["rpc"] < first_send["rpc"]
+                if (type(e["rpc"]) is not int or e["rpc"] < 0 or e["rpc"] < last_rpc
+                        or (not startup and e["rpc"] == last_rpc) or e["b"] is not None):
                     raise ValueError(f"rank {dp}: invalid worker dispatch RPC {e['rpc']}")
-                last_rpc = e["rpc"]
+            else:
+                startup = startup and not e["dummy"] and e["b"] is None
+            if startup and (e["dummy"] or (mp and not e["mono_ns"] < first_send["start_ns"] <= first_send["mono_ns"])):
+                raise ValueError(f"rank {dp}: invalid startup dispatch")
+            if (bool(e["requests"]) != bool(e["tokens"]) or min(e["requests"], e["tokens"]) < 0
+                    or (e["b"] is not None and not e["tokens"])):
+                raise ValueError(f"rank {dp}: invalid dispatch work")
             if e["dummy"] or e["tokens"]:
                 active = e
+            elif startup:
+                if not startup_timers or (mp and e["rpc"] != last_rpc):
+                    raise ValueError(f"rank {dp}: unexplained startup cleanup")
+                startup_empty += 1
             elif mp:
                 db.execute("insert into empty values (?,?)", (dp, e["rpc"]))
+            if mp:
+                last_rpc = e["rpc"]
         elif phase == "timer":
-            if (not active or e["i"] != index or e["rpc"] != active["rpc"] or e["dummy"] != active["dummy"]
+            if (not active or e["rpc"] != active["rpc"] or e["dummy"] != active["dummy"]
                     or e["b"] != (active["seq"] if mp or e["dummy"] else active["b"])):
                 raise ValueError(f"rank {dp}: dispatch/timer mismatch at index {index}")
             graph = e.get("graph")
@@ -12822,6 +12849,15 @@ def _observer_timers(db, path, dp, role, counts):
             if graph is not None and (len(graph) != 5 or (not e["dummy"] and graph[1:3] != work)):
                 raise ValueError(f"rank {dp} index {index}: graph input differs from dispatch")
             sample = e.get("sample_rpc")
+            if startup:
+                if (e["i"] is not None or e["sample_rpc"] != e["rpc"]
+                        or (mp and e["mono_ns"] >= first_send["start_ns"])):
+                    raise ValueError(f"rank {dp}: invalid startup timer")
+                startup_timers += 1
+                active = None
+                continue
+            if type(e["i"]) is not int or e["i"] != index:
+                raise ValueError(f"rank {dp}: dispatch/timer mismatch at index {index}")
             if mp and not e["dummy"]:
                 if sample is None or sample <= last_rpc:
                     raise ValueError(f"rank {dp} index {index}: invalid sample RPC")
@@ -12846,7 +12882,7 @@ def _observer_timers(db, path, dp, role, counts):
             pending = [i for i, in db.execute("select i from timer where dp=? and lo is null order by i", (dp,))]
             if active or pending != e["pending"] or pending != list(range(index - len(pending), index)):
                 raise ValueError(f"rank {dp}: active dispatch or unexplained missing device indices")
-    return dict(timers=index, pending=pending)
+    return dict(timers=index, pending=pending, startup_timers=startup_timers, startup_empty=startup_empty)
 
 
 def _observer_rounds(db, log, ranks, width, anchors, windows, summary):
@@ -12997,6 +13033,8 @@ def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail):
     import json
     intake, requests, live, batches = {}, {}, {}, {}
     last_rpc = -1
+    empty_scheduled = empty_pending = 0
+    local_cleanup = summary["ranks"][dp]["startup_empty"] if not mp else 0
 
     def complete(key):
         req = requests[key]
@@ -13064,6 +13102,7 @@ def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail):
                 requests[key]["totals"]["preemptions"] += 1
             if not e["rows"]:
                 counts["empty_schedules"] += 1
+                empty_scheduled += 1
                 continue
             members = {r[0]: r for r in e["rows"]}
             if len(members) != len(e["rows"]):
@@ -13087,7 +13126,15 @@ def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail):
         elif phase == "dispatch" and not mp:
             if e["dummy"]:
                 _observer_batch(db, dp, seq, True, [], counts)
-            elif e["tokens"]:
+            elif not e["tokens"]:
+                if local_cleanup:
+                    local_cleanup -= 1
+                elif empty_scheduled:
+                    empty_scheduled -= 1
+                    empty_pending += 1
+                else:
+                    raise ValueError(f"rank {dp}: unscheduled empty dispatch")
+            elif e["b"] is not None:
                 batch = batches[e["b"]]
                 batch["step"] = _observer_batch(db, dp, e["b"], False, batch["schedule"]["rows"], counts)
         elif phase == "send":
@@ -13098,8 +13145,10 @@ def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail):
             if method == "execute_dummy_batch" and b is None:
                 _observer_batch(db, dp, rpc, True, [], counts)
             elif method == "execute_model" and b is None:
-                if not db.execute("delete from empty where dp=? and wire=?", (dp, rpc)).rowcount:
+                if not empty_scheduled or not db.execute("delete from empty where dp=? and wire=?", (dp, rpc)).rowcount:
                     raise ValueError(f"rank {dp}: unmatched empty dispatch {rpc}")
+                empty_scheduled -= 1
+                empty_pending += 1
             elif method == "execute_model" and b in batches and "step" not in batches[b]:
                 batch = batches[b]
                 batch["step"] = _observer_batch(db, dp, rpc, False, batch["schedule"]["rows"], counts)
@@ -13130,8 +13179,10 @@ def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail):
                         finish(key, req["rid"], result[6])
                     else:
                         complete(key)
-            elif e["rows"]:
+            elif e["rows"] or not empty_pending:
                 raise ValueError(f"rank {dp}: result without a batch")
+            else:
+                empty_pending -= 1
             for key, rid, emitted, reason in e["extra"]:
                 if key is None or live.get(rid) != key:
                     counts["unattributed_extra"] += 1
@@ -13140,6 +13191,8 @@ def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail):
                     requests[key]["totals"]["extra_emitted"] += emitted
                     if reason:
                         finish(key, rid, reason)
+    if empty_scheduled or empty_pending:
+        raise ValueError(f"rank {dp}: incomplete empty dispatch or result")
     if intake or requests or batches:
         raise ValueError(f"rank {dp}: outstanding receives={len(intake)}, requests={len(requests)}, batches={len(batches)}")
 
@@ -13193,7 +13246,13 @@ def vllm_observer_join(point, events, ranks, width, windows, requests_out, batch
         for dp in range(ranks):
             path = streams[dp, role]
             anchors[dp] = int(path.stem.split("-")[-1])
-            summary["ranks"][dp] = _observer_timers(db, path, dp, role, counts if mp else collections.Counter())
+            first_send = None
+            if mp:
+                core = _observer_events(streams[dp, "core"], dp, "core", collections.Counter())
+                with contextlib.closing(core):
+                    first_send = next((e for e in core if e["phase"] == "send"), None)
+            summary["ranks"][dp] = _observer_timers(db, path, dp, role, counts if mp else collections.Counter(),
+                                                    first_send)
         counts["pending"] = sum(len(r["pending"]) for r in summary["ranks"].values())
         if len({r["timers"] for r in summary["ranks"].values()}) != 1:
             raise ValueError("unequal rank timer counts at shutdown")

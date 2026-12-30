@@ -721,7 +721,21 @@ def test_observer_local_delayed_results_and_reuse(tmp_path):
     spec.loader.exec_module(producer)
     files = producer.EVENT_FAKE.copy()
     files["vllm/distributed/parallel_state.py"] += "\n        def get_dp_group(): return type('Group', (), {'rank_in_group': 0})\n"
-    run = producer.StepRecordHookTest().run_driver(tmp_path, "1", files, producer.EVENT_DRIVER, events=True)
+    init = """
+worker.execute_model(NS(num_scheduled_tokens={"init": 2}, total_num_scheduled_tokens=2, iteration_details=None))
+worker.sample_tokens(None)
+worker.execute_model(NS(num_scheduled_tokens={}, total_num_scheduled_tokens=0, iteration_details=None))
+"""
+    empty = """
+scheduler.batch = NS(num_scheduled_tokens={}, total_num_scheduled_tokens=0, iteration_details=None,
+                     scheduled_new_reqs=[], preempted_req_ids=None)
+batch = scheduler.schedule()
+worker.execute_model(batch)
+scheduler.update_from_output(batch, NS(req_ids=[], sampled_token_ids=[], groups={},
+                                      num_drafted_tokens_per_req=None, num_verified_tokens_per_req=None))
+"""
+    driver = producer.EVENT_SETUP + init + empty + producer.EVENT_DRIVER.removeprefix(producer.EVENT_SETUP)
+    run = producer.StepRecordHookTest().run_driver(tmp_path, "1", files, driver, events=True)
     assert run.returncode == 0, run.stderr
     (tmp_path / "server.stdout.log").write_text(run.stdout)
     (tmp_path / "aiperf").mkdir()
@@ -730,6 +744,8 @@ def test_observer_local_delayed_results_and_reuse(tmp_path):
     out = tmp_path / "requests"
     summary = batch_log.vllm_observer_join(tmp_path, tmp_path, 1, 6, [("sending", 3, 10**19)], out)
     a, b, replacement = [json.loads(l) for l in out.read_text().splitlines()]
+    assert summary["counts"]["empty_schedules"] == 1
+    assert summary["ranks"][0]["startup_timers"] == summary["ranks"][0]["startup_empty"] == 1
     assert a["client"]["x_request_id"] == "first" and a["group"] == "warmup"
     assert a["cache"] == [5, 0, 3]
     assert a["exposure"]["M"]["rows"] == 1 and a["exposure"]["P"]["prompt"] == 3
@@ -741,7 +757,7 @@ def test_observer_local_delayed_results_and_reuse(tmp_path):
     assert summary["counts"]["joined_timers"] == 3 and summary["counts"]["terminal_rids"] == 1
 
 
-def _observer_point(point):
+def _observer_point(point, startup=False):
     """Four synchronized indices. One warmup, a cached prompt, mixed on a peer, decode across the cutoff."""
     h = hook()
     root = point / "aiperf"
@@ -764,15 +780,27 @@ def _observer_point(point):
     (root / "profile_export.jsonl").write_text("".join(json.dumps(e) + "\n" for e in exports))
     lines, streams = [], {}
     for dp in range(8):
+        mono = 0
+
         def emit(role, phase, **kw):
+            nonlocal mono
             stream = streams.setdefault((dp, role), [])
             seq = len(stream) + 1
+            mono += 2
+            if phase == "send":
+                kw["start_ns"] = mono - 1
             stream.append(dict(v=1, role=role, pid=10 * dp + (1 if role == "core" else 2), dp=dp, seq=seq,
-                               mono_ns=seq, wall_ns=seq, phase=phase, dropped=0, **kw))
+                               mono_ns=mono, wall_ns=10**18 + mono, phase=phase, dropped=0, **kw))
             return seq
 
         emit("core", "open")
         emit("worker", "open")
+        if startup and dp in (0, 2):
+            # Nested execute/sample pairs and cleanup share one enclosing compile RPC.
+            for n in (2, 6):
+                dispatch = emit("worker", "dispatch", dummy=False, b=None, rpc=7, requests=1, tokens=n)
+                emit("worker", "timer", i=None, rpc=7, sample_rpc=7, b=dispatch, dummy=False)
+            emit("worker", "dispatch", dummy=False, b=None, rpc=7, requests=0, tokens=0)
         lines.append(h.ANCHOR_LINE.format(dp=dp, wall=998., sync_us=20, pid=10 * dp + 2))
         rid = "chatcmpl-" + xid + "-0" if dp == 0 else f"server-{dp}"
         if dp < 3:
@@ -797,10 +825,17 @@ def _observer_point(point):
                 replies.append(rpc + 4)
                 raw, after = (1, 1) if prefill else (3, 3) if i == 2 else (4, 2)
                 reason = "STOP" if dp or i == 3 else None
+                if startup and dp == 2:
+                    # An empty schedule goes out before the previous result comes back.
+                    emit("core", "schedule", rows=[], admitted=[], preempted=[])
+                    emit("core", "send", method="execute_model", rpc=rpc + 5, b=None)
                 emit("core", "result", b=b, get_ns=[1, 2], extra=[],
                      rows=[[key, None if prefill else 5, None if prefill else 4, raw, after, after, reason, cache]])
             emit("worker", "timer", i=i, rpc=rpc, sample_rpc=rpc + 4 if real else None, b=dispatch, dummy=not real,
                  graph=["FULL", 1, n, 2, 12] if real else None)
+            if startup and dp == 2 and real:
+                emit("worker", "dispatch", dummy=False, b=None, rpc=rpc + 5, requests=0, tokens=0)
+                emit("core", "result", b=None, rows=[], extra=[], get_ns=[3, 4])
             lo = t * 10**9 + dp * 100_000
             ms = 10 if dp == 0 else 18
             devices.append(dict(i=i, start_ns=lo, end_ns=lo + ms * 10**6))
@@ -814,7 +849,7 @@ def _observer_point(point):
             emit("worker", "device", **device)
         for role in ("worker", "core"):
             emit(role, "close", pending=[], active=False, live=0, intake=0, batches=0, windows=0, ready=0,
-                 missing_timers=0)
+                 missing_timers=2 if startup and role == "worker" and dp in (0, 2) else 0)
     (point / "server.stdout.log").write_text("\n".join(lines))
     return streams
 
@@ -854,6 +889,68 @@ def test_observer_indexed_exposure(tmp_path, capsys):
     assert [(r["timer"]["wire"], r["timer"]["sample"], r["timer"]["i"]) for r in detail[:3]] == [
         (81, 85, 1), (91, 95, 2), (101, 105, 3)]
     assert detail[1]["timer"]["graph"] == ["FULL", 1, 6, 2, 12]
+
+
+def test_observer_startup_before_dummy_and_real(tmp_path, capsys):
+    streams = _observer_point(tmp_path, startup=True)
+    assert _join_events(tmp_path, streams) == 0
+    got = json.loads(capsys.readouterr().out)
+    for dp in ("0", "2"):
+        assert got["ranks"][dp] == dict(startup_timers=2, startup_empty=1, timers=4, pending=[])
+    assert got["counts"]["joined_timers"] == 32 and got["counts"]["empty_schedules"] == 1
+    assert got["rounds"]["warmup/P"]["prompt"] == 3
+    assert got["groups"]["warmup"]["emitted"] == 1
+    batches = [json.loads(line) for line in (tmp_path / "batches").read_text().splitlines()]
+    assert [(b["dp"], b["timer"]["i"]) for b in batches] == [(0, 1), (0, 2), (0, 3), (1, 2), (2, 0)]
+
+
+def test_observer_startup_rejects_unexplained_loss(tmp_path, capsys):
+    import pytest
+    for j, (role, phase, changes, message) in enumerate([
+        ("worker", "close", dict(missing_timers=1), "missing_timers"),
+        ("worker", "close", dict(missing_timers=3), "missing_timers"),
+        ("core", "close", dict(missing_timers=2), "missing_timers"),
+        ("worker", "timer", dict(i=0), "startup"),
+        ("worker", "timer", dict(sample_rpc=8), "startup"),
+        ("worker", "timer", dict(b=42), "dispatch/timer"),
+        ("core", "send", dict(start_ns=12), "startup"),
+        ("core", "send", dict(rpc=7), "dispatch/timer"),
+        ("worker", "dispatch", dict(dropped=1), "drops"),
+    ]):
+        point = tmp_path / str(j)
+        point.mkdir()
+        streams = _observer_point(point, startup=True)
+        next(r for r in streams[0, role] if r["phase"] == phase).update(changes)
+        with pytest.raises(SystemExit):
+            _join_events(point, streams)
+        assert message in capsys.readouterr().err, j
+        assert not (point / "requests").exists() and not (point / "batches").exists()
+
+
+def test_observer_loss_after_startup(tmp_path, capsys):
+    import pytest
+    for case in ("timer", "result", "rpc"):
+        point = tmp_path / case
+        point.mkdir()
+        streams = _observer_point(point, startup=True)
+        worker, core = streams[2, "worker"], streams[2, "core"]
+        if case == "timer":
+            # A real sample lost its timer. The observer still counts the null index at close.
+            next(r for r in worker if r["phase"] == "timer" and r["i"] == 0)["i"] = None
+            worker[-1]["missing_timers"] += 1
+            message = "dispatch/timer"
+        elif case == "result":
+            core.remove(next(r for r in core if r["phase"] == "result" and r["b"] is None))
+            for seq, row in enumerate(core, 1):
+                row["seq"] = seq
+            message = "incomplete empty"
+        else:
+            next(r for r in worker if r["phase"] == "dispatch" and r["dummy"])["rpc"] = 76
+            message = "invalid worker dispatch RPC"
+        with pytest.raises(SystemExit):
+            _join_events(point, streams)
+        assert message in capsys.readouterr().err
+        assert not (point / "requests").exists() and not (point / "batches").exists()
 
 
 def test_observer_unread_tail(tmp_path, capsys):

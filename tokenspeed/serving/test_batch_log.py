@@ -623,6 +623,19 @@ def test_membership_gap_summary_and_observer_timestamps(tmp_path):
     assert observer == dict(default, start_ns=1234567890123456789, end_ns=None)
 
 
+def test_vllm_observer_rejects_unterminated_close(tmp_path):
+    import collections
+    import pytest
+    path = tmp_path / "events-0-9.jsonl"
+    fields = dict(v=1, role="worker", pid=9, dp=0, dropped=0, wall_ns=10**18)
+    opened = dict(fields, phase="open", seq=1, mono_ns=10)
+    closed = dict(fields, phase="close", seq=2, mono_ns=11, live=0, batches=0, ready=0, intake=0,
+                  active=False, missing_timers=0, windows=0, pending=[])
+    path.write_text(json.dumps(opened) + "\n" + json.dumps(closed))
+    with pytest.raises(ValueError, match="partial line"):
+        list(batch_log._observer_events(path, 0, "worker", collections.Counter()))
+
+
 def _ts_fixture(point):
     import sqlite3
     from contextlib import closing
