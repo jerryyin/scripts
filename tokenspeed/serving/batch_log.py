@@ -438,6 +438,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            aiperf.log. Use a drained warmup and a log with every dispatch and full precision acceptance averages.
            vLLM defaults to indexed dispatch and endpoint totals. With --events-dir DIR --requests-out FILE
            [--batches-out FILE], join the closed step observer instead. NS defaults to the recorded sending end then.
+           With --membership, test per-rank allocations on synthetic overlap runs, including indexed vLLM
+           timers with sticky correlation-ID routing. See README for assumptions and counter checks.
        batch_log.py startup LOG [--engine tokenspeed|vllm] [--json]
            what a server's startup log says shapes a step, one row per finding with the log line it came from
            (STARTUP_RULES, STARTUP_RULE): TokenSpeed (read up to its first batch line): the decode-graph batch
@@ -9528,18 +9530,19 @@ POOL_GAUGES = ("kv_cache_resident_usage_perc", "num_resident_kv_tokens", "num_us
 POOL_COUNTERS = ("cache_releases", "cache_hit_tokens", "prefix_prompt_tokens")
 
 
-def aiperf_request_records(export, chunks=False, work=False):
+def aiperf_request_records(export, chunks=False, work=False, gap_summary=False):
     """The one reader of an AIPerf profile_export.jsonl's records (aiperf_window takes its window from it), all
     phases, as {"x_request_id", "cid" (x_correlation_id, a session; subagents carry their own), "conversation_id",
     "turn_index", "agent_depth", "phase" (benchmark_phase, profiling when absent), "error" (the record has one),
     "start" / "end" (epoch seconds, None when absent), "ttft_s" (time_to_first_token, None when absent), "isl"
     (input_sequence_length), "cache_read" (usage_prompt_cache_read_tokens)}, in file order; with `chunks` also "osl"
     (output_sequence_length, 0 when absent), "itl_ms" (inter_token_latency, None when absent: OSL < 2) and "icl_ms"
-    (inter_chunk_latency, [] when absent), for aiperf_chunk_records. With work, read osl and cancelled only as extras."""
-    return list(_iter_aiperf_request_records(export, chunks, work))
+    (inter_chunk_latency, [] when absent), for aiperf_chunk_records. With work, read osl and cancelled.
+    gap_summary retains the content gap count, summed ms and inter-token latency."""
+    return list(_iter_aiperf_request_records(export, chunks, work, gap_summary=gap_summary))
 
 
-def _iter_aiperf_request_records(export, chunks=False, work=False, timestamps=False):
+def _iter_aiperf_request_records(export, chunks=False, work=False, timestamps=False, gap_summary=False):
     import json
     with open(export) as fh:
         for line in fh:
@@ -9559,6 +9562,9 @@ def _iter_aiperf_request_records(export, chunks=False, work=False, timestamps=Fa
                    "cache_read": val("usage_prompt_cache_read_tokens")}
             if work:
                 row.update(osl=val("output_sequence_length"), cancelled=bool(md.get("was_cancelled")))
+            if gap_summary:
+                gaps = val("inter_chunk_latency") or []
+                row.update(gaps=len(gaps), gap_sum=sum(gaps), itl_ms=val("inter_token_latency"))
             if chunks:
                 row.update({"osl": val("output_sequence_length") or 0, "itl_ms": val("inter_token_latency"),
                             "icl_ms": val("inter_chunk_latency") or []})
@@ -13263,6 +13269,593 @@ def _export_group(r, stop):
     return "sending" if r.get("end_ns", r["end"]) <= stop else "drain"
 
 
+def _membership_load(point, start, end, records, ranks, width, requests=None, averages=None, rounds=None, steps=None):
+    import numpy as np
+
+    index = {}
+    for r in records:
+        if r["phase"] != "profiling" or r["error"] or r["cancelled"]:
+            continue
+        key = r["x_request_id"]
+        if key in index:
+            raise ValueError("duplicate client request")
+        index[key] = r
+    t = []
+    ms = []
+    g = []
+    p = []
+    c = []
+    cache = []
+    context = []
+    missing = []
+    routes = collections.defaultdict(collections.Counter)
+    if steps is None:
+        for rd in rounds:
+            if start <= rd["ts"] < end:
+                t.append(rd["ts"])
+                ms.append(rd["ms"])
+                lines = [rd["lines"].get(d) for d in range(ranks)]
+                g.append([line_decode_rows(l) if l else 0 for l in lines])
+                p.append([line_prompt_tokens(l, width) if l else 0 for l in lines])
+                c.append([l.get("new_seq", 0) if l else 0 for l in lines])
+                context.append([l.get("avg_seq_len", 0) if l else 0 for l in lines])
+                cache.append([l.get("cached_token", 0) if l else 0 for l in lines])
+        for e in requests:
+            if not start <= e["ts"] < end:
+                continue
+            key = e["rid"][:36]
+            r = index.setdefault(key, dict(x_request_id=key))
+            if e["kind"] == "finished":
+                avg = averages[e["rid"]]
+                y = e["completion_tokens"]
+                r.update(
+                    finish=e["ts"],
+                    verify=round((y - 1) / avg) if avg else 0,
+                    tokens=y,
+                    cached=e["cached_tokens"],
+                    prompt=e["prompt_tokens"],
+                    reason=e["finish_reason"],
+                )
+            else:
+                r.update(accepted=e["ts"], limit=e["max_new_tokens"])
+    else:
+        arrivals = collections.defaultdict(list)
+        with (point / "server.stdout.log").open() as fh:
+            for line in fh:
+                if "Consistent hash routing:" in line and (
+                    m := re.search(r"key='header:x-correlation-id:([^']+)' -> worker='[^']+@(\d+)'", line)
+                ):
+                    routes[m[1]][int(m[2])] += 1
+                    stamp = dt.datetime.fromisoformat(ANSI.sub("", line)[:19]).replace(tzinfo=dt.timezone.utc)
+                    arrivals[m[1]].append((stamp.timestamp(), int(m[2])))
+        exported = collections.defaultdict(list)
+        for r in sorted(records, key=lambda r: r["start"]):
+            exported[r["cid"]].append(r)
+        if set(exported) - set(arrivals):
+            raise ValueError("missing session routes")
+        for cid, events in arrivals.items():
+            clients = exported[cid]
+            if len(clients) > len(events):
+                raise ValueError("missing session turns")
+            for j, event in enumerate(events):
+                if j >= len(clients):
+                    missing.append((*event, end))
+                elif clients[j]["phase"] == "profiling" and clients[j]["x_request_id"] not in index:
+                    missing.append((*event, clients[j]["end"]))
+        ordered = sorted((s for s in steps if start <= s["start"] < end), key=lambda s: (s["i"], s["dp"]))
+        for i in range(0, len(ordered), ranks):
+            group = ordered[i : i + ranks]
+            t.append(min(s["start"] for s in group))
+            ms.append(sum(s["gpu_ms"] for s in group) / ranks)
+            g.append([s["gen_reqs"] for s in group])
+            p.append([s["ctx_tokens"] for s in group])
+            c.append([s["ctx_reqs"] for s in group])
+            if any(s["gen_reqs"] * width != s["gen_tokens"] for s in group):
+                raise ValueError("unexpected timer width")
+    return (
+        list(index.values()),
+        np.array(t),
+        np.array(ms, float),
+        np.array(g),
+        np.array(p),
+        np.array(c),
+        np.array(cache),
+        dict(routes),
+        np.array(context),
+        np.array(missing).reshape(-1, 3),
+    )
+
+
+def _terminal_domains(records, start, end, g, chunks, context, width):
+    """Necessary rank choices for contiguous rows plus a single discarded forward."""
+    import numpy as np
+    from itertools import combinations
+
+    size, ranks = g.shape
+    delta = np.diff(g, axis=0, prepend=np.zeros((1, ranks), int), append=np.zeros((1, ranks), int))
+    cap = np.vstack((np.zeros((1, ranks), int), chunks))
+    options = (cap[start] > 0) & (cap[end] > delta[end])
+    exits = collections.defaultdict(list)
+    for j, i in enumerate(end):
+        exits[i].append(j)
+    totals = [r["prompt"] + r["tokens"] for r in records]
+    checked = 0
+    for i, ids in exits.items():
+        if i == size or len(ids) > 12:
+            continue
+        for d in np.flatnonzero((delta[i] < 0) & (chunks[i - 1] == 0) & (chunks[i] == 0)):
+            # Context is rounded to 0.1. Survivors and leavers can each grow by at most one width.
+            diff = context[i - 1, d] * g[i - 1, d] - context[i, d] * g[i, d]
+            tol = 0.05 * (g[i - 1, d] + g[i, d]) + 1e-5
+            choices = [
+                s
+                for s in combinations(ids, -delta[i, d])
+                if diff - tol <= sum(totals[k] for k in s) <= diff + tol + width * g[i - 1, d]
+            ]
+            if not choices:
+                raise ValueError(f"impossible context drop at {i}, rank {d}")
+            checked += 1
+            options[ids, d] &= np.isin(ids, list(set().union(*choices)))
+    keys = {}
+    group = np.array([keys.setdefault(r.get("cid") or r["x_request_id"], len(keys)) for r in records])
+    history = []
+    while True:
+        shared = np.ones((len(keys), ranks), bool)
+        np.logical_and.at(shared, group, options)
+        options = shared[group]
+        n = options.sum(1)
+        if np.any(n == 0):
+            raise ValueError(f"empty rank domain for {np.sum(n == 0)} requests")
+        history.append(int(np.sum(n == 1)))
+        fixed = options & (n[:, None] == 1)
+
+        def counts(idx, mask):
+            result = np.zeros_like(delta)
+            np.add.at(result, idx, mask)
+            return result
+
+        low_in, low_out = counts(start, fixed), counts(end, fixed)
+        high_in, high_out = counts(start, options), counts(end, options)
+        upper = np.minimum(np.minimum(high_in, cap), delta + high_out)
+        lower = np.maximum(low_in, delta + low_out)
+        if (upper < lower).any():
+            raise ValueError("inconsistent rank constraints")
+        new = options & (fixed | ((upper[start] > low_in[start]) & ((upper - delta)[end] > low_out[end])))
+        must = options & ((lower[start] == high_in[start]) | ((lower - delta)[end] == high_out[end]))
+        if (must.sum(1) > 1).any():
+            raise ValueError("conflicting mandatory ranks")
+        new &= must | ~must.any(1)[:, None]
+        if np.array_equal(options, new):
+            break
+        options = new
+    return options, dict(context_checks=checked, sessions=len(keys), singles=history)
+
+
+def _rank_solution(records, start, end, options, g, p, cache, replay, output):
+    """Resolve remaining session ranks from the dispatch differences and prompt totals, check uniqueness."""
+    import numpy as np
+    from scipy.optimize import Bounds, LinearConstraint, milp
+    import warnings
+
+    ids = np.flatnonzero(options.sum(1) > 1)
+    rank = options.argmax(1)
+    if not len(ids):
+        return rank, dict(pre_output_alternatives=0, ambiguous=[]), rank
+    known = options & (options.sum(1) == 1)[:, None]
+    u, d = np.nonzero(options[ids])
+    j = ids[u]
+    keys = [r.get("cid") or r["x_request_id"] for r in records]
+    matrix, rhs = [], []
+
+    def constrain(row, total):
+        matrix.append(row)
+        rhs.append(total)
+
+    for k in sorted(set(keys[z] for z in ids)):
+        group = [z for z in ids if keys[z] == k]
+        constrain(j == group[0], 1)
+        for z in group[1:]:
+            for r in np.flatnonzero(options[z]):
+                constrain(((j == group[0]).astype(int) - (j == z)) * (d == r), 0)
+    diff = np.diff(g, axis=0, prepend=np.zeros((1, g.shape[1]), int), append=np.zeros((1, g.shape[1]), int))
+    np.subtract.at(diff, start, known)
+    np.add.at(diff, end, known)
+    for edge in np.union1d(start[ids], end[ids]):
+        for r in np.unique(d[(start[j] == edge) | (end[j] == edge)]):
+            constrain(((start[j] == edge).astype(int) - (end[j] == edge)) * (d == r), diff[edge, r])
+    cached = np.array([max(0, x["cached"] - replay) for x in records])
+    for work, budget in ((cached, cache), (np.array([x["prompt"] for x in records]) - cached, p)):
+        for r, count in enumerate(budget.sum(0) - work @ known):
+            constrain((d == r) * work[j], count)
+
+    def solve(cost):
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="Unrecognized options.*threads", category=RuntimeWarning)
+            res = milp(
+                cost,
+                integrality=1,
+                bounds=Bounds(0, 1),
+                constraints=LinearConstraint(A, rhs, rhs),
+                options=dict(threads=1, mip_rel_gap=0.0),
+            )
+        if not res.success or not np.array_equal(A @ np.rint(res.x), rhs):
+            raise ValueError("no checked integral assignment")
+        return np.rint(res.x).astype(bool)
+
+    A = np.array(matrix, dtype=int)
+    first = solve(np.zeros(len(j)))
+    rank[j[first]] = d[first]
+    prior = rank.copy()
+    info = dict(pre_output_alternatives=int(sum(first & ~solve(first.astype(float)))))
+    generated = np.array([x["tokens"] for x in records])
+    for r, count in enumerate(output - generated @ known):
+        constrain((d == r) * generated[j], count)
+    A = np.array(matrix, dtype=int)
+    first = solve(np.zeros(len(j)))
+    rank[j[first]] = d[first]
+    pinned = first.copy()
+    while True:
+        alt = solve(pinned.astype(float))
+        if not np.any(pinned & ~alt):
+            break
+        pinned &= alt
+    info["ambiguous"] = [records[k]["x_request_id"] for k in j[first & ~pinned]]
+    return rank, info, prior
+
+
+def _occupancy(start, count, rank, g):
+    import numpy as np
+
+    diff = np.zeros((len(g) + 1, g.shape[1]), int)
+    np.add.at(diff, (start, rank), 1)
+    np.add.at(diff, (start + count, rank), -1)
+    return diff[:-1].cumsum(0)
+
+
+def _trim_intervals(start, count, rank, g, minimum):
+    """Shorten the earliest ending optional tail at each overflow, preserving mandatory prefixes."""
+    import numpy as np
+
+    stop = start + count
+    excess = _occupancy(start, count, rank, g) - g
+    for d in range(g.shape[1]):
+        ids = np.flatnonzero((rank == d) & (count > minimum))
+        for i in np.flatnonzero(excess[:, d] > 0):
+            while excess[i, d] > 0:
+                choices = ids[(start[ids] + minimum[ids] <= i) & (stop[ids] > i)]
+                if not len(choices):
+                    raise ValueError(f"mandatory prefix exceeds rank {d} at {i}")
+                j = choices[stop[choices].argmin()]
+                excess[i : stop[j], d] -= 1
+                stop[j] = i
+    return stop - start
+
+
+def _nearest_opening(t, chunks, first, rank, lag):
+    """Nearest boundary after the last prompt chunk, permitting lag from the overlap pipeline."""
+    import numpy as np
+
+    result = np.zeros(len(first), int)
+    for d in np.unique(rank):
+        mask = rank == d
+        cand = np.flatnonzero(chunks[:, d]) + 1
+        cand = cand[cand + lag < len(t)]
+        if not len(cand):
+            raise ValueError("no prompt opening")
+        times = t[cand + lag]
+        r = times.searchsorted(first[mask]).clip(0, len(times) - 1)
+        l = np.maximum(r - 1, 0)
+        result[mask] = cand[np.where(np.abs(first[mask] - times[l]) <= np.abs(first[mask] - times[r]), l, r)]
+    return result
+
+
+def _membership_scores(t, ms, prompt, first, start, n, y, actual, numerator, origin, g, rank, extra=0):
+    """Predict on a fixed set of requests. Use measured ITL only for validation."""
+    import numpy as np
+
+    def sums(x):
+        prefix = np.r_[0.0, x.cumsum()]
+        return prefix[start + n] - prefix[start]
+
+    if np.any(start < 0) or np.any(start + n + extra > len(t)):
+        raise ValueError("interval outside profile")
+    elapsed = sums(ms)
+    mixed = sums(ms * prompt)
+    span = max(first - origin + elapsed / 1000)
+    use = y > 0
+    itl = elapsed[use] / y[use]
+    observed = actual[use]
+
+    def band(values):
+        lo, hi = (percentile(values.tolist(), q) for q in (0.89, 0.91))
+        return (values >= lo) & (values <= hi)
+
+    left, right = band(observed), band(itl)
+    residual = _occupancy(start, n + extra, rank, g) - g
+    excess = np.maximum(residual, 0)
+    p90 = percentile(itl.tolist(), 0.9)
+    return dict(
+        span=span,
+        throughput=numerator / span / g.shape[1],
+        p90=p90,
+        interactivity=1000 / p90,
+        pooled=elapsed.sum() / y.sum(),
+        passes=n.sum(),
+        mixed=sums(prompt).sum(),
+        elapsed=elapsed.sum(),
+        mixed_ms=mixed.sum(),
+        excess=excess.sum(0),
+        excess_cells=(excess > 0).sum(),
+        unused=np.maximum(0, -residual).sum(),
+        band=[left.sum(), right.sum(), (left & right).sum()],
+        tail_ms=[(x[use][left] / y[use][left]).mean() for x in (elapsed, mixed)],
+        p99_error=percentile(np.abs(itl - observed).tolist(), 0.99),
+        late_10ms=np.sum(elapsed > actual * y + 10),
+    )
+
+
+def _membership(data, counters, forced, stop, replay, width, first_index=0):
+    import numpy as np
+
+    rows, t, ms, g, p, c, cache, routes, context, missing = data
+    ts = bool(len(context))
+
+    def arr(key):
+        return np.array([r[key] for r in rows])
+
+    success = [r for r in rows if "osl" in r]
+    size = len(success)
+    first = np.array([r["start"] + r["ttft_s"] for r in success])
+    origin = min(r["start"] for r in success)
+    total = sum(r["isl"] + r["osl"] for r in success)
+    y = np.array([r["osl"] - 1 for r in success])
+    gap = np.array([r["gaps"] for r in success])
+    actual = np.array([r["itl_ms"] or 0 for r in success])
+    positive = np.flatnonzero(y > 0)
+    ordered = positive[np.argsort(actual[positive])]
+    pos = 0.9 * (len(positive) - 1)
+    near = ordered[[int(pos), math.ceil(pos)]]
+    prompt = p.sum(1) > 0
+    ranks = g.shape[1]
+
+    def group(rank, work=None):
+        return np.bincount(rank, weights=work, minlength=ranks).astype(int)
+
+    def counter(key, reason=None):
+        v = np.zeros(ranks, int)
+        for labels, n in counters[key]:
+            if reason is None or labels.get("finished_reason") == reason:
+                v[int(labels["dp_rank" if ts else "engine"])] += int(n)
+        return v
+
+    if ts:
+        ms = ms.copy()
+        ms[-2:] = 0
+    client_end = max(r["end"] for r in success)
+    passes = [row for row in zip(t, prompt, g.sum(1), p.max(1), ms) if origin <= row[0] < client_end]
+    if ts:
+        passes = [(b[0], *a[1:]) for a, b in zip(passes, passes[ROUND_LAG:])]
+    old = _audit_replay([success[j] for j in positive], passes, forced, band=(0.89, 0.91), validate=True)
+    out = dict(
+        previous=old,
+        rows=g.sum(0),
+        prompt=p.sum(0),
+        chunks=c.sum(0),
+        total=total,
+        gap_count=gap.sum(),
+        gap_clock_max_ms=max(abs(r["gap_sum"] - (r["itl_ms"] or 0) * (r["osl"] - 1)) for r in success),
+        outside_width=[sum(y > 4 * gap), sum(y < 3 * gap - 2)],
+        measured=[max(r["end"] for r in success) - origin, percentile(actual[positive].tolist(), 0.9)],
+        rounds=len(t),
+        untimed_rows=g[-2:].sum() if ts else 0,
+    )
+    tests = out["tests"] = {}
+
+    def check(name, i, n, clock=ms, extra=0):
+        tests[name] = _membership_scores(t, clock, prompt, first, i, n, y, actual, total, origin, g, rank, extra)
+
+    if ts:
+        finish = t.searchsorted(arr("finish"))
+        counts = arr("verify")
+        starts = finish - counts - 1
+        if min(starts) < 1:
+            raise ValueError("missing prompt before inferred interval")
+        options, info = _terminal_domains(rows, starts, finish, g, c, context, width)
+        all_rank, solution, prior = _rank_solution(
+            rows, starts, finish, options, g, p, cache, replay, counter("tokenspeed:completion_tokens")
+        )
+        rank = all_rank[:size]
+        n = counts[:size]
+        inferred = starts[:size]
+        shape = _occupancy(starts, counts + 1, all_rank, g)
+        residual = shape - g
+        if residual.any():
+            raise ValueError("unexplained dispatch capacity")
+
+        def final(work):
+            v = np.zeros_like(g)
+            np.add.at(v, (starts - 1, all_rank), work)
+            return v
+
+        w = arr("prompt") - np.maximum(0, arr("cached") - replay)
+        h = arr("prompt") - w
+        unused = c - final(1)
+        if (unused < 0).any() or (t[starts - 1] < arr("accepted")).any():
+            raise ValueError("prompt deadline infeasible")
+        un = _occupancy(starts[size:], counts[size:], all_rank[size:], g).sum(1)
+        release = np.array([r["accepted"] for r in rows])
+
+        def prefix(work, budget):
+            possible = np.zeros_like(g)
+            np.add.at(possible, (t.searchsorted(release), all_rank), work)
+            return [
+                np.min((budget - final(work)).cumsum(0)),
+                np.min((possible - budget).cumsum(0)),
+                np.abs((budget - final(work)).sum(0)).sum(),
+            ]
+
+        out.update(
+            domains=info,
+            solution=solution,
+            rank_requests=group(all_rank),
+            rank_verify=group(all_rank, counts),
+            rank_output=group(all_rank, arr("tokens")),
+            prior_error=group(prior, arr("tokens")) - counter("tokenspeed:completion_tokens"),
+            unscored=group(all_rank[size:]),
+            unscored_verify=[un[t < stop].sum(), un[(t >= stop) & (t < stop + 30)].sum(), un[t >= stop + 30].sum()],
+            unscored_mixed=un[prompt].sum(),
+            unscored_ms=un @ ms,
+            prompt_checks=[prefix(w, p), prefix(h, cache)],
+            spare_chunks=unused.sum(),
+            declared_mismatch=sum(y + 1 != arr("limit")[:size]),
+            gaps_vs_passes=[sum(gap < n), sum(gap == n), sum(gap > n)],
+            output_raw=size + forced * n.sum(),
+            outside_terminal=[sum(y > 4 * n), sum(y < 3 * n - 2)],
+            shifted_l1=[np.abs(shape.sum(1) - np.roll(shape.sum(1), k)).sum() for k in (-1, 1)],
+        )
+        if not np.array_equal(group(all_rank, arr("tokens")), counter("tokenspeed:completion_tokens")):
+            raise ValueError("assigned terminal totals disagree with rank counters")
+        out["ambiguity_examples"] = [
+            [r["x_request_id"], starts[j], finish[j], r["prompt"], r["tokens"], all_rank[j]]
+            for j, r in enumerate(rows)
+            if r["x_request_id"] in solution.get("ambiguous", [])
+        ]
+        if np.any(inferred + n > len(t) - 2):
+            raise ValueError("untimed scored interval")
+        check("terminal", inferred, n)
+        check("own_gap", inferred, n, clock=np.r_[np.diff(t) * 1000, 0.0])
+        independent = _nearest_opening(t, c.sum(1)[:, None], first, np.zeros(size, int), 1)
+        out["first_misses"] = sum(independent != inferred)
+        out["first_error"] = _q_stats(((first - t[inferred + 1]) * 1000).tolist())
+        check("first", independent, n)
+        out["terminal_clock"] = _q_stats(((arr("finish")[:size] - t[inferred + n + 1]) * 1000).tolist())
+        out["rank_verify_gap"] = group(all_rank, counts) - counter("tokenspeed:spec_decode_num_drafts")
+        out["first_all_excess"] = np.maximum(
+            0, _occupancy(np.r_[independent, starts[size:]], counts + 1, all_rank, g) - g
+        ).sum(0)
+        out["gap_overrun"] = sum(independent + gap > len(t) - 2)
+        if not out["gap_overrun"]:
+            check("content", independent, gap)
+        assigned = inferred
+    else:
+        if any(len(v) != 1 for v in routes.values()):
+            raise ValueError("non-sticky route")
+        rank = np.array([next(iter(routes[r["cid"]])) for r in success])
+        nreq = counter("vllm:request_success", "length") + counter("vllm:request_success", "abort")
+        u = nreq - group(rank)
+        gen = counter("vllm:generation_tokens")
+        un = gen - group(rank, y + 1)
+        drafts = counter("vllm:spec_decode_num_drafts")
+        cuts = drafts + counter("vllm:spec_decode_num_accepted_tokens") + nreq - gen
+        assigned = _nearest_opening(t, c, first, rank, 0)
+        tail = np.zeros_like(c)
+        np.add.at(tail, (assigned - 1, rank), 1)
+        if (tail > c).any():
+            raise ValueError("insufficient prompt chunks")
+        out.update(
+            rank_requests=group(rank),
+            missing_routes=group(missing[:, 1].astype(int)),
+            unscored=u,
+            rank_output=gen,
+            unscored_output=un,
+            rank_verify=drafts,
+            cuts=cuts,
+            gap_verify=group(rank, gap),
+            routes=sum(sum(v.values()) for v in routes.values()),
+            sessions=len(routes),
+            missing_prompt=counter("vllm:prompt_tokens") - group(rank, arr("isl")),
+            spare_chunks=(c - tail).sum(),
+            first_error=_q_stats(((first - t[assigned]) * 1000).tolist()),
+            output_raw=size + forced * gap.sum(),
+        )
+        if not np.array_equal(u, out["missing_routes"]):
+            raise ValueError("unscored route count differs from rank counters")
+        out["aborts"] = counter("vllm:request_success", "abort")
+        out["rank_errors"] = counter("vllm:request_success", "length") - group(rank)
+        out["early_prompt"] = sum(t[assigned - 1] < arr("start"))
+        check("content", assigned, gap)
+        check("one_extra", assigned, gap, extra=1)
+        low, high = (y + 3) // 4, (y + 2) // 3
+        fitted = _trim_intervals(assigned, np.clip(gap, low, high), rank, g, low)
+        check("trim", assigned, fitted)
+        out["trimmed"] = group(rank, gap - fitted)
+        times = [np.sort(missing[missing[:, 1] == d, 0]) for d in range(ranks)]
+        deadlines = [np.sort(missing[missing[:, 1] == d, 2]) for d in range(ranks)]
+        ready = np.stack(
+            [s.searchsorted(t, side="right") - e.searchsorted(t, side="right") for s, e in zip(times, deadlines)],
+            axis=1,
+        )
+        slack = g - _occupancy(assigned, fitted, rank, g)
+        available = np.minimum(slack, ready)
+        reserve = drafts - group(rank, fitted)
+        lo, hi = (un - u + 3) // 4, (un + u) // 3
+        # Preserve the unscored rank budget while moving the cuts among scored requests.
+        target = np.minimum(available.sum(0), np.maximum(reserve, np.rint((un - u) / forced).astype(int)))
+        if np.any((target < lo) | (target > hi) | (target < reserve)):
+            raise ValueError("unscored rank envelope inconsistent")
+        out.update(
+            remaining=reserve,
+            available=available.sum(0),
+            lower=lo,
+            upper=hi,
+            target=target,
+            route_seconds=[missing[:, 0].min(), missing[:, 0].max()],
+        )
+        for label, sign in (("short", 1), ("long", -1)):
+            n = fitted.copy()
+            for d, need in enumerate(target - reserve):
+                ids = np.flatnonzero((rank == d) & (n > low))
+                order = np.argsort(sign * ms[assigned[ids] + n[ids] - 1], kind="stable")
+                n[ids[order[:need]]] -= 1
+            if not np.array_equal(drafts - group(rank, n), target):
+                raise ValueError("unfilled rank budget")
+            check(label, assigned, n)
+            tests[label]["near"] = [[int(n[k]), float(ms[assigned[k] : assigned[k] + n[k]].sum() / y[k])] for k in near]
+            tests[label]["different"] = int(np.sum(fitted != n))
+            tests[label]["clip_min"] = group(rank, np.maximum(0, 3 * n - y))
+            tests[label]["clip_max"] = group(rank, np.minimum(3, 4 * n - y))
+        mandatory = _occupancy(assigned, low, rank, g)
+        bound = np.minimum(high, len(g) - assigned)
+        for d in range(ranks):
+            full = np.r_[np.flatnonzero(mandatory[:, d] == g[:, d]), len(t)]
+            k = rank == d
+            bound[k] = np.minimum(bound[k], full[full.searchsorted(assigned[k] + low[k])] - assigned[k])
+        check("lower", assigned, low)
+        check("upper", assigned, bound)
+        out["fails"] = [int(i) for i in np.flatnonzero(reserve < lo)]
+        out["bad_gap"] = [[success[k]["x_request_id"], y[k], gap[k]] for k in np.flatnonzero(y > gap * 4)[:2]]
+        occ = _occupancy(assigned, gap, rank, g)
+        i, d = np.argwhere(occ > g)[0] if (occ > g).any() else (0, 0)
+        out["overflow"] = [i + first_index, d, occ[i, d], g[i, d]]
+        out["room_in_drain"] = np.minimum(g[t >= stop], ready[t >= stop]).sum(0)
+        out["unscored_send_bounds"] = [np.maximum(0, lo - out["room_in_drain"]).sum(), hi.sum()]
+        n = fitted
+    duration = np.r_[0.0, ms.cumsum()]
+    out["near_content"] = [[int(gap[k]), float(ms[assigned[k] : assigned[k] + gap[k]].sum() / y[k])] for k in near]
+    out["neighbors"] = [
+        [
+            success[k]["x_request_id"],
+            rank[k],
+            assigned[k] + first_index,
+            n[k],
+            gap[k],
+            y[k],
+            actual[k],
+            (duration[assigned[k] + n[k]] - duration[assigned[k]]) / y[k],
+        ]
+        for k in near
+    ]
+    fixed = np.ceil(y / forced).astype(int)
+    model_start = independent if ts else assigned
+    out["forced_overrun"] = np.maximum(0, model_start + fixed - len(t) + 2 * int(ts)).sum()
+    if not out["forced_overrun"]:
+        check("forced", model_start, fixed)
+    for test in tests.values():
+        test["error_total"] = test["throughput"] - total / out["measured"][0] / ranks
+        test["error_user"] = test["interactivity"] - 1000 / out["measured"][1]
+    return out
+
+
 def request_work_main(argv):
     import argparse, json, engine_logs
     from pathlib import Path
@@ -13279,7 +13872,12 @@ def request_work_main(argv):
     ap.add_argument("--events-dir", type=Path, help="vLLM only: join closed STEP_RECORD_EVENTS_DIR streams")
     ap.add_argument("--requests-out", type=Path, help="with --events-dir: new JSONL, one row per add key")
     ap.add_argument("--batches-out", type=Path, help="also stream each joined schedule, timer and result to new JSONL")
+    ap.add_argument("--membership", action="store_true", help="check rank allocations and fixed-cohort scores")
     a = ap.parse_args(argv)
+    if a.membership and (a.events_dir or a.requests_out or a.batches_out):
+        ap.error("--membership cannot be combined with observer input or output")
+    if a.membership and not (a.forced and 3 < a.forced < 4 and a.verify_rows == 6 and a.grace_s == 30):
+        ap.error("--membership requires a synthetic length between 3 and 4, width 6 and grace 30")
     root = a.point / "aiperf"
     metrics = engine_logs.read_aiperf_server_metrics(root / "server_metrics_export.json", a.endpoint)
     start, end = (metrics["phase_ns"][k] / 1e9 for k in ("start_ns", "end_ns"))
@@ -13321,7 +13919,7 @@ def request_work_main(argv):
             counters[key] += s["stats"]["total"]
             if name in ("tokenspeed:target_forward_dispatches", "tokenspeed:spec_decode_num_drafts"):
                 by_rank.setdefault(name, {})[labels["dp_rank"]] = s["stats"]["total"]
-    records = aiperf_request_records(root / "profile_export.jsonl", work=True)
+    records = aiperf_request_records(root / "profile_export.jsonl", work=True, gap_summary=a.membership)
     clients = collections.defaultdict(collections.Counter)
     for r in records:
         group = _export_group(r, stop)
@@ -13345,7 +13943,8 @@ def request_work_main(argv):
         result["warm_ranks"] = {name: [s["labels"]["dp_rank"] for s in warm["metrics"].get(name, {}).get("series", [])]
                                 for name in ("tokenspeed:spec_decode_num_drafts", "tokenspeed:generation_tokens")}
         drain_rounds = 0
-        for rd in dp_rounds(events):
+        rounds = dp_rounds(events)
+        for rd in rounds:
             if start <= rd["ts"] < end:
                 lines = rd["lines"]
                 d = dispatch[phase(rd["ts"])]
@@ -13383,7 +13982,15 @@ def request_work_main(argv):
                 dispatch[group].update(lines=1, rows=s["gen_reqs"], prompt=s["ctx_tokens"],
                                        gen_tokens=s["gen_tokens"], crossed=int(phase(s["start"]) != group))
     result["all_dispatch"] = sum(dispatch.values(), collections.Counter())
-    print(json.dumps(result, indent=2))
+    if a.membership:
+        series = {name: [(s["labels"], s["stats"]["total"]) for s in metric["series"]]
+                  for name, metric in metrics["metrics"].items() if metric["type"] == "counter"}
+        inputs = (dict(requests=requests, averages=averages, rounds=rounds) if a.engine == "tokenspeed"
+                  else dict(steps=steps))
+        data = _membership_load(a.point, start, end, records, a.ranks, a.verify_rows, **inputs)
+        result["membership"] = _membership(data, series, a.forced, stop, a.replay_window, a.verify_rows,
+                                           result.get("indices", [0])[0])
+    print(json.dumps(result, indent=2, default=lambda x: x.tolist()))
     return 0
 
 
