@@ -1487,6 +1487,15 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
         for (t, p, k), (n, ms) in sym.items():
             tops[t].append(dict(part=p, kernel=k, dispatches=n, total_ms=ms, us_per_dispatch=1e3 * ms / n))
         entry["symbols"] = {t: sorted(v, key=lambda x: -x["total_ms"])[:max(top, 1) * 4] for t, v in tops.items()}
+        # what the cut left out, by part (kernels, ms): --rebook names what it could not see (REBOOK_RULE)
+        cut = {}
+        for t, v in tops.items():
+            for x in sorted(v, key=lambda x: -x["total_ms"])[max(top, 1) * 4:]:
+                c = cut.setdefault(t, {}).setdefault(x["part"], [0, 0.0])
+                c[0] += 1
+                c[1] += x["total_ms"]
+        if cut:
+            entry["symbols_cut"] = cut
         if clock_offset is not None and aiperf:
             entry["aiperf"] = aiperf_window_tokens(aiperf, entry["steps_start_utc_epoch"], entry["steps_end_utc_epoch"])
         if clock_offset is not None and rounds_log:
@@ -5095,7 +5104,10 @@ REBOOK_RULE = (
     "and join TO per step type (kernels below a window's kernel list stay where the parts file booked them), and the "
     "saved decode/prefill attribution is recomputed from the moved parts on the same work (trace_attribution); wall, "
     "busy, idle and concurrent overlap do not change. It changes no parts file: a booking the baseline-verdict gate "
-    "keeps stays as it is, and a comparison states where it moved time")
+    "keeps stays as it is, and a comparison states where it moved time. A window's kernel list is its top 4 x --top "
+    "symbols a step type: the ms of FROM's kernels below that cut (symbols_cut, which --trace-json records from "
+    "2026-12-30) is each move's unlisted_ms, and a warning names it, since a kernel there that REGEX would match "
+    "stays in FROM (r3-tk3: _record_expert_load_kernel moved nothing at the default --top)")
 
 
 def rebook_side(res, rules):
@@ -5129,6 +5141,20 @@ def rebook_side(res, rules):
     move(ag["by_type"], lambda t: [x for x in ag.get("symbols", []) if x["step_type"] == t], True)
     for w in res.get("windows", []):
         move(w.get("by_type", {}), lambda t, w=w: (w.get("symbols") or {}).get(t, []), False)
+    unlisted = defaultdict(float)
+    for w in res.get("windows", []):
+        for t, parts in (w.get("symbols_cut") or {}).items():
+            for p, (_, ms) in parts.items():
+                unlisted[(t, p)] += ms
+    for i, (src, rx, dst) in enumerate(rules):
+        for t in sorted({t for t, p in unlisted if p == src}):
+            ms = unlisted[(t, src)]
+            for m in moves:
+                if m["rule"] == f"{src}:{rx}={dst}" and m["step_type"] == t:
+                    m["unlisted_ms"] = ms
+            print(f"kernel_components.py --rebook {src}:{rx}={dst}: {ms:.3f} ms of {src} kernels, {t}, are below the "
+                  f"windows' kernel lists (4 x --top) and were not searched; raise --top to include them",
+                  file=sys.stderr)
     at = ag.get("attribution")
     if at and moves:
         new = trace_attribution(ag, prefill_tokens=at.get("prefill_tokens"), output_tokens=at.get("output_tokens"))

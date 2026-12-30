@@ -4321,6 +4321,21 @@ def test_rebook_moves_kernels_between_parts():
     assert by["decode-only"]["wall_ms"] == res["aggregate"]["by_type"]["decode-only"]["wall_ms"]
     assert "| s | `indexer+topk:^Cijk_=router` | decode-only | 1 | 4.00 | 0.6000 |" in "\n".join(
         kc.rebook_markdown({"s": moves}))
+    assert all("unlisted_ms" not in m for m in moves)
+
+
+def test_rebook_names_the_kernels_below_the_window_lists(capsys):
+    """r3-tk3: a FROM kernel below a window's 4 x --top cut is not searched; the move says how many ms were not."""
+    sym = dict(step_type="decode-only", part="norms+elementwise", kernel="big", dispatches=10, total_ms=9.0,
+               us_per_dispatch=900.0)
+    win = {"window_index": 0, "agent": "Agent 2", "by_type": {"decode-only": {"steps": 10, "parts": {"norms+elementwise": 9.5}}},
+           "symbols": {"decode-only": [dict(sym)]}, "symbols_cut": {"decode-only": {"norms+elementwise": [1, 0.5]}}}
+    res = _steps_side((10, 20.0, 0.0, {"norms+elementwise": 9.5}), (1, 10.0, 0.0, {}), {"decode-only": 50}, 1000.0,
+                      symbols=[sym], windows=[win])
+    _, moves = kc.rebook_side(res, [("norms+elementwise", "^big$", "router")])
+    assert moves[0]["ms"] == pytest.approx(9.0) and moves[0]["unlisted_ms"] == pytest.approx(0.5)
+    assert "0.500 ms of norms+elementwise kernels, decode-only, are below the windows' kernel lists" in \
+        capsys.readouterr().err
 
 
 def test_symbol_sums_and_rank_work():
