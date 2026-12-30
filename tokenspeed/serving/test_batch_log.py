@@ -636,6 +636,303 @@ def test_vllm_observer_rejects_unterminated_close(tmp_path):
         list(batch_log._observer_events(path, 0, "worker", collections.Counter()))
 
 
+def _ts_fixture(point):
+    import sqlite3
+    from contextlib import closing
+    root, target = point / "aiperf", point / "events"
+    root.mkdir()
+    target.mkdir()
+    ns = 10**9
+    (root / "aiperf.log").write_text("PhaseRecordsStats(phase=CreditPhase.PROFILING, start_ns=10000000000, "
+                                     "sent_end_ns=14500000000, requests_end_ns=16000000000)\n")
+    phases = dict(warmup=dict(start_ns=7*ns, end_ns=9*ns), profiling=dict(start_ns=10*ns, end_ns=16*ns))
+    metrics = dict(counter=dict(type="counter", series=[dict(endpoint_url="engine", stats=dict(total=0))]))
+    (root / "server_metrics_export.json").write_text(json.dumps(dict(
+        summary=dict(phase_time_ranges=phases), metrics=metrics, warmup_metrics=metrics)))
+    xid = "12345678-1234-4321-8901-123456789abc"
+    wire = xid + "-01a2c7aa-f47d-76e5-ae7e-7938b995eadc"
+    exports = [
+        dict(metadata=dict(x_request_id=xid, benchmark_phase="profiling", phase_index=1, session_num=0,
+                           request_start_ns=10*ns, request_end_ns=15*ns),
+             metrics={k: dict(value=v) for k, v in dict(input_sequence_length=10, output_sequence_length=3,
+                     time_to_first_token=4000, usage_prompt_cache_read_tokens=5, inter_token_latency=500).items()}),
+        dict(metadata=dict(x_request_id="reuse", phase_index=1, session_num=1, was_cancelled=True)),
+        dict(metadata=dict(x_request_id="lost", phase_index=1, session_num=2), error="failed"),
+    ]
+    (root / "profile_export.jsonl").write_text("".join(json.dumps(r) + "\n" for r in exports))
+    with closing(sqlite3.connect(point / "credits")) as db:
+        batch_log._load_request_times_module()._credit_schema(db)
+        for j, key in enumerate([xid, "reuse", "lost", "abort"]):
+            db.execute("insert into attempts(phase_index,credit,request,cancelled) values(1,?,?,?)", (j, key, j in (1, 3)))
+            if j < len(exports):
+                db.execute("insert into exports(phase_index,credit,request,included) values(1,?,?,?)", (j, key, j == 0))
+        db.commit()
+    streams = {}
+    lines = []
+    # Two overlapping chunks, a verified row in a mixed round, a retired decode, then a peer-only prompt.
+    for dp in range(8):
+        control, forward, pid = [], [], 100 + dp
+        streams[target / f"control-{dp}-{pid}.jsonl"] = control
+        streams[target / f"forward-{dp}-{pid}.jsonl"] = forward
+        now = 10*ns
+
+        def emit(name, i, **kw):
+            stamp = now + (10 if name in ("verify", "finish", "commit", "send", "apply") and i else 0)
+            control.append(dict(event=name, index=i, phase="serve", dp=dp, wall_ns=stamp, mono_ns=stamp, **kw))
+
+        def admit(key, rid, prompt=10, pending=False):
+            emit("admit", 0, id=key, rid=rid, prompt=prompt, limit=3, pending_abort=pending)
+
+        def finish(i, key, rid, out, verifies, cache, terminal=True, verify=True):
+            emit("finish", i, id=key, rid=rid, committed=out, streamed=out, verifies=verifies, cached=cache,
+                 from_verify=verify, terminal=terminal, reason="length" if terminal else "abort",
+                 abort_code=None if terminal else 1)
+
+        emit("open", 0, verify_width=6)
+        if dp == 0:
+            admit(1, wire)
+        if dp == 1:
+            admit(1, "abort", 2)
+        if dp == 2:
+            admit(1, "peer", 1)
+        if dp == 3:
+            for k in (1, 2):
+                emit("abort", 0, id=None, rid="reuse", notify=False)
+                admit(k, "reuse", pending=True)
+                finish(0, k, "reuse", 0, 0, 0, False, False)
+        for i in range(1, 6):
+            now = (10 + i)*ns + dp
+            widths = [[3, 0, 0], [4, 0, 0], [6, 2, 0], [6, 0, 0], [0, 0, 1]][i-1] + [0]*5
+            sizes = [int(x > 0) for x in widths]
+            chunks = [int(0 < x < 6) for x in widths]
+            emit("agreement", i, begin_ns=now-2, returned_ns=now-1, tokens=widths, sizes=sizes, extends=chunks)
+            real, prompt = sizes[dp], chunks[dp]
+            if real:
+                lines.append(batch(10 + i, "Prefill" if prompt else "Decode", dp, running_req=1,
+                                   new_seq=prompt, new_token=widths[dp]))
+            full = [10, 2, 1][dp] if real else 0
+            prefix = 3 if i == 1 else 6 if i == 2 else 0
+            computed, cached = ((6 if i == 3 else 10), 5) if dp == 0 and i >= 3 else (0, 0)
+            emit("dispatch", i, rows=[[1, full + int(i == 4), computed, cached]]*real, input=[widths[dp]]*real,
+                 unresolved=[], prefix=[prefix]*prompt, prompt=[full]*prompt,
+                 replay=[2 if i == 1 else 0]*prompt, idle=not real)
+            f = dict(index=i, phase="serve", rows=real, first_id=1 if real else None, wall_ns=now+1, mono_ns=now+1,
+                     submitted_ns=now+3, sync_begin_ns=now+4 if real else None, sync_end_ns=now+5 if real else None,
+                     decode=["default", 4] if i == 4 else None, decode_ns=now+2 if i == 4 else None,
+                     prefill=[8, 4] if prompt else None, prefill_ns=now+2 if prompt else None)
+            forward.append(dict(event="forward", forward=f, dispatched=i))
+            if dp == 0 and i >= 2:
+                j = i - 1
+                emit("verify", j, lengths=[1 if j < 3 else 4], flags=None, begin_ns=now, returned_ns=now+5)
+                if j == 3:
+                    finish(j, 1, wire, 3, 1, 5)
+                emit("commit", j, rows=[[[0, 0, 5], [1, 0, 5], None, None][j-1]])
+                if j == 2:
+                    emit("send", i, rows=[[1, None, 1, 1, None]])
+                if j == 3:
+                    emit("send", i, rows=[[None, wire, 2, 3, "length"]])
+                    emit("apply", i, begin_ns=now, layers=[2, 3], map=[[0], [1]])
+            if real and dp:
+                if dp == 1:
+                    emit("abort", i, id=1, rid="abort", notify=False)
+                emit("verify", i, lengths=[1], flags=[0], begin_ns=now, returned_ns=now+5)
+                finish(i, 1, "abort" if dp == 1 else "peer", int(dp == 2), 0, 0, dp == 2)
+                emit("commit", i, rows=[None])
+                if dp == 2:
+                    emit("send", i, rows=[[None, "peer", 1, 1, "length"]])
+        if dp == 1:
+            forward[2], forward[3] = forward[3], forward[2]
+            forward[3]["dispatched"] = 4
+        now = 16*ns
+        emit("close", 5)
+        forward.append(dict(event="close", dispatched=5, forward=None))
+        for stream in (control, forward):
+            for seq, row in enumerate(stream, 1):
+                row.update(v=1, rank=dp, pid=pid, dropped=0, seq=seq)
+                row.setdefault("mono_ns", 16*ns + seq)
+                row.setdefault("wall_ns", 16*ns + seq)
+    (point / "server.stderr.log").write_text("".join(lines))
+    return streams
+
+
+def _ts_run(point, streams, credits=True):
+    for path, rows in streams.items():
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    return batch_log.request_work_main([str(point), "--engine", "tokenspeed", "--ranks", "8", "--replay-window", "2",
+                                        "--forced", "3.51",
+                                        "--events-dir", str(point / "events"), "--requests-out", str(point / "requests"),
+                                        "--batches-out", str(point / "batches"), "--grace-s", "0.25",
+                                        *(["--credit-db", str(point / "credits")] if credits else [])])
+
+
+def test_ts_observer_membership_and_exposure(tmp_path, capsys):
+    streams = _ts_fixture(tmp_path)
+    assert _ts_run(tmp_path, streams) == 0
+    got = json.loads(capsys.readouterr().out)
+    rows = [json.loads(l) for l in (tmp_path / "requests").read_text().splitlines()]
+    a, abort, peer, before, after = rows
+    assert a["bridge"] == "gateway_uuid" and a["attempt"]["credit"] == 0 and a["client"]["phase_index"] == 1
+    assert a["group"] == "drain" and a["totals"]["delivered"] == a["committed"] == 3
+    assert a["totals"]["clipped"] == 2 and a["totals"]["discarded"] == 1
+    assert a["totals"]["unused_samples"] == 5 and a["totals"]["context_sum"] == 41
+    assert a["totals"]["chunks"] == 2 and a["totals"]["prompt"] == 7 and a["totals"]["replay"] == 2
+    assert a["model"]["prompt_delta"] == a["model"]["replay_delta"] == a["model"]["outside_draw_support"] == 0
+    assert a["model"]["first"]["start"] == a["model"]["terminal"]["start"] == a["first_verify"] == 3
+    assert a["model"]["first"]["error_ns"] == 0 and a["model"]["trailing"]
+    assert a["model"]["verified_ns"] == a["model"]["mixed_ns"] == 10**9
+    exposure = a["exposure"]["verified/M"]
+    assert exposure["sending_ns"] == 500_000_000 and exposure["grace_ns"] == exposure["cancel_wait_ns"] == 250_000_000
+    assert a["exposure"]["discarded/D"]["untimed"] == 1
+    assert got["tail"]["thresholds"]["observed"] == [500]*3 and got["tail"]["counts"]["all_three"] == 1
+    assert abort["attempt"]["credit"] == 3 and abort["attempt"]["cancelled"] == 1
+    assert abort["group"] == "unexported" and abort["totals"]["aborts"] == 1
+    assert peer["group"] == "unmatched" and peer["totals"]["delivered"] == 1
+    assert before["id"] != after["id"] and before["bridge"] == after["bridge"] == "ambiguous"
+    assert got["unmatched_exports"] == {"cancelled": 1, "profiling_error": 1}
+    assert got["counts"]["abort_without_id"] == got["counts"]["pending_abort"] == 2
+    assert got["ranks"]["0"]["decode_padding_rows"] == 3 and got["ranks"]["7"]["idle"] == 5
+    assert got["updates"]["sending/apply"]["layers"] == 2
+    batches = [json.loads(l) for l in (tmp_path / "batches").read_text().splitlines()]
+    assert next(b["forward"]["prefill"] for b in batches if "forward" in b) == [8, 4]
+    assert exposure["apply_overlap_ns"] == 10 and exposure["no_graph"] == 1
+    assert [b["forward"]["index"] for b in batches if b.get("dispatch", {}).get("dp") == 1] == [1, 2, 3, 4, 5]
+
+
+def test_ts_observer_wrong_opening_and_missing_send(tmp_path, capsys):
+    streams = _ts_fixture(tmp_path)
+    export = tmp_path / "aiperf/profile_export.jsonl"
+    export.write_text(export.read_text().replace('"value": 4000', '"value": 3000'))
+    # Separate the wrong opening from the verified row by a different lagged duration.
+    log = tmp_path / "server.stderr.log"
+    log.write_text(log.read_text().replace(ts(13), ts(13.01)))
+    control = streams[tmp_path / "events/control-2-102.jsonl"]
+    control.pop(-2)
+    control[-1]["seq"] -= 1
+    assert _ts_run(tmp_path, streams, credits=False) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["counts"]["incomplete"] == 1 and summary["model"]["scored_first_miss"] == 1
+    a = json.loads((tmp_path / "requests").read_text().splitlines()[0])
+    assert a["model"]["first"]["start"] == 2 and a["model"]["terminal"]["matches"]
+    assert a["model"]["first"]["mixed_error_ns"] == -10_000_000
+    assert a["model"]["first"]["error_ns"] == -10_000_000
+    assert summary["model"]["scored_first_absolute_ns"] == 10_000_000
+
+
+def test_ts_observer_warmup_and_untimed_profile(tmp_path, capsys):
+    streams = _ts_fixture(tmp_path)
+    root = tmp_path / "aiperf"
+    metrics = root / "server_metrics_export.json"
+    data = json.loads(metrics.read_text())
+    phases = data["summary"]["phase_time_ranges"]
+    phases["warmup"]["end_ns"] = 14_100_000_000
+    phases["profiling"]["start_ns"] = 14_200_000_000
+    metrics.write_text(json.dumps(data))
+    log = root / "aiperf.log"
+    log.write_text(log.read_text().replace("start_ns=10000000000", "start_ns=14200000000"))
+    export = root / "profile_export.jsonl"
+    export.write_text(export.read_text().replace('"profiling"', '"warmup"').replace('"phase_index": 1', '"phase_index": 0'))
+    assert _ts_run(tmp_path, streams, credits=False) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["groups"]["warmup"]["verified"] == 1
+    assert summary["dispatch"]["serve/warmup/M"]["rounds"] == 1
+    assert summary["dispatch"]["serve/cancel_wait/P"]["untimed"] == 1
+    assert summary["tail"]["eligible"] == summary["tail"]["excluded"] == 0
+
+
+def test_ts_observer_batched_release_and_reused_wire(tmp_path, capsys):
+    streams = _ts_fixture(tmp_path)
+    rows = streams[tmp_path / "events/control-0-100.jsonl"]
+    live, released = [e for e in rows if e["event"] == "send"]
+    wire = released["rows"][0][1]
+    rows.remove(live)
+    released["rows"].insert(0, [None, wire, 1, 1, None])
+    # A new admission reuses the exact same wire while the old trailing row is in flight.
+    second = dict(next(e for e in rows if e["event"] == "admit"), id=2, index=4,
+                  mono_ns=released["mono_ns"], wall_ns=released["wall_ns"])
+    rows.insert(rows.index(released)+1, second)
+    for seq, row in enumerate(rows, 1):
+        row["seq"] = seq
+    assert _ts_run(tmp_path, streams) == 0
+    summary = json.loads(capsys.readouterr().out)
+    a, b = [json.loads(line) for line in (tmp_path / "requests").read_text().splitlines()[:2]]
+    assert a["bridge"] == b["bridge"] == "ambiguous"
+    assert a["totals"]["delivered"] == 3 and a["totals"]["discarded"] == 1
+    assert b["incomplete"] and "delivered" not in b["totals"]
+    assert summary["unmatched_exports"]["drain"] == summary["tail"]["excluded"] == 1
+
+
+def test_ts_observer_padding_and_unresolved_rows(tmp_path, capsys):
+    streams = _ts_fixture(tmp_path)
+    control = streams[tmp_path / "events/control-0-100.jsonl"]
+    next(e for e in control if e["event"] == "verify" and e["index"] == 4)["flags"] = [2]
+    peer = streams[tmp_path / "events/control-2-102.jsonl"]
+    next(e for e in peer if e["event"] == "dispatch" and e["index"] == 5).update(
+        rows=[None], unresolved=[[0, "unresolved"]])
+    peer[:] = [e for e in peer if e["event"] not in ("finish", "send")]
+    for seq, e in enumerate(peer, 1):
+        e["seq"] = seq
+    assert _ts_run(tmp_path, streams) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["counts"]["unfinished"] == summary["counts"]["unresolved_samples"] == 1
+    assert summary["ranks"]["2"]["unresolved"] == summary["counts"]["unresolved_inputs"] == 1
+    a = json.loads((tmp_path / "requests").read_text().splitlines()[0])
+    assert a["totals"]["padding"] == a["totals"]["verified"] == 1
+    assert a["totals"]["retained"] == 2 and a["totals"]["raw_verified"] == 4
+
+
+def test_ts_observer_refuses_cross_launch_and_partial_records(tmp_path, capsys):
+    import pytest
+    streams = _ts_fixture(tmp_path)
+    export = tmp_path / "aiperf/profile_export.jsonl"
+    original = export.read_text()
+    export.write_text(original.replace('"session_num": 0', '"session_num": 8'))
+    with pytest.raises(SystemExit):
+        _ts_run(tmp_path, streams)
+    assert "wrong credit database" in capsys.readouterr().err
+    export.write_text(original)
+    last = tmp_path / "events/forward-7-107.jsonl"
+    last.write_bytes(last.read_bytes().rstrip())
+    with pytest.raises(SystemExit):
+        _ts_run(tmp_path, {})
+    assert "partial line" in capsys.readouterr().err
+    log = tmp_path / "server.stderr.log"
+    log.write_text(log.read_text().replace("#new-token: 3", "#new-token: 4"))
+    with pytest.raises(SystemExit):
+        _ts_run(tmp_path, streams)
+    assert "indexed batch differ" in capsys.readouterr().err
+    assert not (tmp_path / "batches").exists()
+
+
+def test_ts_observer_rejects_loss_and_wrong_keys(tmp_path, capsys):
+    import pytest
+    clean = _ts_fixture(tmp_path)
+    for role, event, change in [
+        ("control", "open", dict(dropped=1)), ("forward", "close", dict(dispatched=6)),
+        ("control", "agreement", dict(tokens=[3, 1] + [0]*6)), ("control", "dispatch", dict(index=2)),
+        ("control", "dispatch", dict(input=[1])), ("forward", "forward", dict(pid=9)),
+        ("control", "dispatch", dict(rows=[[1, 10, 0, 5]])),
+        ("control", "verify", dict(lengths=[])), ("control", "commit", dict(index=2)),
+        ("control", "admit", dict(seq=9)), ("control", "finish", dict(rid="unrelated")),
+        ("forward", "forward", dict(forward=dict(clean[tmp_path / "events/forward-0-100.jsonl"][0]["forward"],
+                                                 first_id=2))),
+    ]:
+        streams = copy.deepcopy(clean)
+        rows = streams[tmp_path / f"events/{role}-0-100.jsonl"]
+        next(r for r in rows if r["event"] == event).update(change)
+        with pytest.raises(SystemExit):
+            _ts_run(tmp_path, streams)
+        assert "error:" in capsys.readouterr().err and not (tmp_path / "requests").exists()
+    streams = copy.deepcopy(clean)
+    streams[tmp_path / "events/control-0-100.jsonl"].pop()
+    with pytest.raises(SystemExit):
+        _ts_run(tmp_path, streams)
+    assert "missing close" in capsys.readouterr().err
+    (tmp_path / "events/forward-7-107.jsonl").unlink()
+    with pytest.raises(SystemExit):
+        _ts_run(tmp_path, {})
+    assert "file per rank" in capsys.readouterr().err
+
+
 def test_membership_rejects_observer_mode(tmp_path, capsys):
     import pytest
     with pytest.raises(SystemExit):

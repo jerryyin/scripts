@@ -1033,12 +1033,14 @@ def test_observer_missing_fields_and_export_collision(tmp_path, capsys):
 
 
 def test_observer_disabled_ignores_streams(tmp_path, capsys):
-    args = [*_request_work_point(tmp_path), "--engine", "vllm"]
-    assert batch_log.request_work_main(args) == 0
-    expected = capsys.readouterr().out
-    (tmp_path / "events-0-1.jsonl").write_text("not JSON")
-    assert batch_log.request_work_main(args) == 0
-    assert capsys.readouterr().out == expected
+    base = _request_work_point(tmp_path)
+    for engine, file in (("vllm", "events-0-1.jsonl"), ("tokenspeed", "control-0-1.jsonl")):
+        args = [*base, "--engine", engine]
+        assert batch_log.request_work_main(args) == 0
+        expected = capsys.readouterr().out
+        (tmp_path / file).write_text("not JSON")
+        assert batch_log.request_work_main(args) == 0
+        assert capsys.readouterr().out == expected
 
 
 def test_observer_replay_and_equal_size_wrong_kind(tmp_path, capsys):
