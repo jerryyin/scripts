@@ -1,11 +1,12 @@
-"""manage_server.py infx-acceptance when AIPerf scraped more than one endpoint. vllm-router's /metrics repeats the
-engine's counters, and AIPerf scrapes the router (the client's target) beside the engine endpoint --server-metrics
-names, so InferenceX's reader, summing every series of the export, read twice the engine's verifications
-(dsv41-mi355-dep8-first-principles r2-ref-replay: 185990166 accepted drafts in 74098946 verifications against the
-engine's 92995083 in 37049473). The record keeps that reading and its acceptance length, and adds each endpoint's
-reading and the engine's own counts (ACCEPTANCE_ENDPOINT_RULE). No GPU, no server: InferenceX's reader is a stand-in
-with its signature. AMD_TRACKING_ROOT names the amd-tracking checkout manage_server.py needs; without it every test is
-skipped.
+"""manage_server.py infx-acceptance when AIPerf scrapes more than one endpoint.
+
+When AIPerf scrapes both vllm-router's /metrics (the client's target) and the engine endpoint named by
+--server-metrics, both report the engine's counters. InferenceX sums every series, doubling both counts
+while preserving the acceptance length. The record keeps those totals alongside each endpoint's reading
+and the engine's own counts (ACCEPTANCE_ENDPOINT_RULE).
+
+The tests use a stand-in with the InferenceX reader's signature and need no GPU or server. They skip unless
+AMD_TRACKING_ROOT names the amd-tracking checkout manage_server.py needs.
 """
 
 from __future__ import annotations

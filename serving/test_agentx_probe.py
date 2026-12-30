@@ -903,8 +903,7 @@ class RequestsModeTest(unittest.TestCase):
     def test_requests_loop_counts_a_lanes_overlapping_streams_as_stream_occupancy(self) -> None:
         """--loop on the records of one lane whose session tree branches: the parent stream p's turns run [100, 110]
         and [112, 120], a child stream k's [104, 116] beside them. In flight L = (10 + 8 + 12) / 20 and idle = p's 2 s gap
-        / 20 give a stream occupancy of 1.6 on one lane (dsv41-mi355-dep8-first-principles r2-client: 1397.0 and 1397.5
-        at 1,024 lanes, printed as "lanes"); W is the client's response interval, not the server's time."""
+        / 20 give a stream occupancy of 1.6 on one lane. W is the client's response interval, including transport."""
         def rec(cid, start, end):
             return json.dumps({"metadata": {"benchmark_phase": "profiling", "x_correlation_id": cid,
                                             "conversation_id": "tree", "turn_index": 0,
