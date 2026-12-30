@@ -889,15 +889,48 @@ class RequestsModeTest(unittest.TestCase):
                                  capture_output=True, text=True, check=True)
             lp = json.loads(out.read_text())["points"][0]["loop"]
         self.assertIn("Closed loop (LOOP_RULE", run.stdout)
-        self.assertEqual((lp["records"], lp["sessions"], lp["window_s"]), (3, 2, 20.0))
+        self.assertEqual((lp["records"], lp["streams"], lp["window_s"]), (3, 2, 20.0))
         self.assertAlmostEqual(lp["rate_per_s"], 3 / 20)
         self.assertAlmostEqual(lp["w_s"]["mean"], 29 / 3)
         self.assertAlmostEqual(lp["in_flight"], 29 / 20)
         self.assertEqual(lp["gap_s"]["n"], 2)
         self.assertAlmostEqual(lp["gap_s"]["mean"], 1.5)
         self.assertAlmostEqual(lp["idle"], 2 / 20)
+        self.assertAlmostEqual(lp["stream_occupancy"], 29 / 20 + 2 / 20)
         self.assertAlmostEqual(lp["decode_s"]["mean"], (3 + 16 + 4) / 3)
-        self.assertAlmostEqual(lp["server_share_of_cycle"], (29 / 3) / (29 / 3 + 1.5))
+        self.assertAlmostEqual(lp["response_share_of_cycle"], (29 / 3) / (29 / 3 + 1.5))
+
+    def test_requests_loop_counts_a_lanes_overlapping_streams_as_stream_occupancy(self) -> None:
+        """--loop on the records of one lane whose session tree branches: the parent stream p's turns run [100, 110]
+        and [112, 120], a child stream k's [104, 116] beside them. In flight L = (10 + 8 + 12) / 20 and idle = p's 2 s gap
+        / 20 give a stream occupancy of 1.6 on one lane (dsv41-mi355-dep8-first-principles r2-client: 1397.0 and 1397.5
+        at 1,024 lanes, printed as "lanes"); W is the client's response interval, not the server's time."""
+        def rec(cid, start, end):
+            return json.dumps({"metadata": {"benchmark_phase": "profiling", "x_correlation_id": cid,
+                                            "conversation_id": "tree", "turn_index": 0,
+                                            "request_start_ns": int(start * 1e9), "request_end_ns": int(end * 1e9)},
+                               "metrics": {"time_to_first_token": {"value": 500.0, "unit": "ms"}}})
+        with tempfile.TemporaryDirectory() as t:
+            tmp = Path(t)
+            a = self.point(tmp, "a", [rec("p", 100, 110), rec("k", 104, 116), rec("p", 112, 120)], None)
+            out = tmp / "r.json"
+            run = subprocess.run([sys.executable, str(TOOL), "--json", str(out), "requests", "--loop", str(a)],
+                                 capture_output=True, text=True, check=True)
+            lp = json.loads(out.read_text())["points"][0]["loop"]
+        self.assertEqual((lp["records"], lp["streams"]), (3, 2))
+        self.assertAlmostEqual(lp["in_flight"], 30 / 20)
+        self.assertAlmostEqual(lp["idle"], 2 / 20)
+        self.assertAlmostEqual(lp["stream_occupancy"], 1.6)
+        self.assertNotIn("lanes", lp)
+        self.assertNotIn("server_share_of_cycle", lp)
+        self.assertIn("not the lanes occupied", lp["rule"])
+        self.assertIn("not the time the server held the request", lp["rule"])
+        header = next(line for line in run.stdout.splitlines() if line.startswith("| point | records"))
+        self.assertIn("| streams |", header)
+        self.assertIn("| stream occupancy |", header)
+        self.assertNotIn("lanes", header)
+        self.assertIn("W = the client's response interval", run.stdout)
+        self.assertNotIn("W = in server", run.stdout)
 
 if __name__ == "__main__":
     unittest.main()

@@ -135,8 +135,10 @@ configuration for the leave-one-configuration-out rule and the ranking):
                                    trace turn (first record per key) side by side: ISL difference B - A (mean, share
                                    within +-5 tokens, most common values), OSL equality and mean reasoning tokens
                                    --loop adds each point's closed-loop accounting (LOOP_RULE, loop_accounting()): request
-                                   rate, time in the server W, TTFT and decode, in flight L = X x mean W, the client's gap Z
-                                   between a session's turns, idle sessions, lanes = L + idle and mean W / (W + Z)
+                                   rate, the client's response interval W (transport included: not the server's time),
+                                   TTFT and decode, in flight L = X x mean W, the client's gap Z between a stream's turns,
+                                   idle streams, stream occupancy = L + idle (a lane's overlapping streams each count, so
+                                   it can exceed the lanes) and mean W / (W + Z)
 
 Warmup kind (WARMUP_RULE, warmup_kind()): every point carries the warmup its AgentX run had, read from the agentx
 argv InferenceX ran (benchmark_command.txt in aiperf/ or result/ beside the aggregate): "standard" (no
@@ -1927,17 +1929,21 @@ def request_pairs(a: dict, b: dict) -> dict:
 
 
 LOOP_RULE = ("closed-loop accounting of the profiling records without an error that have request_start_ns and "
-             "request_end_ns, over the window [first start, last end] (T): rate X = records / T; per record the time "
-             "in the server W = end - start, its time to first token and W - TTFT (decode); in flight L = sum W / T "
-             "(Little's law, L = X x mean W); per session (x_correlation_id) the client's gap Z = start - the end of "
-             "the session's previous record of any phase (first records have none); idle = sum Z inside T / T; "
-             "lanes = L + idle (sessions busy or between turns); share of a session's cycle in the server = "
-             "mean W / (mean W + mean Z)")
+             "request_end_ns, over the window [first start, last end] (T): rate X = records / T; per record the "
+             "client's response interval W = end - start (from the client's send to its last response, transport and "
+             "router included: not the time the server held the request), its time to first token and W - TTFT "
+             "(decode); in flight L = sum W / T (Little's law, L = X x mean W); per stream (x_correlation_id; one "
+             "AgentX lane's session tree can have several streams open at once) the client's gap Z = start - the end "
+             "of the stream's previous record of any phase (first records have none); idle = sum Z inside T / T; "
+             "stream occupancy = L + idle (streams with a request out or between turns: a lane's overlapping streams "
+             "each count, so it can exceed the client's concurrency and is not the lanes occupied); share of a "
+             "stream's cycle in its response interval = mean W / (mean W + mean Z)")
 
 
 def loop_accounting(export: Path) -> dict:
-    """LOOP_RULE over one export (requests --loop): how a closed-loop client's population divides between time in the
-    server and the client's own gaps, the inputs of a Little's-law model of TTFT against throughput."""
+    """LOOP_RULE over one export (requests --loop): how a closed-loop client's streams divide between requests out (the
+    client's response intervals) and the client's own gaps, the inputs of a Little's-law model of TTFT against
+    throughput."""
     recs = []
     with export.open() as f:
         for line in f:
@@ -1977,25 +1983,29 @@ def loop_accounting(export: Path) -> dict:
     in_flight = sum(w) / span
     zs = st(gaps)
     return {"rule": LOOP_RULE, "records": len(prof), "window_s": span, "rate_per_s": len(prof) / span,
-            "sessions": len({r[0] for r in prof}), "w_s": st(w), "ttft_s": st(tt), "decode_s": st(dec), "gap_s": zs,
-            "in_flight": in_flight, "idle": idle / span, "lanes": in_flight + idle / span,
-            "server_share_of_cycle": (statistics.fmean(w) / (statistics.fmean(w) + zs["mean"])) if zs["n"] else None}
+            "streams": len({r[0] for r in prof}), "w_s": st(w), "ttft_s": st(tt), "decode_s": st(dec), "gap_s": zs,
+            "in_flight": in_flight, "idle": idle / span, "stream_occupancy": in_flight + idle / span,
+            "response_share_of_cycle": (statistics.fmean(w) / (statistics.fmean(w) + zs["mean"])) if zs["n"] else None}
 
 
 def markdown_loop(points: list[dict]) -> str:
-    rows = ["", "Closed loop (LOOP_RULE; s): rate X, in flight L = X x mean W, idle sessions, lanes = L + idle, W = in "
-            "server, Z = client gap", "| point | records | T s | X req/s | sessions | W mean / p50 / p90 | TTFT mean / p50 / p90 | "
-            "decode mean | Z mean / p50 / p90 (n) | L in flight | idle | lanes | W / (W + Z) |", "|" + "---|" * 13]
+    rows = ["", "Closed loop (LOOP_RULE; s): rate X, in flight L = X x mean W, idle streams, stream occupancy = L + idle "
+            "(a lane's overlapping streams each count: not the lanes occupied), W = the client's response interval "
+            "(transport included: not the server's time), Z = client gap between a stream's turns",
+            "| point | records | T s | X req/s | streams | W mean / p50 / p90 | TTFT mean / p50 / p90 | "
+            "decode mean | Z mean / p50 / p90 (n) | L in flight | idle | stream occupancy | W / (W + Z) |",
+            "|" + "---|" * 13]
     f = lambda v, fmt=".2f": "-" if v is None else format(v, fmt)  # noqa: E731
     for p in points:
         lp = p.get("loop")
         if not lp or not lp.get("records"):
             continue
         w, t, z = lp["w_s"], lp["ttft_s"], lp["gap_s"]
-        rows.append(f"| {p['name']} | {lp['records']:,} | {lp['window_s']:.1f} | {lp['rate_per_s']:.3f} | {lp['sessions']:,} | "
+        rows.append(f"| {p['name']} | {lp['records']:,} | {lp['window_s']:.1f} | {lp['rate_per_s']:.3f} | {lp['streams']:,} | "
                     f"{f(w['mean'])} / {f(w['p50'])} / {f(w['p90'])} | {f(t['mean'])} / {f(t['p50'])} / {f(t['p90'])} | "
                     f"{f(lp['decode_s']['mean'])} | {f(z['mean'])} / {f(z['p50'])} / {f(z['p90'])} ({z['n']:,}) | "
-                    f"{lp['in_flight']:.1f} | {lp['idle']:.1f} | {lp['lanes']:.1f} | {f(lp['server_share_of_cycle'], '.3f')} |")
+                    f"{lp['in_flight']:.1f} | {lp['idle']:.1f} | {lp['stream_occupancy']:.1f} | "
+                    f"{f(lp['response_share_of_cycle'], '.3f')} |")
     return "\n".join(rows)
 
 
@@ -2174,7 +2184,8 @@ def main(argv: list[str] | None = None) -> int:
     rq.add_argument("--pair-key", default="conversation_id,turn_index",
                     help="metadata fields naming one trace turn (default %(default)s)")
     rq.add_argument("--loop", action="store_true", help="also the closed-loop accounting of each point (LOOP_RULE: rate, "
-                    "time in the server, in flight, the client's gaps between a session's turns)")
+                    "the client's response interval, in flight, the client's gaps between a stream's turns, stream "
+                    "occupancy)")
     rq.add_argument("points", nargs="+", metavar="POINT")
     args = ap.parse_args(argv)
     status = 0
