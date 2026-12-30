@@ -1024,6 +1024,12 @@ def compile_kernel(ts_src: Path, kernel: str, profile: str = "dsv41_flash", mnk=
             if name not in takes:
                 raise SystemExit(f"{ts_src} has no {switch} (Kernels({name}=))")
             variant = {**variant, name: on[name]}
+    # a tree with the launch whose Kernels no longer takes the variant's keyword (fuse_combine after the fused
+    # combine left the adapter) cannot build it: refuse with the reason, not Kernels' TypeError
+    unsupported = sorted(k for k in PETIT_VARIANTS.get(kernel, {}) if k not in takes)
+    if unsupported:
+        raise SystemExit(f"{ts_src} cannot build {kernel}: its Kernels takes no "
+                         f"{', '.join(unsupported)} (Kernels({unsupported[0]}=))")
     t0 = time.time()
     if kernel.startswith("stage1"):
         # the fused launches, where the tree has them (checked before Kernels, which takes their switches only then)
