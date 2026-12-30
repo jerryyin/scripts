@@ -12772,6 +12772,26 @@ def request_work(records, requests, acceptance, start, stop, end, replay_window=
     return dict(exports=len(client), pairs=len(finished), groups=groups, totals=totals, examples=examples)
 
 
+def _check_observer_outputs(requests_out, batches_out):
+    if requests_out.exists() or (batches_out and (batches_out.exists() or batches_out == requests_out)):
+        raise ValueError("use distinct new output paths")
+
+
+def _observer_clock_ok(e, last):
+    return (type(e["mono_ns"]) is int and type(e["wall_ns"]) is int
+            and e["mono_ns"] >= last and e["wall_ns"] > 0)
+
+
+def _observer_window(windows, stamp):
+    return next((name for name, lo, hi in windows if lo <= stamp < hi), "outside")
+
+
+def _add_window_exposure(bucket, windows, lo, hi):
+    for name, start, end in windows:
+        if start < hi and lo < end:
+            bucket[name + "_ns"] += min(hi, end) - max(lo, start)
+
+
 def _observer_events(path, dp, role, counts):
     """Read one v1 stream. A truncated stream cannot certify even a zero drop count."""
     import json
@@ -12789,8 +12809,7 @@ def _observer_events(path, dp, role, counts):
                                                            "output", "experts"))
                     or closed or (seq == 1) != (phase == "open") or e["v"] != 1 or e["seq"] != seq
                     or (e["role"], e["dp"], e["pid"]) != (role, dp, pid)
-                    or type(e["mono_ns"]) is not int or type(e["wall_ns"]) is not int
-                    or e["mono_ns"] < last or e["wall_ns"] <= 0 or e["dropped"]):
+                    or not _observer_clock_ok(e, last) or e["dropped"]):
                 raise ValueError(f"{path.name}:{seq}: identity, clock, sequence or drops ({e['dropped']})")
             last = e["mono_ns"]
             counts[phase] += 1
@@ -12925,7 +12944,7 @@ def _observer_rounds(db, log, ranks, width, anchors, windows, summary):
         if max(starts) >= min(ends):
             raise ValueError(f"index {i}: disjoint rank timers")
         rd = _timer_round(group, width)
-        name = next((k for k, lo, hi in windows if lo <= min(starts) < hi), "outside")
+        name = _observer_window(windows, min(starts))
         kind, ms = rd["kind"], rd["ms"]
         rounds[name + "/" + kind].update(rounds=1, rows=rd["G"], chunks=rd["chunks"], prompt=rd["P"],
                                           gen_tokens=rd["verify"], ms=ms, row_ms=rd["G"] * ms,
@@ -13001,9 +13020,7 @@ def _observer_row(req, step, row, result, windows):
         bucket["chunk_ms" if prefill else "row_ms"] += ms
         lo, hi = step["lo"], step["hi"]
         bucket["device_ns"] += hi - lo
-        for name, start, end in windows:
-            if start < hi and lo < end:
-                bucket[name + "_ns"] += min(hi, end) - max(lo, start)
+        _add_window_exposure(bucket, windows, lo, hi)
         client = req["client"]
         if client and client["start_ns"] and client["end_ns"]:
             a, b = max(lo, client["start_ns"]), min(hi, client["end_ns"])
@@ -13207,8 +13224,7 @@ def vllm_observer_join(point, events, ranks, width, windows, requests_out, batch
     """Join a closed TP1/PP1 capture by rank, add key, batch, RPC and index. Return coverage and grouped work."""
     import contextlib, json, sqlite3, tempfile
     from pathlib import Path
-    if requests_out.exists() or (batches_out and (batches_out.exists() or batches_out == requests_out)):
-        raise ValueError("use distinct new output paths")
+    _check_observer_outputs(requests_out, batches_out)
     streams, anchors = {}, {}
     for path in events.glob("events-*.jsonl"):
         with path.open() as f:
@@ -13292,8 +13308,7 @@ def _ts_events(path, rank, pid, control):
             e = json.loads(line)
             if (not line.endswith(b"\n") or closed or e["dropped"] != 0
                     or (e["v"], e["rank"], e["pid"], e["seq"]) != (1, rank, pid, seq)
-                    or type(e["mono_ns"]) is not int or type(e["wall_ns"]) is not int
-                    or e["mono_ns"] < last or e["wall_ns"] <= 0
+                    or not _observer_clock_ok(e, last)
                     or (control and (e["dp"] != rank or (seq == 1) != (e["event"] == "open")))):
                 raise ValueError(f"{path.name}:{seq}: identity, clock, partial line, sequence or drops")
             closed, last = e["event"] == "close", e["mono_ns"]
@@ -13455,7 +13470,7 @@ def _ts_clock(db, windows, summary):
         if t <= prev:
             raise ValueError(f"non-increasing dispatch clock at index {i}")
         prev = t
-        window = next((name for name, a, b in windows if a <= t < b), "outside")
+        window = _observer_window(windows, t)
         key = phase + "/" + window + "/" + kind
         stats = summary["dispatch"][key]
         tokens, sizes, extends = json.loads(vectors)
@@ -13594,9 +13609,7 @@ def _ts_row(req, dispatch, j, result, raw, flags, step, windows, width, graph, a
         bucket["untimed"] += 1
         return
     bucket["lag_ns"] += hi - lo
-    for name, start, stop in windows:
-        if lo < stop and start < hi:
-            bucket[name + "_ns"] += min(hi, stop) - max(lo, start)
+    _add_window_exposure(bucket, windows, lo, hi)
     client = req["client"]
     if client and client["start_ns"] and client["end_ns"] and client["ttft_s"] is not None:
         first = client["start_ns"] + round(client["ttft_s"] * 1e9)
@@ -13825,7 +13838,7 @@ def _ts_control(db, dp, pid, path, windows, width, replay, summary, detail):
         elif event in ("load", "reduce_load", "plan", "apply"):
             if detail:
                 print(json.dumps(e), file=detail)
-            phase = next((name for name, a, b in windows if a <= e["wall_ns"] < b), "outside")
+            phase = _observer_window(windows, e["wall_ns"])
             group = summary["updates"][phase + "/" + event]
             group["events"] += 1
             if event != "plan":
@@ -13879,8 +13892,7 @@ def tokenspeed_observer_join(point, events, ranks, width, windows, requests_out,
     """Join a complete, single-host attention-DP launch. Keep only live requests and in-flight rows in memory."""
     import contextlib, json, sqlite3, tempfile
     from pathlib import Path
-    if requests_out.exists() or (batches_out and (batches_out.exists() or requests_out == batches_out)):
-        raise ValueError("use distinct new output paths")
+    _check_observer_outputs(requests_out, batches_out)
     streams = {}
     for path in events.glob("*.jsonl"):
         match = re.fullmatch(r"(control|forward)-(\d+)-(\d+)\.jsonl", path.name)
