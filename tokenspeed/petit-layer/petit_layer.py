@@ -945,6 +945,7 @@ def parse_args(argv=None) -> argparse.Namespace:
         a.tokens = check_tokens(dist_timing.parse_int_list(a.tokens), a.capacity)
         if a.common_prompt:
             common_settings(vars(a), petit_switches())
+            petit_joint.experiment_inputs()
         else:
             del a.common_prompt, a.diagnostic, a.common_check
     except ValueError as error:
@@ -2762,38 +2763,27 @@ def read_rows(paths: list[str], where: list[str]) -> list[dict]:
     return rows
 
 
-# EXPERIMENT. Rank-ordered Mix inputs from pipe-hour-H, 2026-12-28 UTC.
-# Times are rank zero's log stamps. The last two fields are new sequences
-# and concurrent decode requests, not decoder-tail measurements.
-COMMON_MIX = {
-    "mix4": ("19:02:45.584673", [32768, 32768, 21303, 7557, 32768, 25970, 26903, 32758],
-             [11, 5, 8, 8, 9, 6, 9, 14], [67, 70, 79, 88, 69, 80, 80, 67]),
-    "mix5": ("19:02:44.231586", [32649, 32768, 25391, 16409, 32768, 22254, 32768, 32768],
-             [14, 7, 7, 8, 7, 6, 13, 12], [60, 74, 82, 80, 73, 81, 78, 66]),
-    "mix6": ("19:02:41.619492", [32768, 32768, 32768, 25376, 29961, 32768, 16963, 32768],
-             [5, 13, 15, 8, 11, 9, 7, 9], [58, 65, 66, 82, 78, 80, 79, 65]),
-    "mix7": ("19:02:53.359313", [31763, 32768, 32768, 18317, 32768, 32768, 32768, 29727],
-             [8, 5, 6, 9, 6, 5, 8, 9], [81, 58, 80, 76, 68, 60, 67, 73]),
-    "mix8": ("19:02:50.773435", [32768, 32768, 32768, 31813, 32768, 32768, 32768, 29086],
-             [13, 12, 10, 12, 7, 8, 7, 12], [77, 66, 71, 75, 69, 63, 72, 76]),
-}
 COMMON_ARMS = ("off", "local", "common")
 COMMON_ENDPOINTS = ("add", "consumer")
-COMMON_PLANS = {"placed": "3ee25e70d7e6664ebe56b355c7288167f4c0d0f93f684b149e08b2c1d471fb8e",
-                "replanned": "aec6c9c7c361d0f7d91b4ac2311f056495916f1d8a80011cd5255da662a9a243"}
-COMMON_COUNTS = "76f69d31a7a44279cb41b67acc55387a15a8a783cf0d591b52cd1a411f97678f"
+
+
+def __getattr__(name):
+    if name in ("COMMON_MIX", "COMMON_PLANS", "COMMON_COUNTS"):
+        return petit_joint.experiment_inputs()[name]
+    raise AttributeError(name)
 
 
 def common_vectors():
     """Local input extents and the counts available to the caller, in collective order."""
-    for name, (_, full, new, decode) in COMMON_MIX.items():
+    mix = petit_joint.experiment_inputs()["COMMON_MIX"]
+    for name, (_, full, new, decode) in mix.items():
         yield name, full, full
         if name in ("mix4", "mix8"):
             short = [min(n, 128 * p + 6 * d) for n, p, d in zip(full, new, decode)]
             yield name + "-short", short, full
     for shift in range(8):
         for edge in (26933, 26934):
-            rows = COMMON_MIX["mix7"][1].copy()
+            rows = mix["mix7"][1].copy()
             rows[3] = edge
             rows = rows[shift:] + rows[:shift]
             yield f"edge{edge}-r{rows.index(edge)}", rows, rows
@@ -2879,14 +2869,15 @@ def observe_common_launch(module, expected, mark=None):
 def common_inputs(a):
     """Verify the logical load by source and both physical-to-logical rows, independent of torch.save metadata."""
     import torch
+    inputs = petit_joint.experiment_inputs()
     files = count_files(a.counts)
     sources = torch.stack([load_counts([str(f)])[9] for f in files])
-    if output_digest([sources]) != COMMON_COUNTS:
+    if output_digest([sources]) != inputs["COMMON_COUNTS"]:
         raise ValueError("wrong all-step layer 9 counts or source order")
     row, logical = placement_row(a.placement, 9, 416)
     fresh = vector_lpt_module(a.ts_src).rebalance_experts(sources.sum(0)[None, None, :], 416, 8)[0][0]
     plans = dict(placed=row, replanned=fresh)
-    if logical != 384 or {k: output_digest([v]) for k, v in plans.items()} != COMMON_PLANS:
+    if logical != 384 or {k: output_digest([v]) for k, v in plans.items()} != inputs["COMMON_PLANS"]:
         raise ValueError("wrong placement snapshot")
     return plans
 
@@ -2959,6 +2950,7 @@ def common_diagnostic_check(diag, launch, rows):
 
 
 def check_common_header(record, phase, baseline):
+    inputs = petit_joint.experiment_inputs()
     args = record["args"]
     if ((phase == "check" and args["common_check"]) or record["test"]["path"] != TEST_REL
             or not record["runtime"]["torch"] or not record["runtime"]["hip"]
@@ -2967,7 +2959,7 @@ def check_common_header(record, phase, baseline):
         raise ValueError("missing common prompt provenance")
     if (record["experiment"] != "common_prompt" or record["phase"] != phase or record["all_pass"] is not True
             or phase != common_settings(args, record["petit_switches"])
-            or record["counts_sha256"] != COMMON_COUNTS or record["plans"] != COMMON_PLANS
+            or record["counts_sha256"] != inputs["COMMON_COUNTS"] or record["plans"] != inputs["COMMON_PLANS"]
             or len(record["runtime"]["devices"]) != 8
             or any(not dev.startswith("gfx950") for dev in record["runtime"]["devices"])):
         raise ValueError("wrong experiment, environment, phase or inputs")
@@ -2989,7 +2981,7 @@ def check_common_record(record, phase, baseline=None):
     """Validate every rank and repetition before reducing the unmarked samples."""
     check_common_header(record, phase, baseline)
     args = record["args"]
-    cases = [(plan, *case) for plan in COMMON_PLANS for case in common_vectors()]
+    cases = [(plan, *case) for plan in ("placed", "replanned") for case in common_vectors()]
     if len(record["results"]) != len(cases):
         raise ValueError("incomplete vector or placement coverage")
     summary = []
@@ -3032,6 +3024,7 @@ def check_common_record(record, phase, baseline=None):
 def read_common(paths):
     if not 1 <= len(paths) <= 3:
         raise ValueError("use --read-common CHECK.json [TIMED.json [DIAGNOSTIC.json]]")
+    petit_joint.experiment_inputs()
     check = None
     summaries = []
     for path, phase in zip(paths, petit_joint.PHASES):
@@ -3286,10 +3279,11 @@ def common_run(a, mod, test_info, profile, plan, rank, device, gpus):
     if "min_num_tokens_per_gpu" not in inspect.signature(mod.kernel_moe_apply).parameters:
         raise ValueError("kernel_moe_apply does not accept the common minimum")
     phase = common_settings(vars(a), petit_switches())
+    inputs = petit_joint.experiment_inputs()
     record = dict(experiment="common_prompt", phase=phase, args=vars(a), petit_switches=petit_switches(),
                   toolkit=dist_timing.git_head(HERE), tokenspeed=dist_timing.git_head(a.ts_src),
-                  test=test_info, runtime=dist_timing.runtime_versions(), plans=COMMON_PLANS,
-                  counts_sha256=COMMON_COUNTS, gpus=gpus, results=[], all_pass=True)
+                  test=test_info, runtime=dist_timing.runtime_versions(), plans=inputs["COMMON_PLANS"],
+                  counts_sha256=inputs["COMMON_COUNTS"], gpus=gpus, results=[], all_pass=True)
     baseline = json.loads(Path(a.common_check).read_text()) if a.common_check else None
     if baseline is not None:
         check_common_record(baseline, "check")

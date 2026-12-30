@@ -393,6 +393,17 @@ Follow the same two-phase procedure as for ready tiles. For each pair use `pytho
 
 The JSON adds `"experiment": "fused_prompt"` and `results[].per_rank[].fused_prompt` (false off, true on). Both phases retain launch geometry, input, routed and final output digests and the three refreshes plus the timed-input reference. The weighted route-i8 check must pass exactly. BF16 remains diagnostic. Each precheck result has `timing_ms={}`, while a timed result has only `timing_ms.eager`. The CSV switch label includes `experiment=fused_prompt`. A caller can use `check_ready_record(record)` to validate each placed record and normalize its plan before comparing a timed side to its own precheck.
 
+## Inputs for the common, joint and residual experiments
+
+Export `PETIT_EXPERIMENT_INPUTS` with the path to the campaign’s JSON file before launching, exporting counts, listing the common routes or reading these experiments. Use the same file throughout. Ordinary modes and imports do not read it. The campaign pins the file’s identity. The toolkit checks its layout and verifies records and tensors against it. It accepts these five fields only.
+
+* `COMMON_MIX` holds `mix4` through `mix8` in that order. Each entry is `[HH:MM:SS.ffffff string, input rows, new sequences, decode requests]` with three eight-rank integer vectors. Rank 3 is the short peer of mix7.
+* `COMMON_PLANS` holds the `placed` and `replanned` row digests in that order. `COMMON_COUNTS` is the layer 9 all-step counts digest.
+* `DECODE` holds 14 eight-rank request vectors ordered by their maximum, 71 through 84.
+* `INPUTS` identifies the `checkpoint` as `owner/model@commit` with the full revision and gives the `index`, `config`, `placement` and `counts` digests. All digests are lowercase SHA-256.
+
+The CPU tests generate synthetic inputs when the variable is absent. Supply it to replay recorded cases, including the optional checkpoint and count checks with `PETIT_JOINT_CHECKPOINT`, `PETIT_JOINT_PLAN` and `PETIT_JOINT_COUNTS`.
+
 ## Common prompt experiment
 
 Use `--common-prompt` to compare three choices in **one EP8 process group per phase** on a prequalification build. The experiment holds each placement fixed, uses synthetic sparse expert weights and a router stand-in, and changes no production defaults. It cannot establish a served gain. Require the integrated distributed `-k common_prompt_ep8` test first, including live movement, mixed and empty peers, exact weighted returns and graph transitions. Require one pass and no skips on each rank.
@@ -418,6 +429,7 @@ For CPU inspection, use the guarded Python environment in “Declaring 8-bit pro
 ```bash
 set -euo pipefail
 : "${TK:?}" "${T:?}" "${RECS:?}" "${PLAN:?}" "${XDG_CACHE_HOME:?}"
+export PETIT_EXPERIMENT_INPUTS="${PETIT_EXPERIMENT_INPUTS:?}"
 export TS_SRC="$T" TS_KERNEL_TEST="$T/tokenspeed-kernel/test" CPU_TESTS_PLATFORM_STANDIN=1
 export PYTHONPATH="$TK/tokenspeed/cpu-tests:$T/tokenspeed-kernel/python:$T/tokenspeed-kernel-amd/python:$T/python"
 export PYTHONDONTWRITEBYTECODE=1 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 NUMEXPR_NUM_THREADS=1
@@ -440,7 +452,7 @@ Record command and admission verdicts, foreign processes, sampler gaps and per-G
 
 ## Joint decode and prompt EXPERIMENT
 
-Use `--joint decode` or `--joint prompt` on an integrated TokenSpeed tree with the distributed joint tests and the two model contexts. The control keeps the served local policy. Decode compares off, routed schedule only, shared projections only and joint. Prompt compares unchanged local fusion, prologue only, shared projections with rounded down and fused add, and both. There is no comparison against common selection. The sole Petit environment variable must be `TOKENSPEED_PETIT_SHARE_INPUT=0`. Leave dense selectors, layout and timing variables unset. Only the selected context may pack the exclusive shared weights. Its layout is restored between synchronized arms. This experiment fixes the routing inputs and map within each comparison. It does not run attention, a router prediction, a complete decoder or a server.
+Use `--joint decode` or `--joint prompt` on an integrated TokenSpeed tree with the distributed joint tests and the two model contexts. The control keeps the served local policy. Decode compares off, routed schedule only, shared projections only and joint. Prompt compares unchanged local fusion, prologue only, shared projections with rounded down and fused add, and both. There is no comparison against common selection. The sole `TOKENSPEED_PETIT_*` switch must be `TOKENSPEED_PETIT_SHARE_INPUT=0`. Leave dense selectors, layout and timing variables unset. Only the selected context may pack the exclusive shared weights. Its layout is restored between synchronized arms. This experiment fixes the routing inputs and map within each comparison. It does not run attention, a router prediction, a complete decoder or a server.
 
 ### Inputs and qualification
 
