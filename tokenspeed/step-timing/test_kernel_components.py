@@ -4816,3 +4816,18 @@ def test_capture_common_cells_exclude_unobserved_and_balance_repeats():
     groups, control = kc._capture_cells([a, b], lambda r: r["k"])
     assert kc._capture_means(groups, ["ms"]) == "4.0000"
     assert control == [[b[0]], [b[1]]]
+
+
+def test_capture_hour_minimum_applies_to_every_control_but_not_the_trace(capsys):
+    sys.path.insert(0, os.path.join(HERE, "..", "serving"))
+    import batch_log as bl
+    row = dict(G=70, gm=30, P=10000, pm=9000, ms=5, alt=4, live=11, trace_ms=6)
+    samples = {k: [row] * 10 for k in "abcd"}
+    samples.update(T=[row], V=[dict(row, G=1)])
+    kc._capture_hour_support("M", samples, bl)
+    text = capsys.readouterr().out
+    assert "covered M T 1 1:70:10000:5.0000 6" in text
+    assert "covered M V 0 0:0:0:0.0000 0" in text
+    samples["c"].pop()
+    kc._capture_hour_support("M", samples, bl)
+    assert "covered M T 0 0:0:0:0.0000 0" in capsys.readouterr().out

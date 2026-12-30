@@ -7677,6 +7677,8 @@ def _capture_parts(label, groups, collective, ranks=False):
     cells = [[x for r in g for x in r["capture"]["records"]] for g in groups]
     print("parts", label, len(rows), _capture_means([[x["account"] for x in c] for c in cells], fields),
           "%.6g" % max(abs(v[f]) for v in values for f in ("balance", "share_balance")))
+    print("bounds", label, min(r["trace_ms"] for r in rows), max(r["trace_ms"] for r in rows),
+          min(r["capture"]["busy_ms"] for r in rows), max(r["capture"]["busy_ms"] for r in rows))
     for name in sorted({k for c in cells for x in c for k in x["parts"]}):
         raw, share = [statistics.mean(statistics.mean(x[k].get(name, 0) for x in c) for c in cells)
                       for k in ("parts", "parts_share")]
@@ -7687,6 +7689,10 @@ def _capture_summary(engine, rows, records, windows, coll):
     span = sum(w["span_s"] for w in windows) * 1000
     closed = sum(x["wall_ms"] for x in records)
     kept = sum(r["capture"]["wall_ms"] for r in rows) * 8
+    for k in ("wall_ms", "kernel_ms", "busy_ms", "idle_ms", "overlap_ms"):
+        total = sum(x[k] for x in records)
+        used = sum(x[k] for r in rows for x in r["capture"]["records"])
+        print("closure", engine, k, "%.4f %.4f %.4f" % (total, used, total-used))
     print("span", engine, len(windows), "%.4f %.4f %.4f %.4f %.4f" % (span, closed, kept, span-closed, closed-kept))
     for kind in sorted({r["kind"] for r in rows}):
         sample = [r for r in rows if r["kind"] == kind]
@@ -7707,11 +7713,45 @@ def _capture_summary(engine, rows, records, windows, coll):
         _capture_parts(engine + kind, [sample], coll, True)
 
 
+def _capture_hour_support(kind, samples, bl):
+    """Intersect each capture with the four-hour benchmark cells, preserving the benchmark's row weights."""
+    mode, minimum = ("exact", 1) if kind == "D" else ("joint", 10)
+    controls = [samples[k] for k in "abcd"]
+    count, results = bl.joint_support(controls, 2, mode, minimum=minimum)
+    print("hours", kind, mode, minimum, count)
+    for k, r in zip("abcd", results):
+        print("reference", kind, k, r["rounds"], r["rows"], r["prompt"], round(r["seconds"], 4),
+              *[round(r[f], 4) for f in ("G", "gm", "P", "pm", "ms") if f in r])
+    cells = _capture_cells(controls, lambda r: bl._joint_key(r, mode, 1))
+    keys = {bl._joint_key(gs[0][0], mode, 1) for gs in zip(*cells) if min(map(len, gs)) >= minimum}
+    if len(keys) != count:
+        raise ValueError("reference cell count mismatch")
+    for k in "TV":
+        hits = [r for r in samples[k] if bl._joint_key(r, mode, 1) in keys]
+        print("covered", kind, k, len({bl._joint_key(r, mode, 1) for r in hits}), _capture_mass(hits),
+              round(sum(r["trace_ms"] for r in hits), 4))
+
+
+def _capture_pairs(kind, mode, cells):
+    """Print individual matching rows when support is sparse."""
+    for i, groups in enumerate(zip(*cells)):
+        for k, group in zip("TV", groups):
+            for r in group:
+                p = r["capture"]
+                print("row", kind, mode, i, k, p["window"], p["iteration"], r["G"], r["gm"], r["P"], r["pm"],
+                      r["chunks"], r["live"], round(r["isl"], 1) if r["isl"] is not None else "-",
+                      "%.4f %.4f %.4f %.4f %.4f %.4f" % (
+                          r["ms"], p["wall_ms"], p["busy_ms"], p["views"]["mean"].get(PEER_WAIT, 0),
+                          p["wall_spread_ms"], p["views"]["mean"]["(idle)"]),
+                      ",".join(map(str, r["g"])), ",".join(map(str, r["p"])))
+
+
 def _capture_compare(kind, samples, bl, collectives):
-    fields = "G gm P pm chunks ms".split()
+    _capture_hour_support(kind, samples, bl)
+    fields = "G gm P pm chunks live ms".split()
     for name, keys in (("pair", "TV"), ("all", "TVabcd"), ("T", "Tabt"), ("V", "Vcdv")):
         selected = [samples[k] for k in keys]
-        for mode in ("vector", "exact", "totals", "ranks", "joint", "coarse", "wide"):
+        for mode in ("vector", "exact", "totals", "ranks", "joint", "demand", "coarse", "wide"):
             def key(r):
                 if mode == "totals":
                     return r["G"], r["P"]
@@ -7726,10 +7766,13 @@ def _capture_compare(kind, samples, bl, collectives):
                   *[_capture_mass([r for g in groups for r in g]) for groups in cells])
             if not cells[0]:
                 continue
+            if name == "pair" and mode in ("exact", "wide") and sum(len(g) for t in cells for g in t) <= 50:
+                _capture_pairs(kind, mode, cells)
             for k, groups in zip(keys, cells):
                 print("mean", kind, name, mode, k, _capture_means(groups, fields + (["trace_ms"] if k in "TV" else [])))
-                if name == "pair" and mode in ("exact", "joint", "coarse", "wide"):
-                    _capture_parts(kind + mode + k, groups, collectives[k])
+                if k in "TV" and (name == "pair" and mode in ("exact", "joint", "coarse", "wide") or
+                                  name == "all" and mode in ("joint", "ranks")):
+                    _capture_parts(name + kind + mode + k, groups, collectives[k])
     if not samples["T"] or not samples["V"]:
         return
     for peak in (False, True):
@@ -7756,6 +7799,7 @@ def capture_work(captures, controls, slack_ms):
         collectives[eng] = re.compile(read_parts(parts)["collective_kernel"])
         for key, path in zip(eng + keys, (point, *controls["TV".index(eng)])):
             marks, rows, _, audit = bl.joint_point(Path(path), eng, 8, 6, 0.02)
+            bl._work_demand(rows, bl.aiperf_request_records(Path(path) / "aiperf/profile_export.jsonl"))
             print("point", key, *marks, *audit)
             start, stop, end = (int(x) / 1e9 for x in marks)
             send = [r for r in rows if r["t"] < stop]
