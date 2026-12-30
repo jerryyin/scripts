@@ -71,6 +71,63 @@ class VllmStepsTest(unittest.TestCase):
         with open(FIXTURE) as fh:
             self.steps, self.anchors, self.delayer = batch_log.parse_vllm_steps(fh)
 
+    def test_index_alignment(self) -> None:
+        # Rank 0 starts late. Both its starts are closer to rank 1's second step.
+        def step(dp, i, start, end, tokens):
+            return dict(dp=dp, i=i, start=start, end=end, gpu_ms=(end - start) * 1000, dummy=0,
+                        ctx_reqs=int(bool(tokens)), ctx_tokens=tokens, gen_reqs=1, gen_tokens=6)
+        steps = [step(0, 1, .08, .10, 2), step(0, 2, .11, .15, 0),
+                 step(1, 1, .00, .10, 8), step(1, 2, .11, .15, 0)]
+        self.assertEqual(batch_log.vllm_dp_steps(steps, 0, 1)["kinds"]["prompt"]["sum_prompt_tokens"]["mean"], 2)
+        dp = batch_log.vllm_dp_steps(steps, 0, 1, index_ranks=2)
+        audit = dp["index_audit"]
+        self.assertEqual((audit["first"], audit["last"]), (1, 2))
+        self.assertEqual((audit["nearest_wrong_pairs"], audit["nearest_changed_rounds"]), (1, 1))
+        self.assertEqual(audit["example"], {"reference": steps[0], "nearest": steps[3], "indexed": steps[2]})
+        self.assertAlmostEqual(audit["start_spread_ms"]["mean"], 40)
+        self.assertAlmostEqual(audit["end_spread_ms"]["mean"], 0)
+        self.assertEqual(dp["dp_steps"], 2)
+        self.assertIn("matched by timer index", batch_log.render_vllm_dp_steps(dp))
+        self.assertEqual(dp["kinds"]["prompt"]["sum_prompt_tokens"]["mean"], 10)
+        self.assertEqual(dp["kinds"]["prompt"]["work"], dict(ctx_tokens=10, ctx_reqs=2, gen_reqs=2, gen_tokens=12))
+        self.assertAlmostEqual(dp["kinds"]["prompt"]["s"], .06)
+        self.assertEqual(dp["kinds"]["decode_only"]["work_by_rank"]["1"]["gen_tokens"], 6)
+
+    def test_index_dummy_rounds(self) -> None:
+        dp = batch_log.vllm_dp_steps(self.steps, T0, T0 + 4, index_ranks=2)
+        self.assertEqual(dp["dp_steps"], 40)
+        self.assertEqual(dp["index_audit"]["nearest_wrong_pairs"], 0)
+        decode = dp["kinds"]["decode_only"]
+        self.assertEqual(decode["engines_dummy"], {0: 35, 1: 1})
+        self.assertEqual(decode["work_by_rank"]["0"]["gen_reqs"], 36 * 152)
+        self.assertEqual(decode["work_by_rank"]["1"]["gen_reqs"], 35 * 151)
+        self.assertEqual(decode["work"]["gen_tokens"], (36 * 152 + 35 * 151) * 6)
+        # The dummy at index 20 also counts when every rank is idle.
+        dummy = next(s for s in self.steps if s["dummy"])
+        idle = batch_log.vllm_dp_steps([dummy, dict(dummy, dp=0)], T0, T0 + 4, index_ranks=2)["kinds"]["idle"]
+        self.assertEqual(idle["engines_dummy"], {2: 1})
+        self.assertEqual(idle["no_decode"], 1)
+        self.assertAlmostEqual(idle["s"], .03)
+
+    def test_index_rejects_incomplete_or_misaligned_streams(self) -> None:
+        steps = [s for s in self.steps if 19 <= s["i"] <= 21]
+        cases = {
+            "empty": [],
+            "missing rank": [s for s in steps if s["dp"] == 0],
+            "unexpected rank": [dict(s, dp=2) if s["dp"] else s for s in steps],
+            "short stream": steps[:-1],
+            "missing dummy": [s for s in steps if not s["dummy"]],
+            "gap on both ranks": [s for s in steps if s["i"] != 20],
+            "duplicate": [dict(s, i=19) if s["dummy"] else s for s in steps],
+            "shifted stream": [dict(s, i=s["i"] + s["dp"]) for s in steps],
+        }
+        for name, bad in cases.items():
+            with self.subTest(name=name), self.assertRaises(ValueError):
+                batch_log.vllm_dp_steps(bad, T0, T0 + 4, index_ranks=2)
+        # The second rank starts 0.2 ms later. Cutting off just the first rank splits the first round.
+        with self.assertRaises(ValueError):
+            batch_log.vllm_dp_steps(self.steps, T0 + .0001, T0 + 4, index_ranks=2)
+
     def test_fixture_is_the_hooks_format(self) -> None:
         self.assertEqual(FIXTURE.read_text(), build_fixture())
 

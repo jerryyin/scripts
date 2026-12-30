@@ -8223,9 +8223,11 @@ VLLM_DP_ROW_WEIGHTED_RULE = (
     "gap on the client) count there as decode-only.")
 
 
-VLLM_DP_STEPS_RULE = (
+VLLM_DP_MATCH = (
     "--dp-steps (vllm_dp_steps): the engines' in-window steps are grouped into DP steps by VLLM_ALIGN_RULE's matching "
-    "(each step of the lowest engine with the nearest-starting step of every other engine); a DP step's kind is prompt "
+    "(each step of the lowest engine with the nearest-starting step of every other engine); ")
+VLLM_DP_SUMMARY = (
+    "a DP step's kind is prompt "
     "when some engine schedules prompt tokens, decode-only when none does and some engine has decode rows, else idle; "
     "its length is the engines' mean gpu_ms (max beside it) and its wall span the latest end less the earliest start; "
     "work is summed and largest over engines; the gap after a DP step is the next one's earliest start less this one's "
@@ -8241,6 +8243,9 @@ VLLM_DP_STEPS_RULE = (
     "and the share of rows in steps shorter than --short-ms, the share of a client's chunk gaps that short); the same "
     "pooled over the engines, and with --acceptance A the decode ms per output token the steps predict, "
     "sum(rows x ms) / (A x sum(rows)), split into the prompt steps' and the decode-only steps' parts")
+
+
+VLLM_DP_STEPS_RULE = VLLM_DP_MATCH + VLLM_DP_SUMMARY
 
 
 def _row_weighted(steps, short_ms=20.0, rows=lambda s: s["gen_reqs"], ms=lambda s: s["gpu_ms"], kind_of=vllm_step_kind,
@@ -8269,7 +8274,32 @@ def _row_weighted(steps, short_ms=20.0, rows=lambda s: s["gen_reqs"], ms=lambda 
     return out
 
 
-def _vllm_dp_rows(steps, start, end):
+def _index_groups(by_dp, groups, ranks):
+    """Replace nearest matches in groups with aligned timer records and return the differences."""
+    if ranks < 1 or len(by_dp) != ranks or sorted(by_dp) != list(range(ranks)):
+        raise ValueError("expected one timer stream for every DP rank")
+    first = by_dp[0][0]["i"]
+    for d, stream in by_dp.items():
+        if len(stream) != len(groups) or any(s["i"] != first + j for j, s in enumerate(stream)):
+            raise ValueError(f"rank {d}: timer indices must be consecutive and aligned")
+    wrong = rounds = 0
+    example = None
+    for j, g in enumerate(groups):
+        changed = False
+        for d, s in g.items():
+            expected = by_dp[d][j]
+            if s is not expected:
+                if example is None:
+                    example = {"reference": g[0], "nearest": s, "indexed": expected}
+                wrong += 1
+                changed = True
+                g[d] = expected
+        rounds += changed
+    return {"first": first, "last": by_dp[0][-1]["i"], "nearest_wrong_pairs": wrong,
+            "nearest_changed_rounds": rounds, "example": example}
+
+
+def _vllm_dp_rows(steps, start, end, index_ranks=None):
     by_dp = collections.defaultdict(list)
     for st in steps:
         if start <= st["start"] < end:
@@ -8290,6 +8320,8 @@ def _vllm_dp_rows(steps, start, end):
                 cand = [j for j in (k - 1, k) if 0 <= j < len(o)]
                 g[d] = o[min(cand, key=lambda j: abs(keys[d][j] - s0["start"]))]
             groups.append(g)
+    if index_ranks is not None:
+        audit = _index_groups(by_dp, groups, index_ranks)
     rows = []
     for g in groups:
         kinds = {d: vllm_step_kind(s) for d, s in g.items()}
@@ -8308,17 +8340,24 @@ def _vllm_dp_rows(steps, start, end):
             "longest": max(g, key=lambda d: g[d]["gpu_ms"])})
     for a, b in zip(rows, rows[1:]):
         a["gap_after_ms"] = (b["first_start"] - a["last_end"]) * 1000.0
+    if index_ranks is not None:
+        for field in ("start", "end"):
+            audit[field + "_spread_ms"] = _dist4([
+                (max(s[field] for s in g.values()) - min(s[field] for s in g.values())) * 1000 for g in groups])
+        return by_dp, dps, rows, audit
     return by_dp, dps, rows
 
 
 def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_ms=20.0, acceptance=None, carried=False,
-                  decode_fit_max_ms=None):
+                  decode_fit_max_ms=None, index_ranks=None):
     """VLLM_DP_STEPS_RULE: DP steps (the engines' matched steps) by kind with length, work, gaps, the engine each waits
     for, the fits with residuals, and per engine the records without a decode row and the small records;
-    decode_fit_max_ms: the DP decode-only fits' own bound (default fit_max_ms)."""
+    decode_fit_max_ms: the DP decode-only fits' own bound (default fit_max_ms). For workers known to start together
+    and time every round including dummies, index_ranks=N requires aligned timer indices on all N ranks, groups
+    by index and adds a nearest-start audit and work by rank within each global kind."""
     dfit_max = fit_max_ms if decode_fit_max_ms is None else decode_fit_max_ms
     seconds = end - start
-    by_dp, dps, rows = _vllm_dp_rows(steps, start, end)
+    by_dp, dps, rows, *audit = _vllm_dp_rows(steps, start, end, index_ranks)
     kinds_out = {}
     for kind in ("prompt", "decode_only", "idle"):
         ks = [r for r in rows if r["kind"] == kind]
@@ -8377,6 +8416,16 @@ def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_m
     out = {"dp_steps": len(rows), "reference_dp": dps[0] if dps else None, "fit_max_ms": fit_max_ms,
            "decode_fit_max_ms": dfit_max, "small_tokens": small_tokens, "kinds": kinds_out, "fits": fits, "engines": engines,
            "row_weighted_pooled": pooled, "row_weighted_dp_steps": dpw, "rule": VLLM_DP_STEPS_RULE}
+    if audit:
+        out["index_audit"] = audit[0]
+        out["rule"] = "Steps are matched by consecutive timer index, including dummies, and " + VLLM_DP_SUMMARY
+        work_fields = ("ctx_tokens", "ctx_reqs", "gen_reqs", "gen_tokens")
+        for kind, summary in kinds_out.items():
+            indices = [j for j, r in enumerate(rows) if r["kind"] == kind]
+            summary["no_decode"] = sum(rows[j]["sum_rows"] == 0 for j in indices)
+            summary["work_by_rank"] = {
+                str(d): {k: sum(by_dp[d][j][k] for j in indices) for k in work_fields} for d in dps}
+            summary["work"] = {k: sum(w[k] for w in summary["work_by_rank"].values()) for k in work_fields}
     if carried:
         out["carried_view"] = carried_view(
             [{"kind": "extend" if r["kind"] == "prompt" else "decode-only", "ms": r["mean_ms"], "t0": r["first_start"],
@@ -8389,7 +8438,9 @@ def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_m
 def render_vllm_dp_steps(dp):
     f = lambda x, d=1: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
     q = lambda v, d=1: " / ".join(f(v[k], d) for k in ("mean", "p50", "p90", "p99"))  # noqa: E731
-    out = [f"DP steps (VLLM_DP_STEPS_RULE): {dp['dp_steps']} matched on engine {dp['reference_dp']}",
+    heading = (f"DP steps: {dp['dp_steps']} matched by timer index" if "index_audit" in dp else
+               f"DP steps (VLLM_DP_STEPS_RULE): {dp['dp_steps']} matched on engine {dp['reference_dp']}")
+    out = [heading,
            "| DP-step kind | steps (/s) | s | mean-over-engines ms mean / p50 / p90 / p99 | max-engine ms mean / p50 / "
            "p90 / p99 | wall span ms mean / p50 / p90 / p99 | gap after ms mean / p50 / p90 / p99 | summed prompt tokens "
            "mean / p50 / p90 / p99 | largest prompt tokens mean / p50 / p90 / p99 | summed decode rows mean / p50 / p90 "
