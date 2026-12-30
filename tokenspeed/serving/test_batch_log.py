@@ -610,6 +610,19 @@ def test_request_lines_reads_accepted_and_finished_lines_with_their_rank_when_na
                     "prompt_tokens": 900, "completion_tokens": 16, "cached_tokens": 512}]
 
 
+def test_membership_gap_summary_and_observer_timestamps(tmp_path):
+    export = tmp_path / "profile_export.jsonl"
+    export.write_text(json.dumps(dict(metadata=dict(request_start_ns=1234567890123456789, was_cancelled=True),
+                                      metrics=dict(inter_chunk_latency=dict(value=[2, 4]),
+                                                   inter_token_latency=dict(value=1.5)))))
+    default, = batch_log.aiperf_request_records(export, work=True)
+    summary, = batch_log.aiperf_request_records(export, work=True, gap_summary=True)
+    observer, = batch_log._iter_aiperf_request_records(export, work=True, timestamps=True)
+    assert default["cancelled"] and "gaps" not in default and "start_ns" not in default
+    assert summary == dict(default, gaps=2, gap_sum=6, itl_ms=1.5)
+    assert observer == dict(default, start_ns=1234567890123456789, end_ns=None)
+
+
 def test_vllm_observer_rejects_unterminated_close(tmp_path):
     import collections
     import pytest
@@ -621,6 +634,74 @@ def test_vllm_observer_rejects_unterminated_close(tmp_path):
     path.write_text(json.dumps(opened) + "\n" + json.dumps(closed))
     with pytest.raises(ValueError, match="partial line"):
         list(batch_log._observer_events(path, 0, "worker", collections.Counter()))
+
+
+def test_membership_rejects_observer_mode(tmp_path, capsys):
+    import pytest
+    with pytest.raises(SystemExit):
+        batch_log.request_work_main([str(tmp_path), "--ranks", "8", "--engine", "vllm", "--forced", "3.51",
+                                     "--membership", "--events-dir", str(tmp_path), "--requests-out", "requests"])
+    assert "--membership cannot be combined" in capsys.readouterr().err
+
+
+def test_membership_opening_lag_and_holdout():
+    import numpy as np
+    t = np.array([0., 1., 2., 5., 8.])
+    chunks = np.array([[1], [1], [0], [0], [0]])
+    first, rank = np.array([2.01]), np.array([0])
+    start = batch_log._nearest_opening(t, chunks, first, rank, 1)
+    assert start.tolist() == [1]
+    assert batch_log._nearest_opening(t, chunks, first, rank, 0).tolist() == [2]
+    args = (t, np.array([1000., 3000., 3000., 0., 0.]), chunks[:, 0] > 0, first, start,
+            np.array([1]), np.array([3]))
+    for observed in (1., 1000.):
+        scores = batch_log._membership_scores(*args, np.array([observed]), 501, 0., np.ones((5, 1)), rank)
+        assert scores["span"] == 5.01 and scores["throughput"] == 100.
+        assert scores["mixed_ms"] == 3000 and scores["interactivity"] == 1
+        assert scores["p99_error"] == 1000 - observed
+
+
+def test_membership_cuts_respect_rank_and_minimum():
+    import numpy as np
+    start, rank = np.array([0, 1, 1]), np.array([0, 0, 1])
+    count, minimum = np.array([3, 2, 2]), np.array([2, 2, 2])
+    g = np.array([[1, 0], [2, 1], [1, 1]])
+    n = batch_log._trim_intervals(start, count, rank, g, minimum)
+    assert n.tolist() == [2, 2, 2]
+    assert np.array_equal(batch_log._occupancy(start, n, rank, g), g)
+    try:
+        batch_log._trim_intervals(start, count, rank, g, count)
+    except ValueError:
+        return
+    raise AssertionError("mandatory overflow silently removed")
+
+
+def test_membership_rank_ambiguity_and_output():
+    import numpy as np
+    rows = [dict(x_request_id=k, prompt=10, cached=0, tokens=4) for k in ("a", "b")]
+    start, end = np.array([1, 1]), np.array([3, 3])
+    g = np.array([[0, 0], [1, 1], [1, 1]])
+    chunks = np.array([[1, 1], [0, 0], [0, 0]])
+    domains, _ = batch_log._terminal_domains(rows, start, end, g, chunks, np.zeros_like(g), 6)
+    args = (rows, start, end, domains, g, 10*chunks, np.zeros_like(g), 0)
+    _, info, _ = batch_log._rank_solution(*args, np.array([4, 4]))
+    assert sorted(info["ambiguous"]) == ["a", "b"]
+    rows[0]["tokens"] = 5
+    ranks, info, _ = batch_log._rank_solution(*args, np.array([4, 5]))
+    assert info["ambiguous"] == [] and ranks.tolist() == [1, 0]
+
+
+def test_membership_router_keeps_failed_and_missing_turns(tmp_path):
+    log = tmp_path / "server.stdout.log"
+    log.write_text("".join(f"2026-12-26 04:00:0{i} Consistent hash routing: key='header:x-correlation-id:s' "
+                           "-> worker='http://localhost:21001@0' (index=5)\n" for i in range(4)))
+    records = [dict(x_request_id=str(i), cid="s", phase="profiling" if i else "warmup",
+                    error=i == 1, cancelled=False, start=i, end=i+.5) for i in range(3)]
+    event = dict(dp=0, i=0, start=1., gpu_ms=3., gen_reqs=1, ctx_reqs=0, ctx_tokens=0, gen_tokens=6)
+    data = batch_log._membership_load(tmp_path, 0, 5, records, 1, 6, steps=[event])
+    assert data[7]["s"] == {0: 4}
+    assert data[-1][:, 2].tolist() == [1.5, 5.]
+    assert data[-1][1, 0] - data[-1][0, 0] == 2.
 
 
 def test_request_work_counts_unexported_length_and_abort() -> None:
