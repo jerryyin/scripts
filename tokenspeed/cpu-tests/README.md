@@ -364,7 +364,9 @@ and 'W8'` and `Kernels() missing ... 'fuse_stage2'`); an older tree's compiles a
 `MegaMoESolutionAdapter.Invoke(params, compile_only=True)` makes them (`MegaMoEStage1Early`, the prompt rows' early
 stage two, among them where the tree has it) for one call of `--rows R` rows a rank (required;
 `--ep`, `--capacity`, `--profile` as for the Petit kernels, and `--profile gpt_oss_120b`, the owner test's one profile
-with biases, EP8 only; test `test_petit_launch_takes_the_biased_gpt_oss_profile_on_the_tree_given`): the call's own solution and tiles, the kernels the tree's
+with biases, EP8 only; test `test_petit_launch_takes_the_biased_gpt_oss_profile_on_the_tree_given`; and `--profile dsv4`,
+`kimi_k3` and `muse_spark`, the owner test's other EP8-only profiles; test
+`test_petit_launch_takes_the_other_ep8_profiles_on_the_tree_given`): the call's own solution and tiles, the kernels the tree's
 `TOKENSPEED_PETIT_*` switches in the environment choose, and every keyword Invoke passes to each warmup (`llvm_fn_attrs`
 among them); `--input-bf16` passes BF16 rows with `input_bf16=True` (a tree whose `MegaMoEParams` lacks it is
 refused). `stage1_tile` reports the first warmup's kernel and warp count. Fused prompt uses its 128-row
