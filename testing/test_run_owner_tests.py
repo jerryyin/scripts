@@ -304,6 +304,27 @@ def test_port_range_keeps_port_zero_binds_in_the_block(tmp_path):
         assert r.returncode == 2 and "is not LO-HI" in r.stderr, bad
 
 
+CHAINED_TEST = f"""
+import os, socket
+def test_the_shadowed_sitecustomize_ran_too():
+    assert os.environ.get("NEXT_SITECUSTOMIZE") == "ran"
+    s = socket.socket(); s.bind(("127.0.0.1", 0)); assert {LO} <= s.getsockname()[1] <= {LO + 99}; s.close()
+"""
+
+
+def test_port_shim_runs_the_sitecustomize_it_shadows(tmp_path):
+    """round 8 of dsv41-mi355-dep8-catch-up-vllm: the shim, first on PYTHONPATH, shadowed the CPU platform stand-in's
+    sitecustomize (the caller's PYTHONPATH), so the Petit suite's child processes found no device; both now run."""
+    t, out, nxt = tmp_path / "tree", tmp_path / "out", tmp_path / "next"
+    (t / "numerics").mkdir(parents=True)
+    (t / "numerics" / "test_chained.py").write_text(CHAINED_TEST)
+    nxt.mkdir()
+    (nxt / "sitecustomize.py").write_text("import os\nos.environ['NEXT_SITECUSTOMIZE'] = 'ran'\n")
+    r = subprocess.run(["bash", str(RUN), str(t), str(out), "numerics/test_*.py"], capture_output=True, text=True,
+                       check=True, env=env(tmp_path, OWNER_TESTS_PORT_RANGE=BLOCK, PYTHONPATH=str(nxt)))
+    assert r.stdout.splitlines()[0].startswith("numerics/test_chained.py: 1 passed"), r.stdout
+
+
 def test_port_range_with_a_relative_script_path(tmp_path):
     """The port shim is found when the script is named by a path relative to the caller's directory (it was resolved
     after the cd into TREE: `bash ot-base/testing/run_owner_tests.sh ot-base ot-base-out` failed with
