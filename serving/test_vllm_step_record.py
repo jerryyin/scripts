@@ -12,6 +12,7 @@ iteration timing always, and the prefill delayer or the prefill hold, whichever 
 from __future__ import annotations
 
 import ast
+import json
 import os
 import re
 import subprocess
@@ -169,6 +170,184 @@ FAKE = {
         """,
 }
 
+EVENT_FAKE = {
+    **FAKE,
+    "vllm/v1/engine/core.py": """\
+        class EngineCore:
+            def _wait_for_output(self, future):
+                return future.result()
+            def preprocess_add_request(self, request):
+                return request, 0
+
+        class EngineCoreProc(EngineCore):
+            def _send_finish_outputs_to_client(self, req_ids, client_index, finish_reason, error=None):
+                return req_ids
+
+        class DPEngineCoreProc(EngineCoreProc):
+            def __init__(self):
+                self._init_data_parallel(None)
+            def _init_data_parallel(self, vllm_config):
+                self.dp_rank = 0
+            def shutdown(self):
+                return 42
+        """,
+    "vllm/v1/core/sched/scheduler.py": """\
+        class Scheduler:
+            def __init__(self):
+                self.requests = {}
+            def add_request(self, request):
+                self.requests[request.request_id] = request
+            def schedule(self, throttle_prefills=False):
+                self._update_after_schedule(self.batch)
+                return self.batch
+            def _update_after_schedule(self, scheduler_output):
+                for rid, n in scheduler_output.num_scheduled_tokens.items():
+                    self.requests[rid].num_computed_tokens += n
+            def finish_requests(self, request_ids, finished_status):
+                return [self.requests.pop(r) for r in request_ids if r in self.requests]
+            def update_from_output(self, scheduler_output, model_runner_output):
+                out = model_runner_output
+                for group in out.groups.values():
+                    for item in group.outputs:
+                        if item.finish_reason is not None:
+                            del item.new_token_ids[2:]
+                            self.requests.pop(item.request_id)
+                return out.groups
+        """,
+    "vllm/v1/executor/__init__.py": "",
+    "vllm/v1/executor/multiproc_executor.py": """\
+        from vllm.v1.worker.gpu_worker import Worker
+        class MessageQueue:
+            def enqueue(self, obj, timeout=None):
+                return obj
+        class WorkerProc:
+            def __init__(self, vllm_config):
+                self.worker = Worker()
+            def _execute_worker_rpc(self, rpc_request):
+                call_id, method, args, kwargs, rank = rpc_request
+                return getattr(self.worker, method)(*args, **kwargs)
+            def enqueue_output(self, output, call_id=0):
+                return output.get_output()
+            def shutdown(self):
+                pass
+        """,
+    "vllm/distributed/__init__.py": "",
+    "vllm/distributed/parallel_state.py": """\
+        class GroupCoordinator:
+            def cpu_all_reduce_(self, tensor):
+                return tensor
+        """,
+    "vllm/config/__init__.py": "",
+    "vllm/config/parallel.py": """\
+        class ParallelConfig:
+            def sync_dp_state(self, dp_group, has_unfinished, pending_pause, scheduler_state=None):
+                return has_unfinished, False, None
+        """,
+    "vllm/v1/worker/gpu/__init__.py": "",
+    "vllm/v1/worker/gpu/async_utils.py": """\
+        class StepTimingCollector:
+            def forward_start(self):
+                pass
+
+        class AsyncOutput:
+            def __init__(self, result):
+                self.result = result
+            def get_output(self):
+                return self.result
+        """,
+    "vllm/v1/worker/gpu/model_runner.py": """\
+        from types import SimpleNamespace as NS
+        from vllm.distributed.parallel_state import GroupCoordinator
+
+        def dispatch_cg_and_sync_dp(manager, num_reqs, num_tokens, *args):
+            GroupCoordinator().cpu_all_reduce_(object())
+            return NS(cg_mode=NS(name="FULL"), num_tokens=12, num_reqs=2), None
+        """,
+    "vllm/v1/worker/gpu_worker.py": """\
+        from vllm.v1.worker.iteration_timing import IterationTimer, IterationDetails
+        from vllm.v1.worker.gpu.model_runner import dispatch_cg_and_sync_dp
+        from vllm.v1.worker.gpu.async_utils import StepTimingCollector
+
+        class Worker:
+            def __init__(self):
+                self.iteration_timer = IterationTimer()
+            def execute_model(self, scheduler_output):
+                self.iteration_timer.start(scheduler_output.iteration_details)
+                dispatch_cg_and_sync_dp(None, len(scheduler_output.num_scheduled_tokens),
+                                        scheduler_output.total_num_scheduled_tokens)
+                StepTimingCollector().forward_start()
+            def sample_tokens(self, grammar_output):
+                self.iteration_timer.finish()
+            def execute_dummy_batch(self):
+                self.iteration_timer.start(IterationDetails(), is_dummy=True)
+                self.iteration_timer.finish()
+                return self.iteration_timer.take_ready()
+        """,
+}
+
+EVENT_SETUP = """\
+from types import SimpleNamespace as NS
+from vllm.v1.engine.core import DPEngineCoreProc
+from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.worker.gpu_worker import Worker
+from vllm.v1.worker.gpu.async_utils import AsyncOutput
+from vllm.v1.worker.iteration_timing import IterationDetails
+from vllm.config.parallel import ParallelConfig
+
+core, scheduler, worker = DPEngineCoreProc(), Scheduler(), Worker()
+
+def add(rid, external, ctx, prompt):
+    req = NS(request_id=rid, external_req_id=external, client_index=1, num_prompt_tokens=prompt,
+             num_computed_tokens=ctx, is_prefill_chunk=False, num_output_placeholders=0,
+             num_preemptions=0, replay_start=0, prompt_token_ids=["PRIVATE"],
+             prefill_stats=NS(num_local_cached_tokens=ctx, num_external_cached_tokens=0,
+                              num_computed_tokens=prompt-ctx))
+    scheduler.add_request(core.preprocess_add_request(req)[0])
+
+def run(counts, new, spec, details):
+    batch = NS(num_scheduled_tokens=counts, scheduled_new_reqs=[NS(req_id=r) for r in new],
+               scheduled_spec_decode_tokens=spec, total_num_scheduled_tokens=sum(counts.values()),
+               iteration_details=details, preempted_req_ids=None)
+    scheduler.batch = batch
+    assert scheduler.schedule() is batch
+    worker.execute_model(batch)
+    worker.sample_tokens(None)
+    return batch
+
+"""
+
+EVENT_FIRST = EVENT_SETUP + """
+add("a", "first", 5, 8)
+add("b", None, 0, 4)
+first = run({"a": 3, "b": 2}, ["a", "b"], {}, IterationDetails(2, 5))
+"""
+
+EVENT_DRIVER = EVENT_FIRST + """
+scheduler.requests["b"].is_prefill_chunk = True
+scheduler.requests["a"].num_output_placeholders = 1
+second = run({"a": 6, "b": 2}, [], {"a": ["PRIVATE"] * 5}, IterationDetails(1, 2, 1, 6))
+reason = NS(name="FINISHED_ABORTED")
+assert len(scheduler.finish_requests(iter(["b"]), reason)) == 1
+assert core._send_finish_outputs_to_client(["b"], 1, NS(name="ABORT")) == ["b"]
+add("b", "replacement", 0, 2)
+
+def process(batch, n, stop, stats):
+    tokens = ["PRIVATE"] * n
+    item = NS(request_id="a", new_token_ids=tokens, finish_reason=stop, prefill_stats=stats)
+    out = NS(req_ids=["b", "a"], sampled_token_ids=[[], tokens], groups={1: NS(outputs=[item])},
+             num_drafted_tokens_per_req=[0, 5] if stop else None, num_verified_tokens_per_req=[0, 4] if stop else None)
+    assert scheduler.update_from_output(batch, AsyncOutput(out).get_output()) is out.groups
+    print("emitted", len(tokens))
+
+process(first, 1, None, NS(num_local_cached_tokens=5, num_external_cached_tokens=0, num_computed_tokens=3))
+process(second, 4, NS(name="LENGTH"), None)
+print("read", [r.iteration_index for r in worker.execute_dummy_batch()])
+assert ParallelConfig().sync_dp_state(None, False, False)[0] is False
+scheduler.finish_requests(["b"], reason)
+print("shutdown", core.shutdown())
+"""
+
+
 DRIVER = """\
 import sys
 import vllm.v1.worker.iteration_timing as it
@@ -219,15 +398,188 @@ def load_hook():
 
 class StepRecordHookTest(unittest.TestCase):
     def run_driver(self, tmp: Path, switch: str | None, files: dict[str, str] = FAKE,
-                   driver: str = DRIVER) -> subprocess.CompletedProcess:
+                   driver: str = DRIVER, events: bool = False) -> subprocess.CompletedProcess:
         write_tree(tmp / "site", files)
         # the image's own sitecustomize, later on the path: the hook runs it too
         write_tree(tmp / "image", {"sitecustomize.py": "import os\nos.environ['IMAGE_SITECUSTOMIZE'] = 'ran'\n"})
         (tmp / "driver.py").write_text(driver + "import os\nprint('image', os.environ.get('IMAGE_SITECUSTOMIZE'))\n")
         env = {"PATH": os.environ["PATH"], "PYTHONPATH": f"{HOOK}:{tmp / 'site'}:{tmp / 'image'}"}
+        if events:
+            env["STEP_RECORD_EVENTS_DIR"] = str(tmp)
         if switch is not None:
             env["VLLM_STEP_RECORD"] = switch
-        return subprocess.run([sys.executable, str(tmp / "driver.py")], env=env, text=True, capture_output=True)
+        return subprocess.run([sys.executable, "-B", str(tmp / "driver.py")], env=env, text=True, capture_output=True)
+
+    def test_event_stream_keeps_generations_and_delayed_indices(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            off = self.run_driver(root, None, EVENT_FAKE, EVENT_DRIVER, events=True)
+            plain = self.run_driver(root, "1", EVENT_FAKE, EVENT_DRIVER)
+            self.assertFalse(list(root.glob("events-*")))
+            observed = self.run_driver(root, "1", EVENT_FAKE, EVENT_DRIVER, events=True)
+            for run in (off, plain, observed):
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertEqual(run.stderr, "")
+            path, = root.glob("events-*")
+            data = path.read_text()
+        self.assertNotIn("PRIVATE", data)
+        self.assertEqual(off.stdout.splitlines(),
+                         ["emitted 1", "emitted 2", "read [0, 1, 2]", "shutdown 42", "image ran"])
+        normalize = lambda text: re.sub(r"(wall|sync_us|pid|start|end|read)=[0-9.]+", r"\1=*", text)  # noqa: E731
+        self.assertEqual(normalize(plain.stdout), normalize(observed.stdout))
+        stream = [json.loads(line) for line in data.splitlines()]
+        self.assertEqual([r["seq"] for r in stream], list(range(1, len(stream) + 1)))
+        self.assertEqual({(r["dp"], r["v"], r["dropped"]) for r in stream}, {(0, 1, 0)})
+        self.assertEqual({r["pid"] for r in stream}, {int(path.stem.split("-")[-1])})
+        self.assertTrue(all(r["wall_ns"] > 0 and r["mono_ns"] > 0 for r in stream))
+        self.assertEqual((stream[0]["phase"], stream[-1]["phase"]), ("open", "close"))
+        self.assertEqual(stream[-1]["pending"], [])
+        self.assertEqual([stream[-1][k] for k in ("live", "batches", "ready", "intake", "missing_timers")], [0] * 5)
+
+        def phase(name):
+            return [r for r in stream if r["phase"] == name]
+
+        a, b, replacement = phase("add")
+        self.assertEqual([r["receive"] for r in phase("add")], [r["seq"] for r in phase("receive")])
+        self.assertEqual([r["external"] for r in phase("receive")], ["first", None, "replacement"])
+        self.assertEqual([r["rows"] for r in phase("finish")], [[[b["seq"], "b"]], [[replacement["seq"], "b"]]])
+        self.assertEqual(phase("terminal")[0]["reason"], "ABORT")
+        first, second = phase("schedule")
+        self.assertEqual(first["admitted"], [[a["seq"], 0, 0, [5, 0, 3]], [b["seq"], 0, 0, [0, 0, 4]]])
+        self.assertEqual(first["rows"], [[a["seq"], 5, 3, True, 0, 0], [b["seq"], 0, 2, True, 0, 0]])
+        self.assertEqual(second["rows"], [[a["seq"], 8, 6, False, 5, 1], [b["seq"], 2, 2, True, 0, 0]])
+        timers = phase("timer")
+        self.assertEqual([r["b"] for r in timers], [first["seq"], second["seq"], phase("dispatch")[-1]["seq"]])
+        self.assertEqual([r["i"] for r in timers], [0, 1, 2])
+        self.assertEqual([r["dummy"] for r in timers], [False, False, True])
+        self.assertEqual(timers[1]["graph"], ["FULL", 2, 8, 2, 12])
+        lo, hi = timers[1]["reductions"][0]
+        self.assertTrue(second["start_ns"] <= second["mono_ns"] <= timers[1]["execute_ns"][0] <= lo <= hi)
+        self.assertTrue(hi <= timers[1]["forward_ns"] <= timers[1]["execute_ns"][1] <= timers[1]["sample_ns"])
+        self.assertEqual([r["i"] for r in phase("device")], [0, 1, 2])
+        self.assertGreater(phase("device")[0]["seq"], timers[2]["seq"])
+        self.assertEqual(phase("consensus")[0]["b"], timers[2]["b"])
+        one, two = phase("result")
+        self.assertEqual([one["b"], two["b"]], [first["seq"], second["seq"]])
+        self.assertLessEqual(one["get_ns"][1], one["update_ns"])
+        self.assertEqual(one["rows"][0], [a["seq"], None, None, 1, 1, 1, None, [5, 0, 3]])
+        self.assertEqual(two["rows"], [[a["seq"], 5, 4, 4, 2, 2, "LENGTH", None],
+                                       [b["seq"], 0, 0, 0, 0, None, None, None]])
+
+    def test_multiprocess_joins_wire_id_across_distinct_address_spaces(self) -> None:
+        sender = EVENT_SETUP + """
+from vllm.v1.executor.multiproc_executor import MessageQueue
+queue = MessageQueue()
+add("a", "first", 5, 8)
+scheduler.batch = NS(num_scheduled_tokens={"a": 3}, scheduled_new_reqs=[NS(req_id="a")],
+                     scheduled_spec_decode_tokens={}, preempted_req_ids=None)
+batch = scheduler.schedule()
+for rpc, method, args in [(71, "execute_model", (batch,)), (75, "sample_tokens", (None,))]:
+    msg = (rpc, method, args, {}, 0)
+    assert queue.enqueue(msg) is msg
+    print(rpc, method)
+tokens = [12345678]
+item = NS(request_id="a", new_token_ids=tokens, finish_reason=NS(name="STOP"), prefill_stats=None)
+out = NS(req_ids=["a"], sampled_token_ids=[tokens], num_drafted_tokens_per_req=None,
+         num_verified_tokens_per_req=None, groups={0: NS(outputs=[item])})
+assert scheduler.update_from_output(batch, core._wait_for_output(NS(result=lambda: out))) is out.groups
+core.shutdown()
+"""
+        receiver = """
+from types import SimpleNamespace as NS
+from vllm.v1.executor.multiproc_executor import WorkerProc
+from vllm.v1.worker.iteration_timing import IterationDetails
+from vllm.v1.worker.gpu.async_utils import AsyncOutput
+proc = WorkerProc(vllm_config=NS(parallel_config=NS(data_parallel_rank=0)))
+batch = NS(iteration_details=IterationDetails(1, 3), num_scheduled_tokens={"a": 3}, total_num_scheduled_tokens=3)
+for rpc, method in MESSAGES:
+    args = (batch,) if method == "execute_model" else (None,)
+    proc._execute_worker_rpc((rpc, method, args, {}, 0))
+proc._execute_worker_rpc((81, "execute_dummy_batch", (), {}, 0))
+assert proc.enqueue_output(AsyncOutput(42), call_id=75) == 42
+proc.shutdown()
+"""
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            sent = self.run_driver(root, "1", EVENT_FAKE, sender, events=True)
+            self.assertEqual(sent.returncode, 0, sent.stderr)
+            messages = [(int(i), method) for i, method in re.findall(r"^(\d+) (\w+)$", sent.stdout, re.M)]
+            self.assertEqual(messages, [(71, "execute_model"), (75, "sample_tokens")])
+            got = self.run_driver(root, "1", EVENT_FAKE, f"MESSAGES = {messages!r}\n" + receiver, events=True)
+            self.assertEqual(got.returncode, 0, got.stderr)
+            streams = [[json.loads(line) for line in path.read_text().splitlines()] for path in root.glob("events-*")]
+        self.assertEqual(len(streams), 2)
+        self.assertEqual({stream[0]["role"] for stream in streams}, {"core", "worker"})
+        for stream in streams:
+            self.assertEqual((stream[-1]["phase"], stream[-1]["dropped"]), ("close", 0))
+        phases = {}
+        for stream in streams:
+            for row in stream:
+                phases.setdefault(row["phase"], []).append(row)
+        schedule, = phases["schedule"]
+        result, = phases["result"]
+        self.assertEqual([r["b"] for r in phases["send"]], [schedule["seq"], schedule["seq"]])
+        self.assertEqual(result["b"], schedule["seq"])
+        self.assertIsNotNone(result["get_ns"])
+        self.assertEqual(result["rows"][0][5:7], [1, "STOP"])
+        real, dummy = phases["timer"]
+        self.assertNotEqual(real["pid"], schedule["pid"])
+        self.assertEqual((real["rpc"], real["sample_rpc"], real["i"]), (71, 75, 0))
+        self.assertEqual((dummy["rpc"], dummy["i"]), (81, 1))
+        self.assertEqual(phases["output"][0]["rpc"], 75)
+        self.assertEqual([r["i"] for r in phases["device"]], [0, 1])
+
+    def test_incomplete_result_and_unread_timer_are_visible(self) -> None:
+        driver = EVENT_FIRST + """
+bad = NS(req_ids=["a"], sampled_token_ids=[[1]], num_drafted_tokens_per_req=[], num_verified_tokens_per_req=[],
+         groups={})
+assert scheduler.update_from_output(first, bad) is bad.groups
+core.shutdown()
+"""
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            run = self.run_driver(root, "1", EVENT_FAKE, driver, events=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("step observer lost data: IndexError", run.stderr)
+            rows = [json.loads(line) for line in next(root.glob("events-*")).read_text().splitlines()]
+        self.assertEqual(rows[-1]["pending"], [0])
+        self.assertEqual(rows[-1]["dropped"], 1)
+        self.assertNotIn("result", [r["phase"] for r in rows])
+
+    def test_failed_timer_does_not_shift_the_next_join(self) -> None:
+        files = dict(EVENT_FAKE)
+        timing = "vllm/v1/worker/iteration_timing.py"
+        files[timing] = files[timing].replace("self._pending.append(", "if index != 0: self._pending.append(")
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name)
+            run = self.run_driver(root, "1", files, EVENT_DRIVER, events=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            rows = [json.loads(line) for line in next(root.glob("events-*")).read_text().splitlines()]
+        self.assertEqual([r["i"] for r in rows if r["phase"] == "timer"], [None, 1, 2])
+        self.assertEqual([r["i"] for r in rows if r["phase"] == "device"], [1, 2])
+        self.assertEqual(rows[-1]["missing_timers"], 1)
+        self.assertEqual(rows[-1]["pending"], [])
+
+    def test_expert_window_belongs_to_snapshot_not_later_policy_call(self) -> None:
+        from types import SimpleNamespace as NS
+        hook = load_hook()
+        cpu = NS(device=NS(type="cpu"), numpy=lambda: NS(dtype=NS(str="|u1"), shape=(1, 2),
+                                                        tobytes=lambda: bytes((1, 2))))
+        gpu = NS(device=NS(type="cuda"), numpy=lambda: self.fail("attempted a device read"))
+        stats = NS(global_expert_load_window=cpu, prefill_expert_load_window=gpu)
+        with tempfile.TemporaryDirectory() as name:
+            events = hook._Events(name, 0)
+            events.active = {"b": 7}
+            events.window(10, None, stats, gpu, (), gpu)
+            events.active = {"b": 8}
+            events.experts(20, None, cpu, None, stats, gpu)
+            events.close()
+            rows = [json.loads(line) for line in next(Path(name).glob("events-*")).read_text().splitlines()]
+        self.assertEqual(rows[1]["b"], 7)
+        self.assertEqual(rows[1]["total"], ["|u1", [1, 2], "AQI="])
+        self.assertIsNone(rows[1]["prefill"])
+        self.assertIsNone(rows[1]["old"])
+        self.assertEqual(rows[-1]["windows"], 0)
 
     def test_on_prints_steps_and_delayer_changes(self) -> None:
         hook = load_hook()
@@ -427,6 +779,83 @@ class StepRecordHookTest(unittest.TestCase):
         for name in ("iteration_index", "num_ctx_requests", "num_ctx_tokens", "num_generation_requests",
                      "num_generation_tokens", "elapsed_ms", "is_dummy"):
             self.assertRegex(stats, rf"\n    {name}: ")
+
+        if not (vllm / "v1/core/sched/dp_prefill_hold.py").exists():
+            return
+        signatures = {
+            "v1/engine/core.py": {
+                "DPEngineCoreProc._init_data_parallel": "self vllm_config", "DPEngineCoreProc.shutdown": "self",
+                "EngineCore._wait_for_output": "self future",
+                "EngineCore.preprocess_add_request": "self request",
+                "EngineCoreProc._send_finish_outputs_to_client": "self req_ids client_index finish_reason error"},
+            "v1/executor/multiproc_executor.py": {
+                "WorkerProc.__init__": "self vllm_config local_rank rank distributed_init_method input_shm_handle "
+                                       "shared_worker_lock is_driver_worker",
+                "WorkerProc.shutdown": "self", "WorkerProc._execute_worker_rpc": "self rpc_request",
+                "WorkerProc.enqueue_output": "self output call_id"},
+            "distributed/device_communicators/shm_broadcast.py": {"MessageQueue.enqueue": "self obj timeout"},
+            "v1/core/sched/scheduler.py": {
+                "Scheduler.add_request": "self request", "Scheduler.schedule": "self throttle_prefills",
+                "Scheduler.finish_requests": "self request_ids finished_status",
+                "Scheduler._update_after_schedule": "self scheduler_output",
+                "Scheduler.update_from_output": "self scheduler_output model_runner_output"},
+            "v1/worker/gpu_worker.py": {
+                "Worker.execute_model": "self scheduler_output", "Worker.sample_tokens": "self grammar_output",
+                "Worker.execute_dummy_batch": "self"},
+            "v1/worker/iteration_timing.py": {"IterationTimer.finish": "self", "_TimedIteration.read": "self"},
+            "v1/worker/gpu/async_utils.py": {
+                "AsyncOutput.get_output": "self", "StepTimingCollector.forward_start": "self"},
+            "distributed/parallel_state.py": {"GroupCoordinator.cpu_all_reduce_": "self tensor"},
+            "config/parallel.py": {
+                "ParallelConfig.sync_dp_state": "self dp_group has_unfinished pending_pause scheduler_state"},
+            "distributed/eplb/policy/lpt_2d.py": {
+                "Lpt2dEplbPolicy.rebalance_experts": "self stats old_global_expert_indices"},
+            "distributed/eplb/policy_process.py": {
+                "EplbPolicyProcess.rebalance_experts": "self stats old_global_expert_indices"},
+            "distributed/eplb/eplb_state.py": {"_planning_stats": "window topology prefill"},
+            "v1/worker/gpu/dp_utils.py": {
+                "dispatch_cg_and_sync_dp": "cudagraph_manager num_reqs num_tokens uniform_token_count dp_size dp_rank "
+                                           "max_query_len need_eager num_active_loras parallel_config allow_ubatching "
+                                           "uniform_decode allow_skip_drafts dp_sync_state"},
+        }
+        for rel, expected in signatures.items():
+            tree = ast.parse((vllm / rel).read_text())
+            found = {n.name: [a.arg for a in n.args.args] for n in tree.body if isinstance(n, ast.FunctionDef)}
+            for cls in (n for n in tree.body if isinstance(n, ast.ClassDef)):
+                found.update({f"{cls.name}.{k}": v for k, v in methods(cls).items()})
+            for name, params in expected.items():
+                self.assertEqual(found[name], params.split(), (rel, name))
+
+        for rel, snippets in {
+            "v1/request.py": ["self.num_preemptions = 0", "self.replay_start = 0", "self.prefill_stats:"],
+            "v1/metrics/stats.py": ["num_local_cached_tokens: int", "num_external_cached_tokens: int",
+                                    "num_computed_tokens: int"],
+            "v1/engine/__init__.py": ["external_req_id: str | None", "new_token_ids: list[int]"],
+            "v1/engine/core.py": ["future, scheduler_output, exec_model_fut = batch_queue.pop()",
+                                  "self._process_aborts_queue()", "self._init_data_parallel(vllm_config)"],
+            "config/parallel.py": ["self.world_size_across_dp > 1", 'backend: DistributedExecutorBackend = "mp"'],
+            "v1/executor/multiproc_executor.py": [
+                "self.rpc_broadcast_mq.enqueue((call_id, send_method, args, kwargs, output_rank))",
+                "call_id, method, args, kwargs, output_rank = rpc_request",
+                "self.enqueue_output(output, call_id)", "output = output.get_output()"],
+            "v1/executor/uniproc_executor.py": ["args=(scheduler_output,)", "run_method(self.driver_worker"],
+            "v1/core/sched/async_scheduler.py": ["super()._update_after_schedule(scheduler_output)"],
+            "v1/core/sched/scheduler.py": ["self._update_after_schedule(scheduler_output)",
+                                           "del new_token_ids[num_new:]", "enumerate(model_runner_output.req_ids)"],
+            "v1/worker/iteration_timing.py": ["self._pending.append(_TimedIteration(index,", "self._pending[0].read()"],
+            "v1/worker/gpu/model_runner.py": [
+                "from vllm.v1.worker.gpu.dp_utils import DPSyncState, dispatch_cg_and_sync_dp",
+                "self.step_timing.forward_start()", "batch_desc.cg_mode"],
+            "v1/worker/gpu/async_utils.py": ["self.model_runner_output.sampled_token_ids = sampled_token_ids",
+                                              "num_drafted_tokens_per_req = num_drafted",
+                                              "num_verified_tokens_per_req = num_verified"],
+            "v1/worker/gpu/dp_utils.py": ["get_dp_group().cpu_all_reduce_(tensor)"],
+            "distributed/eplb/async_worker.py": ["eplb_stats.global_expert_load_window.cpu()",
+                                                  "policy.rebalance_experts("],
+        }.items():
+            source = (vllm / rel).read_text()
+            for snippet in snippets:
+                self.assertIn(snippet, source, (rel, snippet))
 
 
 if __name__ == "__main__":
