@@ -90,6 +90,14 @@ extend rows, so a prompt chunked over k rounds counts k times and a request pref
   count as decode-only; `row_weighted_dp_steps` weighs the DP steps by their own kind, length and summed rows instead,
   as TokenSpeed's rounds are booked (`VLLM_DP_ROW_WEIGHTED_RULE`; with `--acceptance` its own per-token parts), and
   each kind gains its decode-row-weighted work (`sum_prompt_tokens_row_weighted`, `sum_decode_rows_row_weighted`).
+  In Python, use `batch_log.vllm_dp_steps(steps, start, end, index_ranks=N)` only when all N workers began counting
+  together and timed every round, including dummies. Pass the steps from `parse_vllm_steps`. For starts in
+  `[start, end)`, ranks 0 through N−1 must each have the same nonempty sequence of consecutive timer indices in
+  start order. A missing rank, duplicate, gap or partial round at either boundary raises `ValueError`.
+  Each index forms one round. The result adds `index_audit` with the index range, start and end spreads in ms,
+  and the count and first example of matches that differ from the default nearest-start grouping. Each round
+  kind gains `work_by_rank` and total `work` (prompt and generation requests and tokens), plus `no_decode`, the
+  number of rounds without decode rows. Omitting `index_ranks` keeps nearest-start matching.
   `--phase-marks NAME=PATH [--phase-bin-s 0.025]` (repeatable; `vllm_phase_marks`, `VLLM_PHASE_MARKS_RULE`) adds the
   decode-only steps by their start's phase after a periodic activity's marks (a `gpu_admission.py` samples.jsonl(.gz),
   whose reads carry their own length; a lease status log's `=== <UTC>` lines; or epoch seconds): per phase bin the
