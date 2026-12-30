@@ -333,6 +333,10 @@ def test_petit_fused_launch_compiles_on_the_tree_given(tmp_path, kernel, launch)
     if f"def {launch}(" not in src.read_text():
         assert done.returncode == 1 and f"has no {launch} " in done.stderr
         pytest.skip(f"{tree} has no {launch}: the tool refused --kernel {kernel}")
+    if f"cannot build {kernel}: its Kernels takes no" in done.stderr:
+        # the launch is defined but the adapter dropped its keyword (fuse_combine): refused, not a TypeError
+        assert done.returncode == 1 and "TypeError" not in done.stderr, done.stderr[-2000:]
+        pytest.skip(f"{tree}'s Kernels cannot build {kernel}: the tool refused it")
     assert done.returncode == 0, done.stderr[-2000:]
     assert f"kernel={kernel} ep=8 " in done.stdout and " stage1_tile=m64w8 " in done.stdout
     assert launch in (tmp_path / "fused.s").read_text()
