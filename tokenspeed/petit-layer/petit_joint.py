@@ -1,4 +1,4 @@
-"""Checkpoint-backed joint and residual EXPERIMENT mode of petit_layer.py. No serving defaults."""
+"""Multi-arm Petit comparisons and checkpoint-backed joint and residual experiments. No serving defaults."""
 
 import argparse
 import hashlib
@@ -51,7 +51,8 @@ RESIDUAL = "EXPERIMENT residual"
 PAIR = ("off", "reader")
 # Before Engram, the CED split, after its source, and before final norm.
 STOPS = (0, 13, 19, 20, 39)
-RESIDUAL_FIELDS = (*FIELDS, "mixes", "quantized", "qkv")
+PROJECTION_FIELDS = ("mixes", "quantized", "qkv")
+RESIDUAL_FIELDS = FIELDS + PROJECTION_FIELDS
 RESIDUAL_SETTINGS = dict(FIXED, stops=list(STOPS), arms=list(PAIR), ends=["boundary", "next"],
                          delay_rank=3, delay_ms=50)
 
@@ -78,23 +79,36 @@ def cases(pl, kind, *, residual=False):
                            layers=[29 if rows != counts else 9])
 
 
-def schedule(kind, phase, index, *, residual=False):
+def rotation(phase, reps, index, arms, ends):
+    """Rotate the first arm and alternate endpoint order by case and repetition."""
     if phase == "check":
         return
-    for rep in range(FIXED["reps"][kind]):
-        arms = PAIR if residual else ARMS[kind]
+    for rep in range(reps):
         offset = (index + rep) % len(arms)
-        ends = ("boundary" if residual else "post", "next")
-        if (index + rep) % 2:
-            ends = ends[::-1]
-        for end in (("diagnostic",) if phase == "diagnostic" else ends):
+        order = ends[::-1] if (index + rep) % 2 else ends
+        for end in (("diagnostic",) if phase == "diagnostic" else order):
             for arm in arms[offset:] + arms[:offset]:
                 yield rep, end, arm
 
 
+def comparison_axes(kind, residual):
+    if residual:
+        return PAIR, RESIDUAL_SETTINGS["ends"]
+    return ARMS[kind], ("post", "next")
+
+
+def schedule(kind, phase, index, *, residual=False):
+    arms, ends = comparison_axes(kind, residual)
+    yield from rotation(phase, FIXED["reps"][kind], index, arms, ends)
+
+
+def eligible_rows(kind, n):
+    return n in range(432, 499, 6) if kind == "decode" else 26934 <= n <= 32768
+
+
 def expected(kind, arm, n, maximum):
     decode = kind == "decode"
-    eligible = n in range(432, 499, 6) if decode else 26934 <= n <= 32768
+    eligible = eligible_rows(kind, n)
     mode = arm if eligible else ARMS[kind][0]
     packed = mode in ("shared", "joint")
     serial = mode == "joint" or (packed and not decode)
@@ -123,8 +137,7 @@ def residual_launch(kind, arm, case, rank):
     n = case["rows"][rank]
     maximum = max(case["counts"])
     launch = expected(kind, ARMS[kind][0], n, maximum)
-    eligible = (n in range(432, 499, 6) if kind == "decode" else
-                26934 <= n <= 32768 and case["rows"] == case["counts"])
+    eligible = eligible_rows(kind, n) and (kind == "decode" or case["rows"] == case["counts"])
     readers = [i for i in case["layers"] if i not in STOPS and eligible and arm == "reader"]
     posts = []
     for i in case["layers"]:
@@ -558,24 +571,22 @@ def details(run, layer, values, x, residual, added, mixed, consumed):
     down = values.get("down")
     require(not run.n or down is not None, "missing rounded down projection")
     check_rows(run, layer, slots, routed)
-    ordered = ordered_sum(run.mod, wire, run.n >= 4096)
-    if run.residual:
-        exact(run, layer, "ordered sum bytes", routed[:live].view(torch.uint8), ordered.view(torch.uint8))
-    else:
-        exact(run, layer, "ordered sum", routed[:live], ordered)
-    if run.n:
-        want = routed + down
+
+    def check_bf16(name, actual, target):
         if run.residual:
-            added_bytes, want_bytes = added.view(torch.uint8), want.view(torch.uint8)
-            exact(run, layer, "BF16 add bytes", added_bytes, want_bytes)
+            exact(run, layer, name + " bytes", actual.view(torch.uint8), target.view(torch.uint8))
         else:
-            exact(run, layer, "BF16 add", added, want)
+            exact(run, layer, name, actual, target)
+
+    check_bf16("ordered sum", routed[:live], ordered_sum(run.mod, wire, run.n >= 4096))
+    if run.n:
+        check_bf16("BF16 add", added, routed + down)
     tensors = dict(input=(x, residual, layer.route.ids, layer.route.weights), slots=(slots,), sends=(layer.route.sends,),
                    incoming=received[:2], intermediate=received[2:], wire=(wire,), routed=(routed,),
                    codec=values.get("codec", ()), down=() if down is None else (down,),
                    add=(added,), post=(mixed,), next=(consumed,))
     if "mixes" in values:
-        tensors.update({key: values[key] for key in ("mixes", "quantized", "qkv")})
+        tensors.update({key: values[key] for key in PROJECTION_FIELDS})
     return {key: [v.contiguous().clone() for v in ts] for key, ts in tensors.items()}
 
 
@@ -804,7 +815,7 @@ def check_call(run, launch, outputs, repeats, want):
 def residual_outputs(reference, *, decode):
     import torch
     want = {}
-    for end in ("boundary", "next"):
+    for end in RESIDUAL_SETTINGS["ends"]:
         keys = ("routed", "down") if decode else ()
         keys += ("post", "next", "mixes", "quantized") + (("qkv",) if end == "next" else ())
         want[end] = [t for s in reference.values() for key in keys for t in s[key]]
@@ -815,8 +826,8 @@ def residual_outputs(reference, *, decode):
 def qualify(run):
     import torch
     reference, graphs, arms = {}, {}, {}
-    ends = ("boundary", "next") if run.residual else ("post", "next")
-    for index, arm in enumerate(PAIR if run.residual else ARMS[run.kind]):
+    variants, ends = comparison_axes(run.kind, run.residual)
+    for index, arm in enumerate(variants):
         with arm_scope(run, arm) as launch:
             # Only this eager invocation requests a diagnostic down or rounded sum store.
             chain(run, "next", launch, snapshots={} if index else reference,
@@ -1035,17 +1046,17 @@ def header(record, phase, baseline):
 def validate_checks(pl, kind, case, checks, *, residual=False):
     import struct
     require(len(checks) == 8, "missing rank")
+    variants, _ = comparison_axes(kind, residual)
     for rank, check in enumerate(checks):
         n = case["rows"][rank]
-        require(check["rank"] == rank and set(check["arms"]) == set(PAIR if residual else ARMS[kind]), "missing arm or wrong rank")
+        require(check["rank"] == rank and set(check["arms"]) == set(variants), "missing arm or wrong rank")
         for arm, actual in check["arms"].items():
             launch = (residual_launch(kind, arm, case, rank) if residual else
                       expected(kind, arm, n, max(case["counts"])))
             require(actual["eager"] == actual["capture"] == launch and actual["exact"] is True
                     and actual["progress"] is True and actual["replay"] is True, f"rank {rank} {arm} check failed")
         hashes = check["sha256"]
-        require(set(hashes) == set(RESIDUAL_FIELDS if residual else FIELDS) and all(re.fullmatch("[0-9a-f]{64}", h) for h in hashes.values()),
-                "missing exact evidence")
+        require(pl.exact_digests(hashes, RESIDUAL_FIELDS if residual else FIELDS), "missing exact evidence")
         require(len(check["sends"]) == len(case["layers"]) and all(len(row) == 416 for row in check["sends"]),
                 "missing layer sends")
         digest = hashlib.sha256()
@@ -1085,7 +1096,7 @@ def validate(pl, record, phase, baseline=None):
     kind = record["kind"]
     originals = {}
     residual = record["experiment"] == RESIDUAL
-    sequence = cases(pl, kind, residual=True) if residual else cases(pl, kind)
+    sequence = cases(pl, kind, residual=residual)
     for index, (case, result) in enumerate(zip(sequence, record["results"], strict=True)):
         require(all(result[k] == v for k, v in case.items()), "missing or reordered case")
         checks = result["checks"]
@@ -1096,7 +1107,7 @@ def validate(pl, record, phase, baseline=None):
             changed = False
             for old, new in zip(originals[case["case"]], checks, strict=True):
                 keys = ("input", "wire", "routed", "codec", "down", "add", "post", "next")
-                for key in keys + (("mixes", "quantized", "qkv") if residual else ()):
+                for key in keys + (PROJECTION_FIELDS if residual else ()):
                     require(old["sha256"][key] == new["sha256"][key], f"move changed {key}")
                 changed |= old["sha256"]["slots"] != new["sha256"]["slots"]
             require(changed, "no physical change after move")
@@ -1110,9 +1121,7 @@ def validate(pl, record, phase, baseline=None):
                 if phase == "diagnostic":
                     check_marks(sample, checks[rank]["arms"][block["arm"]]["capture"], case["layers"])
                 else:
-                    require(isinstance(sample, list) and len(sample) == FIXED["iters"] and
-                            all(type(v) in (float, int) and math.isfinite(v) and v > 0 for v in sample),
-                            "bad unmarked timing")
+                    require(isinstance(sample, list) and pl.valid_times(sample, FIXED["iters"]), "bad unmarked timing")
 
 
 def read(pl, paths, *, residual=False):
@@ -1125,9 +1134,9 @@ def read(pl, paths, *, residual=False):
         validate(pl, record, phase, records[0] if records else None)
         records.append(record)
     kind = records[0]["kind"]
+    variants, _ = comparison_axes(kind, residual)
     label = dict(experiment=records[0]["experiment"], kind=kind)
     print(json.dumps(dict(**label, phases=list(PHASES[:len(records)]), cases=len(record["results"]), exact=True)))
-    compare = pl._range_compare().compare
     for record in records[1:]:
         for result in record["results"]:
             key = dict(**label, case=result["case"], moved=result["moved"])
@@ -1139,12 +1148,8 @@ def read(pl, paths, *, residual=False):
                 stats = pl.dist_timing.reduce_repetition(block["per_rank"])
                 times.setdefault((block["end"], block["arm"]), []).append(stats["max_over_ranks_median_ms"])
             for (end, arm), rows in times.items():
-                base = times[end, PAIR[0] if residual else ARMS[kind][0]]
-
-                def summary(values):
-                    return statistics.median(values), min(values), max(values)
-
-                comparison = compare(summary(rows), summary(base))
+                base = times[end, variants[0]]
+                comparison = pl.compare_repetitions(rows, base)
                 threshold = 2 * max(statistics.stdev(a) / statistics.mean(a) for a in (rows, base))
                 resolved = comparison["verdict"] != "overlap" and abs(comparison["ratio"] - 1) > threshold
                 print(json.dumps(dict(**key, end=end, arm=arm, repetition_ms=rows, vs_control=comparison,
