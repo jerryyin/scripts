@@ -5,7 +5,7 @@ by answer length, with the session rule (requests per second from request time a
   request_times.py [--json FILE|-] [--pair A,B]... [--resolve PCTS] [--group A,B[,C...]]...
                    [--effect A1,A2[,...]:B1[,B2,...]]... [--throughput-split A,B[=SPLIT_JSON]]...
                    [--window [LABEL=]START,END]...
-                   [--feedback WEKA_JSONL [--feedback-grace SEC] [--feedback-idle SEC]]
+                   [--feedback WEKA_JSONL [--feedback-families] [--feedback-grace SEC] [--feedback-idle SEC]]
                    [LABEL=]PROFILE_EXPORT_JSONL_OR_POINT...
 
 Each input is an AIPerf profile_export.jsonl (an AgentX point's aiperf/profile_export.jsonl or
@@ -68,6 +68,11 @@ workload terms held (open loop) and with the --steer-fit runs' terms as lines in
 out), each with its error against B's measured total; --steer-price prices pieces of ms per output token at a run in
 total tok/s/GPU both ways. --json carries "steer".
 
+--feedback-families adds a donor-only alternative to --feedback. One start anchors each family. First turns use
+relative trace times, continuations use trace pauses and all pending timers advance together after family idle.
+Only donor successes on roots and direct children are available. This tests timing and selection on that list, without generating new work,
+recycling lanes or enforcing joins. Windows integrate successful request intervals by sending quarter and drain.
+
 --window [LABEL=]START,END (UTC, ISO 8601 with or without a Z, e.g. a probe window line of a point's windows-*.txt;
 repeatable: LABEL= for one input, without it for every input that has none of its own) keeps an input's profiling
 requests that END inside [START, END] (WINDOW_RULE), so an hour's first 2,400 s of profile reads as a probe-length
@@ -94,7 +99,7 @@ SESSION_RULE = ("busy sessions = (sum of request times + sum of in-session gaps 
 BUCKETS = [(2, 100), (100, 300), (300, 1000), (1000, 3000), (3000, 10**9)]
 
 
-def load(path, *, warm=None):
+def load(path, *, warm=None, families=False):
     """The profiling, not-cancelled records of an AIPerf profile_export.jsonl (the explainer's load()), less the
     failed ones: a record with an error and no request_latency (an HTTP error from the server) has no times."""
     rows = []
@@ -117,6 +122,11 @@ def load(path, *, warm=None):
                          isl=g("input_sequence_length"), itl=g("inter_token_latency")))
         if warm is not None:
             rows[-1].update(source=source, root=m["root_correlation_id"], conversation=m["conversation_id"])
+            if families:
+                root = m["root_correlation_id"]
+                child = m["x_correlation_id"] != root
+                if m["agent_depth"] != int(child) or (child and m["parent_correlation_id"] != root):
+                    raise ValueError("family windows need roots and direct children only")
     return rows
 
 
@@ -783,6 +793,82 @@ def stream_forecast(rows, turns, stop, gpus, grace_s, idle_s):
                 predicted=_feedback_summary(predicted, stop, gpus))
 
 
+def family_forecast(rows, turns, stop, grace_s, idle_s):
+    """Schedule a donor's observed stream prefixes on one clock per root, retaining measured service intervals."""
+    import heapq
+
+    deadline = stop + round(grace_s * 1e9)
+    idle = round(idle_s * 1e9)
+    completed = []
+    cancelled = 0
+    for family in _by(rows, "root").values():
+        streams = list(_by(family, "sess").values())
+        for stream in streams:
+            stream.sort(key=lambda r: r["turn"])
+        origin = min(turns[stream[0]["source"]][0] for stream in streams)
+        anchor = last_end = min(r["start"] for r in family)
+        timers = [(anchor + round((turns[stream[0]["source"]][0] - origin) * 1e9), i, 0)
+                  for i, stream in enumerate(streams)]
+        heapq.heapify(timers)
+        shift = 0
+        while timers:
+            due, i, j = heapq.heappop(timers)
+            # The union of already scheduled intervals ends at last_end. Only a gap after that can jump.
+            shift += max(0, due - shift - last_end - idle)
+            start = due - shift
+            if start >= stop:
+                break
+            stream = streams[i]
+            r = stream[j]
+            end = start + (r["end"] - r["start"])
+            last_end = max(last_end, end)
+            if end > deadline:
+                cancelled += 1
+                continue
+            completed.append(dict(r, start=start, end=end))
+            if j + 1 < len(stream):
+                t, api, _ = turns[r["source"]]
+                delay = max(0, turns[stream[j + 1]["source"]][0] - t - api)
+                heapq.heappush(timers, (end + shift + round(delay * 1e9), i, j + 1))
+    return dict(completed=completed, cancelled=cancelled, unsent=len(rows) - len(completed) - cancelled)
+
+
+def family_windows(rows, warm, start, stop, grace_s):
+    """Integrate successful requests, active roots and roots with overlapping children over each phase slice."""
+    edges = [start + (stop - start) * i // 4 for i in range(5)] + [stop + round(grace_s * 1e9)]
+    windows = []
+    for lo, hi in zip(edges, edges[1:]):
+        events = defaultdict(list)
+        starts = warm_starts = children = ends = tokens = 0
+        for r in rows:
+            if lo <= r["start"] < hi:
+                starts += 1
+                warm_starts += r["root"] in warm
+                children += r["sess"] != r["root"]
+            if lo < r["end"] <= hi:
+                ends += 1
+                tokens += int(r["isl"] + r["osl"])
+            a, b = max(lo, r["start"]), min(hi, r["end"])
+            if a < b:
+                child = int(r["sess"] != r["root"])
+                events[r["root"]].extend(((a, 1, child), (b, -1, -child)))
+        requests = families = siblings = 0
+        for family in events.values():
+            active = kids = 0
+            prev = lo
+            for t, delta, child_delta in sorted(family):
+                requests += (t - prev) * active
+                families += (t - prev) * (active > 0)
+                siblings += (t - prev) * (kids >= 2)
+                active += delta
+                kids += child_delta
+                prev = t
+        windows.append(dict(duration_s=(hi - lo) / 1e9, starts=starts, warm_starts=warm_starts,
+                            child_starts=children, ends=ends, tokens=tokens, requests_s=requests / 1e9,
+                            families_s=families / 1e9, siblings_s=siblings / 1e9))
+    return windows
+
+
 def tree_idle_check(rows, turns, idle_s):
     """How much later could the first tree-idle jump be, given other observed successes before this credit?"""
     trees = _by(rows, "root")
@@ -898,7 +984,7 @@ def warm_tree_check(a, b):
                 example=example)
 
 
-def feedback(points, corpus, grace_s, idle_s):
+def feedback(points, corpus, grace_s, idle_s, *, families=False):
     """Compare two complete Weka points, separating donor-only forecasts from post-hoc checks."""
     import re
     from pathlib import Path
@@ -920,6 +1006,16 @@ def feedback(points, corpus, grace_s, idle_s):
                             measured=_feedback_summary(rows, stop, gpus),
                             through_stop=_feedback_summary([r for r in rows if r["end"] <= stop], stop, gpus),
                             forecast=stream_forecast(rows, turns, stop, gpus, grace_s, idle_s)))
+        if families:
+            forecast = family_forecast(rows, turns, stop, grace_s, idle_s)
+            selected = forecast.pop("completed")
+            results[-1]["families"] = dict(
+                **forecast, roots=len(_by(rows, "root")), warm_roots=len(warm),
+                warm_rows=sum(map(len, warm.values())),
+                warm_unmatched=sum(key not in turns for keys in warm.values() for key in keys),
+                measured_windows=family_windows(rows, warm, start, stop, grace_s),
+                predicted_windows=family_windows(selected, warm, start, stop, grace_s),
+                predicted=_feedback_summary(selected, stop, gpus))
     for i, result in enumerate(results):
         result["to"] = results[1 - i]["label"]
         result["tree_idle"] = tree_idle_check(hours[i][1], turns, idle_s)
@@ -927,6 +1023,10 @@ def feedback(points, corpus, grace_s, idle_s):
         other = results[1 - i]["measured"]
         result["error"] = {key: result["forecast"]["predicted"][key] - other[key]
                            for key in ("n", "span_s", "total_tput_per_gpu", "intvty_p90")}
+        if families:
+            f = result["families"]
+            f["error"] = {key: f["predicted"][key] - other[key]
+                          for key in ("n", "inputs", "outputs", "late", "span_s", "total_tput_per_gpu", "intvty_p90")}
         donor = result["measured"]
         # Replace the numerator first at donor span, then the span at target tokens.
         scale = donor["span_s"] * points[i][0]["num_gpus"]
@@ -967,9 +1067,13 @@ def main(argv=None):
                          "each piece MS (repeatable)")
     ap.add_argument("--feedback", metavar="WEKA_JSONL",
                     help="two full kept points: donor-only stream forecasts and post-hoc selection bounds")
+    ap.add_argument("--feedback-families", action="store_true",
+                    help="also test one anchor and idle clock per family, with quarter and drain statistics")
     ap.add_argument("--feedback-grace", type=float, default=30, help="seconds to drain after sending")
-    ap.add_argument("--feedback-idle", type=float, default=300, help="assumed idle limit per stream in seconds")
+    ap.add_argument("--feedback-idle", type=float, default=300, help="idle limit per stream or family in seconds")
     a = ap.parse_args(argv)
+    if a.feedback_families and not a.feedback:
+        ap.error("--feedback-families needs --feedback")
     if a.feedback and (len(a.inputs) != 2 or a.window or a.feedback_grace < 0 or a.feedback_idle < 0):
         ap.error("--feedback needs two full points, no --window and nonnegative grace and idle limits")
     points = []
@@ -994,7 +1098,7 @@ def main(argv=None):
         if os.path.isdir(path):
             path, agg = point_files(path)
         warm = defaultdict(list) if a.feedback else None
-        rows = load(path, warm=warm)
+        rows = load(path, warm=warm, families=a.feedback_families)
         win = windows.get(label) or windows.get(None)
         if win:
             n_all = len(rows)
@@ -1028,7 +1132,8 @@ def main(argv=None):
         recs.append(rec)
         if a.feedback:
             points.append((rec, warm, rows))
-    checks = feedback(points, a.feedback, a.feedback_grace, a.feedback_idle) if a.feedback else None
+    checks = feedback(points, a.feedback, a.feedback_grace, a.feedback_idle,
+                      families=a.feedback_families) if a.feedback else None
     if checks and not quiet:
         print(json.dumps(checks, indent=1))
     pairs = [tuple(p.split(",", 1)) for p in a.pair]
