@@ -14,37 +14,15 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-# A complete eight-rank dispatch per vector, in DP rank order. Each request verifies six positions.
-DECODE = (
-    (62, 71, 49, 70, 26, 54, 42, 64),
-    (69, 68, 55, 69, 35, 48, 72, 67),
-    (64, 68, 51, 64, 34, 49, 73, 58),
-    (65, 69, 52, 74, 38, 60, 41, 68),
-    (67, 70, 52, 75, 39, 62, 43, 69),
-    (76, 74, 55, 75, 57, 57, 28, 62),
-    (67, 70, 52, 77, 39, 62, 43, 69),
-    (71, 71, 53, 78, 39, 59, 38, 63),
-    (69, 70, 52, 79, 39, 63, 45, 71),
-    (69, 70, 53, 80, 39, 65, 46, 72),
-    (75, 71, 51, 81, 50, 59, 33, 67),
-    (74, 72, 53, 82, 39, 60, 40, 65),
-    (74, 72, 53, 83, 40, 60, 40, 65),
-    (75, 72, 53, 84, 41, 60, 40, 67),
-)
 ARMS = {"decode": ("off", "routed", "shared", "joint"),
         "prompt": ("unchanged", "prologue", "shared", "joint")}
 PHASES = ("check", "timed", "diagnostic")
-INPUTS = dict(checkpoint="deepseek-ai/DeepSeek-V4.1-Flash-1017@1bae0e1088993b9b82de08f59de5be5a34e42170",
-              index="74b0686a3d2891980d5e303251b075a3bccae2c2ff650747db2620a649b98fa8",
-              config="8be45ce0476004a3f529fd896115a4a2e800a129ad2d3ec05b16050f52e21879",
-              placement="175aaddaae9d4273ef2a1f81e9a19f84aef881c36968af6199b3517af18c0162",
-              counts="698f2debaae64389bcb6cfcb65e2bcb68ed7fd1421bd049e466f63441060615f")
 FIELDS = ("input", "slots", "sends", "incoming", "intermediate", "wire", "routed", "codec", "down",
           "add", "post", "next")
 OUTPUTS = {"decode": ("routed", "add", "post", "next"), "prompt": ("add", "post", "next")}
-FIXED = dict(policy="local", capacity=32768, ranks=8, seed=0, warmup=10, iters=50,
-             reps={"decode": 4, "prompt": 3}, calls={"decode": 1, "prompt": 4},
-             switches={"TOKENSPEED_PETIT_SHARE_INPUT": "0"}, inputs=INPUTS)
+_FIXED = dict(policy="local", capacity=32768, ranks=8, seed=0, warmup=10, iters=50,
+              reps={"decode": 4, "prompt": 3}, calls={"decode": 1, "prompt": 4},
+              switches={"TOKENSPEED_PETIT_SHARE_INPUT": "0"})
 
 
 RESIDUAL = "EXPERIMENT residual"
@@ -53,8 +31,7 @@ PAIR = ("off", "reader")
 STOPS = (0, 13, 19, 20, 39)
 PROJECTION_FIELDS = ("mixes", "quantized", "qkv")
 RESIDUAL_FIELDS = FIELDS + PROJECTION_FIELDS
-RESIDUAL_SETTINGS = dict(FIXED, stops=list(STOPS), arms=list(PAIR), ends=["boundary", "next"],
-                         delay_rank=3, delay_ms=50)
+_RESIDUAL = dict(stops=list(STOPS), arms=list(PAIR), ends=["boundary", "next"], delay_rank=3, delay_ms=50)
 
 
 def require(ok, message):
@@ -62,10 +39,76 @@ def require(ok, message):
         raise ValueError(f"EXPERIMENT {message}")
 
 
+def experiment_inputs():
+    """Read the caller's JSON and check the fixed EP8 case layout before using any recorded values."""
+    def unique(pairs):
+        obj = dict(pairs)
+        require(len(obj) == len(pairs), "duplicate PETIT_EXPERIMENT_INPUTS key")
+        return obj
+
+    def vector(row):
+        return isinstance(row, list) and len(row) == 8 and all(type(n) is int and 0 < n <= 32768 for n in row)
+
+    def digest(value):
+        return isinstance(value, str) and re.fullmatch("[0-9a-f]{64}", value)
+
+    path = os.environ.get("PETIT_EXPERIMENT_INPUTS")
+    require(path, "set PETIT_EXPERIMENT_INPUTS to the experiment JSON file")
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique)
+    except (OSError, ValueError) as error:
+        raise ValueError(f"EXPERIMENT cannot read PETIT_EXPERIMENT_INPUTS: {error}") from error
+    require(isinstance(data, dict) and set(data) == {"COMMON_MIX", "COMMON_PLANS", "COMMON_COUNTS", "DECODE", "INPUTS"},
+            "wrong PETIT_EXPERIMENT_INPUTS fields")
+    mix = data["COMMON_MIX"]
+    require(isinstance(mix, dict) and list(mix) == [f"mix{i}" for i in range(4, 9)], "wrong COMMON_MIX order")
+    for i, (name, entry) in enumerate(mix.items(), 4):
+        require(isinstance(entry, list) and len(entry) == 4 and isinstance(entry[0], str)
+                and re.fullmatch(r"(?:[01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\.[0-9]{6}", entry[0])
+                and all(vector(row) for row in entry[1:]), f"bad COMMON_MIX {name}")
+        stamp, full, new, running = entry
+        require(sum(eligible_rows("prompt", n) for n in full) == i and len(set(full)) > 1
+                and all(p + 6 * d <= n for n, p, d in zip(full, new, running)), f"wrong {name} ranks")
+        mix[name] = (stamp, full, new, running)
+    edge = mix["mix7"][1]
+    require(edge[3] < 26934 and all(n > 26934 for r, n in enumerate(edge) if r != 3), "wrong mix7 edge rank")
+    plans = data["COMMON_PLANS"]
+    require(isinstance(plans, dict) and list(plans) == ["placed", "replanned"]
+            and all(digest(v) for v in plans.values()) and plans["placed"] != plans["replanned"], "bad COMMON_PLANS")
+    require(digest(data["COMMON_COUNTS"]), "bad COMMON_COUNTS")
+    decode = data["DECODE"]
+    require(isinstance(decode, list) and len(decode) == 14
+            and all(vector(row) and min(row) < max(row) == width for width, row in enumerate(decode, 71)),
+            "wrong DECODE ranks or bucket order")
+    data["DECODE"] = tuple(map(tuple, decode))
+    inputs = data["INPUTS"]
+    keys = ("index", "config", "placement", "counts")
+    require(isinstance(inputs, dict) and set(inputs) == {"checkpoint", *keys}
+            and isinstance(inputs["checkpoint"], str)
+            and re.fullmatch(r"[^/@\s]+/[^/@\s]+@[0-9a-f]{40}", inputs["checkpoint"])
+            and all(digest(inputs[k]) for k in keys), "bad INPUTS")
+    return data
+
+
+def experiment_settings(residual):
+    fixed = dict(_FIXED, inputs=experiment_inputs()["INPUTS"])
+    return dict(fixed, **_RESIDUAL) if residual else fixed
+
+
+def __getattr__(name):
+    # Existing fixture writers import these attributes. Ordinary imports need no experiment file.
+    if name in ("FIXED", "RESIDUAL_SETTINGS"):
+        return experiment_settings(name == "RESIDUAL_SETTINGS")
+    if name in ("DECODE", "INPUTS"):
+        return experiment_inputs()[name]
+    raise AttributeError(name)
+
+
 def cases(pl, kind, *, residual=False):
+    inputs = experiment_inputs()
     for moved in (False, True):
         if kind == "decode":
-            for requests in DECODE:
+            for requests in inputs["DECODE"]:
                 live = [6 * b for b in requests]
                 n = max(live)
                 if residual or not moved or n == 468:
@@ -93,13 +136,13 @@ def rotation(phase, reps, index, arms, ends):
 
 def comparison_axes(kind, residual):
     if residual:
-        return PAIR, RESIDUAL_SETTINGS["ends"]
+        return PAIR, _RESIDUAL["ends"]
     return ARMS[kind], ("post", "next")
 
 
 def schedule(kind, phase, index, *, residual=False):
     arms, ends = comparison_axes(kind, residual)
-    yield from rotation(phase, FIXED["reps"][kind], index, arms, ends)
+    yield from rotation(phase, _FIXED["reps"][kind], index, arms, ends)
 
 
 def eligible_rows(kind, n):
@@ -152,6 +195,7 @@ def residual_launch(kind, arm, case, rank):
 
 
 def counts(pl, paths):
+    inputs = experiment_inputs()["INPUTS"]
     import torch
     if len(paths) == 1 and paths[0].endswith(".json"):
         export = json.loads(Path(paths[0]).read_text())
@@ -161,17 +205,18 @@ def counts(pl, paths):
     else:
         data = torch.stack([torch.stack([pl.load_counts([str(f)], kind) for kind in ("decode", "prefill")])
                             for f in pl.count_files(paths)])
-    require(data.shape == (8, 2, 40, 384) and pl.output_digest([data]) == INPUTS["counts"],
+    require(data.shape == (8, 2, 40, 384) and pl.output_digest([data]) == inputs["counts"],
             "need complete per-layer decode and prefill counts in DP0–7 order")
     return data
 
 
 class Checkpoint:
     def __init__(self, pl, root, plan):
+        inputs = experiment_inputs()["INPUTS"]
         self.root = Path(root)
         index = self.root / "model.safetensors.index.json"
         for key, path in (("index", index), ("config", self.root / "config.json"), ("placement", plan)):
-            require(pl.dist_timing.file_sha256(path) == INPUTS[key], f"wrong {key}")
+            require(pl.dist_timing.file_sha256(path) == inputs[key], f"wrong {key}")
         self.files = json.loads(index.read_text())["weight_map"]
         self.config = json.loads((self.root / "config.json").read_text())["text_config"]
         self.plan = plan
@@ -772,8 +817,8 @@ def capture(run, launch, end, markers=None, *, wire=None):
     if run.residual:
         torch.cuda.synchronize()
         dist.barrier()
-        if run.rank == RESIDUAL_SETTINGS["delay_rank"]:
-            time.sleep(RESIDUAL_SETTINGS["delay_ms"] / 1000)
+        if run.rank == _RESIDUAL["delay_rank"]:
+            time.sleep(_RESIDUAL["delay_ms"] / 1000)
     graph.replay()
     run.progress.check(launch, run.layers, 1)
     if wire is not None:
@@ -815,7 +860,7 @@ def check_call(run, launch, outputs, repeats, want):
 def residual_outputs(reference, *, decode):
     import torch
     want = {}
-    for end in RESIDUAL_SETTINGS["ends"]:
+    for end in _RESIDUAL["ends"]:
         keys = ("routed", "down") if decode else ()
         keys += ("post", "next", "mixes", "quantized") + (("qkv",) if end == "next" else ())
         want[end] = [t for s in reference.values() for key in keys for t in s[key]]
@@ -898,7 +943,7 @@ def measure(run, graphs, arm, end):
     import torch.distributed as dist
     with arm_scope(run, arm) as launch:
         target = "next" if end == "diagnostic" else end
-        calls = FIXED["calls"][run.kind]
+        calls = _FIXED["calls"][run.kind]
         want = run.want[target] * calls
         if run.kind == "decode":
             graph, outputs = graphs[arm, target]
@@ -908,17 +953,17 @@ def measure(run, graphs, arm, end):
                 nonlocal outputs
                 outputs = [v for _ in range(calls) for v in chain(run, target)]
 
-        for _ in range(FIXED["warmup"]):
+        for _ in range(_FIXED["warmup"]):
             invoke()
-        check_call(run, launch, outputs, FIXED["warmup"] * calls, want)
+        check_call(run, launch, outputs, _FIXED["warmup"] * calls, want)
         start = time.time_ns()
         if end == "diagnostic":
             sample = diagnose(run, launch)
         else:
-            sample = run.pl.dist_timing.time_calls(invoke, FIXED["iters"], barrier=dist.barrier)
+            sample = run.pl.dist_timing.time_calls(invoke, _FIXED["iters"], barrier=dist.barrier)
         stop = time.time_ns()
         if end != "diagnostic":
-            check_call(run, launch, outputs, FIXED["iters"] * calls, want)
+            check_call(run, launch, outputs, _FIXED["iters"] * calls, want)
             sample = [v / calls for v in sample]
         return dict(start_utc_ns=start, end_utc_ns=stop, exact=True, progress=True,
                     per_rank=run.pl.common_gather(sample))
@@ -984,12 +1029,12 @@ def device_run(pl, args):
     require(all(Path(inspect.getfile(m)).resolve().is_relative_to(root) for m in providers),
             "wrong TokenSpeed provider")
     require(module.kFusedPromptForced is None and module.kCommonPrompt is False
-            and pl.petit_switches() == FIXED["switches"] and pl.shared_expert_preshuffle_mode() != "all",
+            and pl.petit_switches() == _FIXED["switches"] and pl.shared_expert_preshuffle_mode() != "all",
             "require local defaults and canonical shared weights")
     ckpt = Checkpoint(pl, args.checkpoint, args.placement)
     data = counts(pl, args.counts)
     record = dict(experiment=RESIDUAL if residual else "EXPERIMENT joint", phase=args.phase, kind=kind,
-                  settings=RESIDUAL_SETTINGS if residual else FIXED,
+                  settings=experiment_settings(residual),
                   toolkit=pl.dist_timing.git_head(pl.HERE), tokenspeed=pl.dist_timing.git_head(root),
                   test=info["sha256"], runtime=pl.dist_timing.runtime_versions(), results=[])
     check = args.residual_check or args.joint_check
@@ -1028,9 +1073,9 @@ def device_run(pl, args):
 
 
 def header(record, phase, baseline):
-    settings = RESIDUAL_SETTINGS if record["experiment"] == RESIDUAL else FIXED
+    wanted = experiment_settings(record["experiment"] == RESIDUAL)
     require(record["experiment"] in (RESIDUAL, "EXPERIMENT joint") and record["phase"] == phase and record["kind"] in ARMS
-            and record["settings"] == settings and re.fullmatch("[0-9a-f]{64}", record["test"]), "wrong header")
+            and record["settings"] == wanted and re.fullmatch("[0-9a-f]{64}", record["test"]), "wrong header")
     require((phase == "check") == (baseline is None), "missing or unexpected precheck")
     for key in ("tokenspeed", "toolkit"):
         require(record[key]["dirty_paths"] == 0 and re.fullmatch("[0-9a-f]{40}", record[key]["commit"]),
@@ -1121,12 +1166,13 @@ def validate(pl, record, phase, baseline=None):
                 if phase == "diagnostic":
                     check_marks(sample, checks[rank]["arms"][block["arm"]]["capture"], case["layers"])
                 else:
-                    require(isinstance(sample, list) and pl.valid_times(sample, FIXED["iters"]), "bad unmarked timing")
+                    require(isinstance(sample, list) and pl.valid_times(sample, _FIXED["iters"]), "bad unmarked timing")
 
 
 def read(pl, paths, *, residual=False):
     import statistics
     require(1 <= len(paths) <= 3, "expected CHECK [TIMED [DIAGNOSTIC]]")
+    experiment_inputs()
     records = []
     for phase, path in zip(PHASES, paths):
         record = json.loads(Path(path).read_text())
@@ -1188,6 +1234,7 @@ def main(pl, argv):
                          separators=(",", ":")))
     else:
         args = parse(argv)
-        require(pl.petit_switches() == FIXED["switches"], "wrong Petit switches")
+        experiment_inputs()
+        require(pl.petit_switches() == _FIXED["switches"], "wrong Petit switches")
         device_run(pl, args)
     return 0

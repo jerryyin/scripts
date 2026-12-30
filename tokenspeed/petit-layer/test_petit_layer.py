@@ -2518,6 +2518,117 @@ def test_switch_to_refuses_a_tree_without_the_mover_or_the_slot_accessor(tmp_pat
             petit_layer.parse_args(bad)
 
 
+def sample_inputs():
+    mix = {}
+    for i in range(4, 9):
+        full = [32768] * i + [16000] * (8 - i)
+        if i == 7:
+            full[3], full[7] = full[7], full[3]
+        if i == 8:
+            full[7] = 30000
+        mix[f"mix{i}"] = ["00:00:00.000000", full, list(range(8, 16)), [60] * 8]
+    return dict(COMMON_MIX=mix, COMMON_PLANS=dict(placed="a" * 64, replanned="b" * 64),
+                COMMON_COUNTS="c" * 64, DECODE=[[n] + [60] * 7 for n in range(71, 85)],
+                INPUTS=dict(checkpoint="test/model@" + "1" * 40, index="2" * 64, config="3" * 64,
+                            placement="4" * 64, counts="5" * 64))
+
+
+@pytest.fixture
+def experiment_inputs(tmp_path, monkeypatch):
+    if "PETIT_EXPERIMENT_INPUTS" not in os.environ:
+        path = tmp_path / "inputs.json"
+        path.write_text(json.dumps(sample_inputs()))
+        monkeypatch.setenv("PETIT_EXPERIMENT_INPUTS", str(path))
+    return json.loads(Path(os.environ["PETIT_EXPERIMENT_INPUTS"]).read_text())
+
+
+def test_experiment_inputs_required_only_for_experiments(monkeypatch, tmp_path, capsys):
+    import petit_joint as j
+    monkeypatch.delenv("PETIT_EXPERIMENT_INPUTS", raising=False)
+    for path in (None, tmp_path / "absent", tmp_path / "bad"):
+        if path:
+            monkeypatch.setenv("PETIT_EXPERIMENT_INPUTS", str(path))
+            if path.name == "bad":
+                path.write_text("not JSON")
+        args = petit_layer.parse_args(["--ts-src", "/ts", "--out", "o", "--profile", "x", "--tokens", "1"])
+        assert args.mode == "both" and args.reps == 3
+        with pytest.raises(SystemExit, match="PETIT_EXPERIMENT_INPUTS"):
+            petit_layer.main(["--read-common", "missing.json"])
+        with pytest.raises(SystemExit):
+            common_args(monkeypatch)
+        assert "PETIT_EXPERIMENT_INPUTS" in capsys.readouterr().err
+        for call in (lambda: next(petit_layer.common_vectors()), lambda: j.FIXED, lambda: j.RESIDUAL_SETTINGS,
+                     lambda: petit_layer.main(["--joint-export", "missing.json"])):
+            with pytest.raises(ValueError, match="PETIT_EXPERIMENT_INPUTS"):
+                call()
+        for flag in ("--joint", "--residual"):
+            with pytest.raises(ValueError, match="PETIT_EXPERIMENT_INPUTS"):
+                petit_layer.main(["--read-" + flag[2:], "missing.json"])
+            with pytest.raises(ValueError, match="PETIT_EXPERIMENT_INPUTS"):
+                petit_layer.main([flag, "decode", "--phase", "check", "--ts-src", "/ts", "--tokens", "32768",
+                                  "--count-layer", "9", "--counts", "missing.json", "--placement", "plan.pt",
+                                  "--checkpoint", "model", "--out", "o"])
+
+
+def test_experiment_input_layout(monkeypatch, tmp_path):
+    import petit_joint as j
+    path = tmp_path / "inputs.json"
+    monkeypatch.setenv("PETIT_EXPERIMENT_INPUTS", str(path))
+    path.write_text('{"DECODE": [], "DECODE": []}')
+    with pytest.raises(ValueError, match="duplicate"):
+        j.experiment_inputs()
+    for change in (
+        lambda d: d.pop("COMMON_PLANS"),
+        lambda d: d.update(stops=[]),
+        lambda d: d["COMMON_MIX"].update(mix4=[]),
+        lambda d: d["COMMON_MIX"]["mix4"][2].pop(),
+        lambda d: d["COMMON_MIX"]["mix5"][1].__setitem__(1, 32769),
+        lambda d: d["COMMON_MIX"]["mix7"][1].reverse(),
+        lambda d: d["COMMON_MIX"]["mix8"].__setitem__(0, "missing"),
+        lambda d: d.update(COMMON_MIX=dict(reversed(d["COMMON_MIX"].items()))),
+        lambda d: d.update(COMMON_PLANS=dict(reversed(d["COMMON_PLANS"].items()))),
+        lambda d: d["COMMON_PLANS"].update(placed="x" * 64),
+        lambda d: d.update(COMMON_COUNTS="1" * 63),
+        lambda d: d["DECODE"].pop(),
+        lambda d: d["DECODE"].reverse(),
+        lambda d: d["DECODE"][0].__setitem__(1, True),
+        lambda d: d["DECODE"][0].__setitem__(1, 60.0),
+        lambda d: d["INPUTS"].update(checkpoint="test/model@main"),
+        lambda d: d["INPUTS"].update(counts=None),
+        lambda d: d["INPUTS"].pop("index"),
+    ):
+        data = sample_inputs()
+        change(data)
+        path.write_text(json.dumps(data))
+        with pytest.raises(ValueError, match="EXPERIMENT"):
+            j.experiment_inputs()
+
+
+def test_experiment_input_replay(experiment_inputs):
+    import petit_joint as j
+    assert j.FIXED["inputs"] == j.RESIDUAL_SETTINGS["inputs"] == j.INPUTS == experiment_inputs["INPUTS"]
+    assert petit_layer.COMMON_PLANS == experiment_inputs["COMMON_PLANS"]
+    assert petit_layer.COMMON_COUNTS == experiment_inputs["COMMON_COUNTS"]
+    assert j.DECODE == tuple(map(tuple, experiment_inputs["DECODE"]))
+    assert petit_layer.COMMON_MIX == {k: tuple(v) for k, v in experiment_inputs["COMMON_MIX"].items()}
+
+
+def test_experiment_reader_binds_supplied_digests(experiment_inputs, monkeypatch, tmp_path):
+    import petit_joint as j
+    common = common_record(monkeypatch, "check")
+    joint = joint_records(monkeypatch)[0]
+    # Keep the digests well formed while changing the expected identities.
+    experiment_inputs["COMMON_PLANS"]["placed"] = "0" * 64
+    experiment_inputs["INPUTS"]["placement"] = "0" * 64
+    path = tmp_path / "changed.json"
+    path.write_text(json.dumps(experiment_inputs))
+    monkeypatch.setenv("PETIT_EXPERIMENT_INPUTS", str(path))
+    with pytest.raises(ValueError, match="inputs"):
+        petit_layer.check_common_header(common, "check", None)
+    with pytest.raises(ValueError, match="header"):
+        j.header(joint, "check", None)
+
+
 def common_args(monkeypatch, *extra):
     for key in petit_layer.petit_switches():
         monkeypatch.delenv(key)
@@ -2525,7 +2636,7 @@ def common_args(monkeypatch, *extra):
     return ready_args("eager", "32768", "--common-prompt", "--unmarked-only", "--iters", "3", *extra)
 
 
-def test_common_prompt_modes(monkeypatch):
+def test_common_prompt_modes(experiment_inputs, monkeypatch):
     for flags, phase in (([], "timed"), (["--check-only"], "check"), (["--diagnostic"], "diagnostic")):
         args = common_args(monkeypatch, *flags)
         assert petit_layer.common_settings(vars(args), petit_layer.petit_switches()) == phase
@@ -2543,17 +2654,18 @@ def test_common_prompt_modes(monkeypatch):
         ready_args("eager", "32768", "--diagnostic")
 
 
-def test_common_prompt_shapes_and_roles():
+def test_common_prompt_shapes_and_roles(experiment_inputs):
     vectors = {k: (rows, counts) for k, rows, counts in petit_layer.common_vectors()}
     assert len(vectors) == 24
     for eligible in range(4, 9):
         rows, counts = vectors[f"mix{eligible}"]
         assert rows == counts and len(set(rows)) > 1
         assert sum(x >= 26934 for x in rows) == eligible
-    assert vectors["mix4-short"][0] == [1810, 1060, 1498, 1552, 1566, 1248, 1632, 2194]
     for name in ("mix4", "mix8"):
         rows, counts = vectors[name + "-short"]
-        assert max(rows) < 4096 and counts == vectors[name][0]
+        _, full, new, running = experiment_inputs["COMMON_MIX"][name]
+        assert rows == [128 * p + 6 * d for p, d in zip(new, running)]
+        assert max(rows) < 4096 and counts == vectors[name][0] == full
         for n in rows:
             launch = petit_layer.expected_common_launch("common", n, counts)
             assert launch["capable"] and not launch["i8"] and not launch["fused"]
@@ -2570,7 +2682,7 @@ def test_common_prompt_shapes_and_roles():
     assert [order[i][1] for i in (0, 3, 6, 9)] == ["add", "consumer", "consumer", "add"]
 
 
-def test_common_prompt_closure(petit_cpu, monkeypatch):
+def test_common_prompt_closure(experiment_inputs, petit_cpu, monkeypatch):
     import torch
     tree = Path(os.environ["TS_SRC"])
     source = petit_layer.extract_closures((tree / petit_layer.TEST_REL).read_text())
@@ -2584,13 +2696,14 @@ def test_common_prompt_closure(petit_cpu, monkeypatch):
     x = torch.zeros((rows[0], 2))
     _, run = mod._closures(x, None, None, None, 0, 8, "cpu", len(x), counts, None, None)
     kwargs = run()
-    assert kwargs["min_num_tokens_per_gpu"] == 29086
-    assert kwargs["max_num_tokens_per_gpu"] == 32768
+    _, full, new, running = experiment_inputs["COMMON_MIX"]["mix8"]
+    assert kwargs["min_num_tokens_per_gpu"] == min(full)
+    assert kwargs["max_num_tokens_per_gpu"] == max(full)
     assert kwargs["num_tokens_global"] == sum(counts)
-    assert len(x) == 2126
+    assert len(x) == 128 * new[0] + 6 * running[0]
 
 
-def test_common_prompt_real_launches(petit_cpu, monkeypatch):
+def test_common_prompt_real_launches(experiment_inputs, petit_cpu, monkeypatch):
     import runpy
     from dataclasses import replace
     mod, _, config = petit_cpu
@@ -2683,7 +2796,7 @@ def common_record(monkeypatch, phase):
     return record
 
 
-def test_common_prompt_reader(monkeypatch, tmp_path, capsys):
+def test_common_prompt_reader(experiment_inputs, monkeypatch, tmp_path, capsys):
     paths = write_records(tmp_path, (common_record(monkeypatch, phase) for phase in ("check", "timed", "diagnostic")))
     assert petit_layer.main(["--read-common", *paths]) == 0
     lines = capsys.readouterr().out.splitlines()
@@ -2696,7 +2809,7 @@ def test_common_prompt_reader(monkeypatch, tmp_path, capsys):
         petit_layer.main(["--read-common", paths[0], paths[2]])
 
 
-def test_common_prompt_reader_rejects_drift(monkeypatch):
+def test_common_prompt_reader_rejects_drift(experiment_inputs, monkeypatch):
     check = common_record(monkeypatch, "check")
     timed = common_record(monkeypatch, "timed")
     row = timed["results"][0]
@@ -2733,7 +2846,7 @@ def test_common_prompt_reader_rejects_drift(monkeypatch):
         petit_layer.check_common_record(marked, "diagnostic", check)
 
 
-def test_common_prompt_input_refusals(monkeypatch, tmp_path):
+def test_common_prompt_input_refusals(experiment_inputs, monkeypatch, tmp_path):
     import torch
     args = common_args(monkeypatch)
     path = tmp_path / "wrong.expert-load.pt"
@@ -2763,11 +2876,12 @@ def test_common_prompt_diagnostic_fork():
     assert marks == ["router", "down", "routed", "join"]
 
 
-def test_joint_matrix():
+def test_joint_matrix(experiment_inputs):
     import petit_joint as j
     decode = list(j.cases(petit_layer, "decode"))
     assert [v["rows"][0] for v in decode] == [*range(426, 505, 6), 468]
-    assert decode[7]["live"] == [426, 426, 318, 468, 234, 354, 228, 378]
+    assert [v["live"] for v in decode[:-1]] == [[6 * n for n in row] for row in experiment_inputs["DECODE"]]
+    assert decode[-1]["live"] == decode[7]["live"]
     assert all(v["layers"] == list(range(40)) and v["counts"] == [max(v["live"])] * 8
                and min(v["live"]) < max(v["live"]) and v["rows"] == v["counts"] for v in decode)
     prompt = list(j.cases(petit_layer, "prompt"))
@@ -2809,7 +2923,7 @@ def test_joint_reader_selection_limits():
                 assert j.residual_launch(kind, "reader", case, 0)["readers"] == []
 
 
-def test_joint_real_launches(petit_cpu, monkeypatch):
+def test_joint_real_launches(experiment_inputs, petit_cpu, monkeypatch):
     import runpy
     import petit_joint as j
     from tokenspeed_kernel.ops.moe import joint_decode, joint_prompt
@@ -2954,7 +3068,7 @@ def test_joint_snapshot_signed_zero(monkeypatch):
             j.details(*args)
 
 
-def test_joint_decode_checkpoint_routes(petit_cpu):
+def test_joint_decode_checkpoint_routes(experiment_inputs, petit_cpu):
     import torch
     import petit_joint as j
     if "PETIT_JOINT_COUNTS" not in os.environ:
@@ -3053,7 +3167,7 @@ def joint_records(monkeypatch, *, residual=False):
     return records
 
 
-def test_joint_reader(monkeypatch, tmp_path, capsys):
+def test_joint_reader(experiment_inputs, monkeypatch, tmp_path, capsys):
     import petit_joint as j
     records = joint_records(monkeypatch)
     files = write_records(tmp_path, records)
@@ -3067,7 +3181,7 @@ def test_joint_reader(monkeypatch, tmp_path, capsys):
             j.read(petit_layer, paths)
 
 
-def test_joint_reader_resolution(monkeypatch, tmp_path, capsys):
+def test_joint_reader_resolution(experiment_inputs, monkeypatch, tmp_path, capsys):
     check, timed, _ = joint_records(monkeypatch)
     for block in timed["results"][0]["blocks"]:
         if block["arm"] == "joint":
@@ -3083,7 +3197,7 @@ def test_joint_reader_resolution(monkeypatch, tmp_path, capsys):
     assert nxt["resolved"] is False
 
 
-def test_joint_reader_refuses(monkeypatch):
+def test_joint_reader_refuses(experiment_inputs, monkeypatch):
     import petit_joint as j
     check, timed, diagnostic = joint_records(monkeypatch)
     for change in (
@@ -3118,7 +3232,7 @@ def test_joint_reader_refuses(monkeypatch):
             j.validate(petit_layer, wrong, "check")
 
 
-def test_joint_cli(monkeypatch):
+def test_joint_cli(experiment_inputs, monkeypatch):
     import petit_joint as j
     args = ["--ts-src", "/ts", "--tokens", "32768", "--count-layer", "9", "--counts", "counts.json",
             "--placement", "plan.pt", "--joint", "decode", "--checkpoint", "model", "--out", "o"]
@@ -3137,7 +3251,7 @@ def test_joint_cli(monkeypatch):
         petit_layer.main([*args, "--phase", "check"])
 
 
-def test_joint_placed_routes(petit_cpu):
+def test_joint_placed_routes(experiment_inputs, petit_cpu):
     import torch
     import petit_joint as j
     mod, _, _ = petit_cpu
@@ -3164,7 +3278,7 @@ def test_joint_placed_routes(petit_cpu):
             assert torch.equal(route.ids, row[route.slots.long()])
 
 
-def test_joint_checkpoint(petit_cpu):
+def test_joint_checkpoint(experiment_inputs, petit_cpu):
     import torch
     import petit_joint as j
     if "PETIT_JOINT_CHECKPOINT" not in os.environ:
@@ -3235,7 +3349,7 @@ def test_joint_interval(petit_cpu, monkeypatch, kind, calls, arm, end):
     assert block["per_rank"] == [[1.] * 50] * 8
 
 
-def test_residual_matrix_and_boundaries():
+def test_residual_matrix_and_boundaries(experiment_inputs):
     import petit_joint as j
 
     decode = list(j.cases(petit_layer, "decode", residual=True))
@@ -3276,7 +3390,7 @@ def test_residual_matrix_and_boundaries():
     assert not list(j.schedule("prompt", "check", 0, residual=True))
 
 
-def test_residual_cli_and_reader(monkeypatch, tmp_path, capsys):
+def test_residual_cli_and_reader(experiment_inputs, monkeypatch, tmp_path, capsys):
     import petit_joint as j
 
     for kind in ("prompt", "decode"):
@@ -3319,7 +3433,7 @@ def test_residual_cli_and_reader(monkeypatch, tmp_path, capsys):
         j.validate(petit_layer, diag, "diagnostic", check)
 
 
-def test_residual_checkpoint_next_projection(petit_cpu):
+def test_residual_checkpoint_next_projection(experiment_inputs, petit_cpu):
     import torch
     import petit_joint as j
     from tokenspeed.runtime.models import deepseek_v41 as model
