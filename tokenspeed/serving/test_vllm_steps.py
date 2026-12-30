@@ -144,6 +144,17 @@ def test_joint_support_requires_both_dimensions_and_tracks_rank_pairs():
     assert (cells, left["rows"], right["rows"]) == (2, 12, 16)
     assert (left["ms"], right["ms"]) == (16, 15)
     assert left["reverse"] == (12 + 40) / 3
+    _, (left, right) = batch_log.joint_support([[a, e, c], [b, b, e]], 1, "exact", detail=True)
+    assert (left["overlap"], left["weight"], right["negative"]) == ((12 + 40) / 3, 12, (0, 0, 16))
+    assert left["cell"][:4] == ((4, 3, 8, 8), 1, 4, 12)
+
+
+def test_joint_budget_graph_and_eager(capsys):
+    rows = [batch_log._work_round(0, 10, g, p, 1, 2, 0, 6 * sum(g), 10)
+            for g, p in [((1, 3), (0, 0)), ((4, 5), (0, 0)), ((2, 2), (8, 7))]]
+    batch_log._work_budget("test", rows, [1, 2, 4], 20, 6)
+    assert [r["bucket"] for r in rows[:2]] == [4, 0]
+    assert capsys.readouterr().out == "capacity test 1 4 3 4 2 39 1 0 4 15\n"
 
 
 def test_joint_dispatch_partial_and_untimed_tail():

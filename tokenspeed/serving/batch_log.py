@@ -8777,12 +8777,64 @@ def _work_account(name, rows, start, end, ranks, width, hold_ms, holds):
           _work_dist([r["alt"] for r in isolated]))
 
 
+def _work_buckets(point, engine):
+    log, key = (("server.stderr.log", "decode_graph_batches") if engine == "T" else
+                ("server.stdout.log", "decode_cudagraph_capture_request_sizes"))
+    import itertools
+    with (point / log).open(errors="replace") as fh:
+        findings = startup_findings(itertools.takewhile(lambda l: "vllm-step dp=" not in l, fh),
+                                    "tokenspeed" if engine == "T" else "vllm")
+    sizes = next((f["value"] for f in findings if f["key"] == key), None)
+    if not sizes:
+        raise ValueError(f"{point}: missing decode capture sizes")
+    return sorted(map(int, sizes.split(",")))
+
+
+def _work_budget(name, rows, buckets, budget, width):
+    # Conditional graph shape only: neither log tells whether this dispatch replayed a graph.
+    decode = [r for r in rows if r["kind"] == "D" and not r.get("short")]
+    for r in decode:
+        j = bisect.bisect_left(buckets, r["gm"])
+        r["bucket"] = buckets[j] if j < len(buckets) else 0
+    hit = [r for r in decode if r["bucket"]]
+    mixed = [r for r in rows if r["kind"] == "M" and not r.get("short")]
+    loads = [width * x + y for r in mixed for x, y in zip(r["g"], r["p"])]
+    print("capacity", name, len(hit), sum(r["G"] for r in hit), sum(r["gm"] for r in hit),
+          sum(r["bucket"] for r in hit), len(loads), sum(loads), sum(x == budget for x in loads),
+          sum(x > budget for x in loads), sum(r["G"] for r in mixed), sum(r["P"] for r in mixed))
+
+
+def _support_detail(common, tables, weights, mass, ref_start, results):
+    if not common:
+        return
+    shared = list(map(min, zip(*mass)))
+    per_point = []
+    for t, counts, row in zip(tables, mass, results):
+        means = [sum(r["ms"] * r["G"] for r in t[k]) / n for k, n in zip(common, counts)]
+        per_point.append(means)
+        row["overlap"] = sum(x * w for x, w in zip(means, shared)) / sum(shared)
+        row["weight"] = sum(shared)
+    gaps = [statistics.mean(x[:ref_start]) - statistics.mean(x[ref_start:]) for x in zip(*per_point)]
+    # The cell contributing most to the signed comparison in absolute value.
+    j = max(range(len(common)), key=lambda i: abs(gaps[i]) * weights[i])
+    k = common[j]
+    for t, row, counts, means in zip(tables, results, mass, per_point):
+        row["negative"] = (sum(x < 0 for x in gaps), sum(w for w, x in zip(weights, gaps) if x < 0), sum(weights))
+        row["cell"] = (k, len(t[k]), counts[j], means[j], max(r["ms"] for r in t[k]),
+                       sum(r["live"] * r["G"] for r in t[k]) / counts[j],
+                       min(r["t"] for r in t[k]))
+
+
 def _joint_key(r, mode, scale):
     g, p, m, n = r["G"], r["P"], r["gm"], r["pm"]
     if mode == "exact":
         return g, m, p, n
     if mode == "vector":
         return tuple(sorted(zip(r["g"], r["p"])))
+    if mode == "bucket":
+        return g // 16, r["bucket"]
+    if mode == "request":
+        return g // 32, m // 8, p // 8192, n // 2048, r["chunks"] // 8, sum(x > 0 for x in r["p"])
     if mode == "sum":
         return p if p else g
     if mode == "peak":
@@ -8801,7 +8853,7 @@ def _joint_key(r, mode, scale):
     return base
 
 
-def joint_support(samples, ref_start, mode, scale=1, minimum=1):
+def joint_support(samples, ref_start, mode, scale=1, minimum=1, detail=False):
     """Compare row-weighted durations on cells present in every sample. Reference samples start at ref_start."""
     tables = []
     for sample in samples:
@@ -8824,10 +8876,12 @@ def joint_support(samples, ref_start, mode, scale=1, minimum=1):
                 if field == "ms":
                     row["reverse"] = sum(x * w for x, w in zip(means, weights[1])) / sum(weights[1])
         out.append(row)
+    if detail:
+        _support_detail(common, tables, weights[0], mass, ref_start, out)
     return len(common), out
 
 
-def _work_matches(hours, ref_start, ranks, width):
+def _work_matches(hours, ref_start, ranks, width, detail):
     for kind in "DM":
         samples = [[r for r in rs if r["kind"] == kind and r["ms"] is not None and r["active"] == ranks
                     and not r.get("short")] for rs in hours]
@@ -8835,12 +8889,22 @@ def _work_matches(hours, ref_start, ranks, width):
                  ("joint", 1, 1), ("joint", 2, 1), ("joint", 1, 10), ("ranks", 1, 1), ("split", 1, 1), ("demand", 1, 1)]
         if kind == "M":
             modes.extend([("prompt", 1, 1), ("chunks", 1, 1)])
+        if detail:
+            modes.append(("bucket" if kind == "D" else "request", 1, 1))
         for mode, scale, minimum in modes:
-            cells, results = joint_support(samples, ref_start, mode, scale, minimum)
+            data = [[r for r in sample if r["bucket"]] for sample in samples] if mode == "bucket" else samples
+            cells, results = joint_support(data, ref_start, mode, scale, minimum, detail)
             label = f"{mode}/{scale}/{minimum}"
             print("match", kind, label, cells, *(f"{r['rounds']}:{r['rows']}:{r['prompt']}:{r['seconds']:.2f}"
                                                for r in results))
             if cells:
+                if detail:
+                    print("overlap", kind, label, results[0]["weight"], *(f"{r['overlap']:.4f}" for r in results))
+                    print("negative", kind, label, *results[0]["negative"])
+                    print("outside", kind, label, *(sum(r["G"] for r in rs if r["kind"] == kind) - result["rows"]
+                                                    for rs, result in zip(hours, results)))
+                    print("cell", kind, label, results[0]["cell"][0],
+                          *("%d:%d:%.4f:%.4f:%.1f:%.6f" % r["cell"][1:] for r in results))
                 for k in ("ms", "reverse", "alt"):
                     x = [r[k] for r in results]
                     diff = statistics.mean(x[:ref_start]) - statistics.mean(x[ref_start:])
@@ -8862,8 +8926,11 @@ def joint_work_main(argv):
     ap.add_argument("--verify-rows", type=int, required=True)
     ap.add_argument("--peer-tol-ms", type=float, default=20)
     ap.add_argument("--hold-ms", type=float, required=True, help="threshold for prompt-spacing counts")
+    ap.add_argument("--audit-budget", type=int, metavar="TOKENS",
+                    help="audit per-rank input cap, conditional graph padding and shared-cell weights "
+                         "(needs both engines' logged decode graph sizes)")
     a = ap.parse_args(argv)
-    if min(a.ranks, a.verify_rows, a.peer_tol_ms, a.hold_ms) <= 0:
+    if min(a.ranks, a.verify_rows, a.peer_tol_ms, a.hold_ms) <= 0 or (a.audit_budget is not None and a.audit_budget <= 0):
         ap.error("all numeric options must be positive")
     print("wall: span_s rounds covered_s residual_s first_offset_s last_to_end_s ms/row start_skew_ms max split")
     print("cadence: prompts spacing_ms under_threshold intervening tokens tokens/s size")
@@ -8898,18 +8965,28 @@ def joint_work_main(argv):
                 print("index", label, audit["first"], audit["last"], audit["nearest_wrong_pairs"],
                       audit["nearest_changed_rounds"], len(anchors), max(x["sync_us"] for x in anchors))
                 del steps
+            if a.audit_budget:
+                buckets = _work_buckets(point, engine)
+                print("ladder", label, buckets)
             _work_demand(rows, aiperf_request_records(point / "aiperf/profile_export.jsonl"))
             for window, cutoff in (("send", stop), ("full", end)):
                 selected = [r for r in rows if r["t"] < cutoff]
                 if not selected:
                     ap.error(f"{point}: empty {window} round stream")
                 _work_account(label + "-" + window, selected, start, cutoff, a.ranks, a.verify_rows, a.hold_ms, holds)
+                if a.audit_budget:
+                    _work_budget(label + "-" + window, selected, buckets, a.audit_budget, a.verify_rows)
                 hours[window].append(selected)
     print("match fields: kind, mode/scale/minimum, cells, rounds:rows:prompt:seconds per point in T then V order")
     print("ms, reverse, alt: per point then T mean minus V mean. G/gm/P/pm/live: per point.")
+    if a.audit_budget:
+        print("capacity: D in ladder, sum G, sum peaks/buckets then M ranks, inputs, at/over cap, G, P")
+        print("overlap: sum of minimum G per cell then ms at those weights. outside: excluded G per point")
+        print("negative: cells with T faster, reference rows there, all shared reference rows")
+        print("cell: largest absolute contribution, rounds:rows:ms:max_ms:live:first_epoch per point")
     for window, samples in hours.items():
         print("support", window)
-        _work_matches(samples, len(a.tokenspeed), a.ranks, a.verify_rows)
+        _work_matches(samples, len(a.tokenspeed), a.ranks, a.verify_rows, a.audit_budget is not None)
     return 0
 
 
