@@ -1246,6 +1246,34 @@ def test_petit_launch_takes_the_biased_gpt_oss_profile_on_the_tree_given(tmp_pat
     assert "MegaMoECombine" in done.stdout
 
 
+def test_profiles_name_every_owner_test_profile():
+    """r3-tools2 and r3-listings (dsv41-mi355-petit-decode-modes): a dispatch change reaches dsv4, kimi_k3 and
+    muse_spark, and --profile knew none of them, so no listing check could cover those geometries."""
+    assert {"dsv4": "_DSV4_PROFILE", "kimi_k3": "_KIMI_K3_PROFILE",
+            "muse_spark": "_MUSE_SPARK_PROFILE"}.items() <= pcc.PROFILES.items()
+
+
+@pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its "
+                    "other EP8 Petit launches")
+@pytest.mark.parametrize("profile", ["dsv4", "kimi_k3", "muse_spark"])
+def test_petit_launch_takes_the_other_ep8_profiles_on_the_tree_given(tmp_path, profile):
+    """--profile dsv4, kimi_k3 and muse_spark (the owner test's other EP8-only profiles) on petit_launch, on the tree
+    COMPILE_CHECK_TS_SRC names, under board/no-gpu/no-gpu-run: at 466 rows a rank the call's launches compile; a tree
+    without the profile is refused with the reason, and the test then skips."""
+    tree = Path(SELECTED_TREE).resolve()
+    no_gpu = HERE.parent.parent / "board" / "no-gpu" / "no-gpu-run"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("TOKENSPEED_PETIT_")}
+    env.update(PYTHONDONTWRITEBYTECODE="1", TRITON_CACHE_DIR=str(tmp_path / "tc"))
+    done = subprocess.run([str(no_gpu), "--", sys.executable, str(HERE / "compile_check.py"), "compile", "--ts-src",
+                           str(tree), "--kernel", "petit_launch", "--profile", profile, "--ep", "8",
+                           "--rows", "466", "--capacity", "4096"], env=env, capture_output=True, text=True)
+    if f"has no {profile} profile" in done.stderr:
+        pytest.skip(f"{tree} has no {profile} profile")
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert done.stdout.startswith("kernel=petit_launch ep=8 capacity=4096 rows=466 ")
+    assert "MegaMoECombine" in done.stdout
+
+
 @pytest.mark.skipif(not SELECTED_TREE, reason="set COMPILE_CHECK_TS_SRC to a TokenSpeed tree to compile its router "
                     "top-k kernels")
 def test_router_topk_kernels_compile_on_the_tree_given(tmp_path):
