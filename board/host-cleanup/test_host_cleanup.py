@@ -87,7 +87,9 @@ def test_home_prune() -> None:
         make_file(home / "run1/build/lib.so", age_seconds=2 * DAY)
         make_file(home / "run2/build/lib.so", age_seconds=1 * HOUR)
         make_file(home / "run1/site-pr1/pkg.py", age_seconds=30 * HOUR)
+        make_file(home / "run1/site-pr1/pkg-1.0.dist-info/METADATA", age_seconds=30 * HOUR)
         make_file(home / "run1/site-pr2/pkg.py", age_seconds=3 * DAY)
+        make_file(home / "run1/site-pr2/pkg-1.0.dist-info/METADATA", age_seconds=3 * DAY)
         make_file(home / "venvs/main/lib.py", age_seconds=10 * DAY)
         make_file(home / "stage/sgl-0ead1260e3ce.tar", age_seconds=2 * DAY)
         make_file(home / "stage/sgl-eval-0.1.3.tar", age_seconds=2 * DAY)
@@ -97,10 +99,15 @@ def test_home_prune() -> None:
         make_file(home / ".local/lib/python3.10/site-packages/tool/x.py", age_seconds=10 * DAY)
         make_file(home / "live.venv/lib/python3.12/site-packages/pkg/build/x.py", age_seconds=3 * DAY)
         make_file(home / "live.venv/bin/python", age_seconds=1 * HOUR)
+        tools = [make_file(home / ".cursor-server/bin/x/node_modules/addon/build/addon.node", age_seconds=3 * DAY),
+                 make_file(home / ".vim/bundle/ycm/third_party/ycmd/build/core.so", age_seconds=3 * DAY),
+                 make_file(home / "app/node_modules/addon/build/addon.node", age_seconds=3 * DAY),
+                 make_file(home / "tools/rust-analyzer/share/zsh/site-functions/_ra", age_seconds=3 * DAY),
+                 make_file(home / "stubs/typeshed/stdlib/venv/__init__.pyi", age_seconds=3 * DAY)]
 
         remote = Path(tmp, "remote.git")
         git("init", "--bare", "-q", str(remote), cwd=Path(tmp))
-        for name in ("pushed", "unpushed", "dirty"):
+        for name in ("pushed", "unpushed", "dirty", ".dotfiles"):
             repo = home / name
             repo.mkdir()
             git("init", "-q", cwd=repo)
@@ -108,13 +115,13 @@ def test_home_prune() -> None:
             git("add", ".", cwd=repo)
             git("commit", "-qm", "a", cwd=repo)
             git("remote", "add", "origin", str(remote), cwd=repo)
-            git("push", "-q", "origin", f"HEAD:refs/heads/{name}", cwd=repo)
+            git("push", "-q", "origin", f"HEAD:refs/heads/{name.strip('.')}", cwd=repo)
             git("fetch", "-q", "origin", cwd=repo)
         make_file(home / "unpushed/b.txt", content=b"b")
         git("add", ".", cwd=home / "unpushed")
         git("commit", "-qm", "b", cwd=home / "unpushed")
         make_file(home / "dirty/c.txt", content=b"c")
-        for name in ("pushed", "unpushed", "dirty"):
+        for name in ("pushed", "unpushed", "dirty", ".dotfiles"):
             # Age the files, let git record their new times in the index (as in a real idle checkout), then age
             # the rewritten index too, keeping it newer than the files: an index no newer than a file makes git
             # re-read that file ("racily clean"), which a real checkout's later-written index avoids.
@@ -147,6 +154,9 @@ def test_home_prune() -> None:
         assert (home / "live.venv/lib/python3.12/site-packages/pkg/build").exists(), "nothing inside an installed package"
         assert not (home / "pushed").exists()
         assert (home / "unpushed").exists() and (home / "dirty").exists()
+        assert (home / ".dotfiles").exists(), "a checkout in a hidden top-level directory is an installed tool"
+        for kept in tools:
+            assert kept.exists(), f"installed tools and unproven names are kept: {kept}"
 
 
 def test_dedup() -> None:
@@ -201,13 +211,20 @@ def test_stale_scan_delete() -> None:
         root, state = Path(tmp, "u"), Path(tmp, "state")
         make_file(root / "proj/build/out.o", MB, age_seconds=8 * DAY)
         make_file(root / "proj/.venv/lib.py", MB, age_seconds=10 * DAY)
+        make_file(root / "proj/.venv/pyvenv.cfg", content=b"home = /usr/bin\n", age_seconds=10 * DAY)
         make_file(root / "proj2/.venv/lib.py", MB, age_seconds=15 * DAY)
+        make_file(root / "proj2/.venv/pyvenv.cfg", content=b"home = /usr/bin\n", age_seconds=15 * DAY)
         make_file(root / "proj/cache/x", MB, age_seconds=8 * DAY)
+        tools = [make_file(root / ".vim/bundle/p/build/x", MB, age_seconds=8 * DAY),
+                 make_file(root / "tools/node_modules/addon/build/x", MB, age_seconds=8 * DAY),
+                 make_file(root / "stubs/venv/x.pyi", MB, age_seconds=15 * DAY)]
         run("stale-scan.sh", "--delete", "--min-mb", "0", str(root), state=state)
         assert not (root / "proj/build").exists()
         assert (root / "proj/.venv").exists(), "environments need 14 idle days"
         assert not (root / "proj2/.venv").exists()
         assert not (root / "proj/cache").exists()
+        for kept in tools:
+            assert kept.exists(), f"installed tools and unproven names are kept: {kept}"
 
 
 def test_idle_tree() -> None:
@@ -244,6 +261,8 @@ def test_idle_tree_delete() -> None:
         make_file(user / "deps/env/pyvenv.cfg", content=b"home = /usr/bin\n", age_seconds=10 * DAY)
         make_file(user / "deps/env/lib/python3.12/site-packages/pkg.py", MB, age_seconds=10 * DAY)
         make_file(user / "deps/notes.md", MB, age_seconds=1 * DAY)
+        tools = [make_file(user / ".vim/bundle/p/build/lib.so", MB, age_seconds=10 * DAY),
+                 make_file(user / "app/node_modules/x/build/a.node", MB, age_seconds=10 * DAY)]
 
         remote = Path(tmp, "remote.git")
         git("init", "--bare", "-q", str(remote), cwd=Path(tmp))
@@ -288,6 +307,8 @@ def test_idle_tree_delete() -> None:
         assert (user / ".local/lib/python3.10/site-packages/tool").exists(), "user site-packages are never a unit"
         assert (user / "sdk-install/lib/python3.12/site-packages").exists(), "an install prefix keeps its packages"
         assert not (user / "deps/env").exists(), "a pyvenv.cfg environment goes as a whole"
+        for kept in tools:
+            assert kept.exists(), f"installed tools are kept: {kept}"
 
 
 if __name__ == "__main__":

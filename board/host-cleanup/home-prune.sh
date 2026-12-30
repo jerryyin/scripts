@@ -52,16 +52,30 @@ awk -F'\t' -v c=$cut '{ t = $1 > $2 ? $1 : $2 }
     $3 ~ /\/(sgl-[0-9a-f]+\.tar|venv-[^\/]*\.tar\.zst)$/ { print $3 }' "$files" > "$out/files-idle.txt"
 rm -f "$files"
 
-find "$B" -xdev \( -path "$B/.vscode-server" -o -path "$B/.rustup" -o -path "$B/.codex" -o -path "$B/.claude/projects" \) -prune -o \
+# Installed tools and configuration are never build output, environments or disposable checkouts: the home's hidden
+# top-level directories other than its caches (dotfiles checkouts, editor servers and plugins, version managers'
+# interpreters, shell frameworks) and installed Node packages, whose build directories hold compiled native modules.
+tools=( \( \( -path "$B/.*" ! -path "$B/.*/*" ! -name .cache ! -name '.triton*' ! -name .ccache ! -name .comgr-cache
+  ! -name .torchinductor-cache ! -name .npm \) -o -name node_modules \) )
+find "$B" -xdev "${tools[@]}" -prune -o \
   -type d \( -name target -o -name build -o -name 'build-*' -o -name _build -o -name 'cmake-build-*' \
      -o \( -name 'site-*' ! -name site-packages \) -o -name 'venv*' -o -name '.venv*' -o -name '*[-_.]venv' \) \
   -prune -print 2>/dev/null > "$out/dir-candidates.txt"
 # Virtual environments of any name: the directory holding pyvenv.cfg.
-find "$B" -xdev \( -path "$B/.vscode-server" -o -path "$B/.rustup" -o -path "$B/.codex" -o -path "$B/.claude/projects" \) -prune -o \
+find "$B" -xdev "${tools[@]}" -prune -o \
   -name pyvenv.cfg -printf '%h\n' 2>/dev/null > "$out/venv-roots.txt"
 cat "$out/venv-roots.txt" >> "$out/dir-candidates.txt"
+# A name alone is not proof: site-* must hold a pip target's *.dist-info or *.egg-info (not zsh's site-functions), a
+# venv-like name an environment's pyvenv.cfg, conda-meta or bin/python (not a stub package named venv).
+proven() {
+  local d n; while IFS= read -r d; do n=${d##*/}
+    case $n in
+      site-*) compgen -G "$d/*.dist-info" >/dev/null || compgen -G "$d/*.egg-info" >/dev/null || continue ;;
+      venv*|.venv*|*[-_.]venv) [ -e "$d/pyvenv.cfg" ] || [ -d "$d/conda-meta" ] || compgen -G "$d/bin/python*" >/dev/null || continue ;;
+    esac; printf '%s\n' "$d"; done
+}
 grep -vE "^$B/venvs(/|$)|^$B/\.venv" "$out/dir-candidates.txt" | grep -vE '/(lib(64)?/python[0-9.]+|site-packages|dist-packages)/' |
-  sort -u > "$out/dir-candidates.tmp" && mv "$out/dir-candidates.tmp" "$out/dir-candidates.txt"
+  proven | sort -u > "$out/dir-candidates.tmp" && mv "$out/dir-candidates.tmp" "$out/dir-candidates.txt"
 find "$B/.cache" -maxdepth 1 -type d \( -name pip -o -name uv -o -name '*cargo-target*' \) 2>/dev/null >> "$out/dir-candidates.txt"
 xargs -r -P 32 -d '\n' -I{} bash -c 'hc_dir_age "$1"' _ {} < "$out/dir-candidates.txt" |
   awk -F'\t' -v c=$cut -v ci=$cut_install -v roots="$out/venv-roots.txt" '
@@ -76,7 +90,7 @@ hc_delete "$out/delete-files.txt" "files (comgr entries, IR dumps, exported arch
 
 if [ "$checkouts" = 1 ]; then
   run_as_owner() { if [ "$(id -un)" = "$owner" ]; then "$@"; else sudo -n -u "$owner" "$@"; fi; }
-  find "$B" -xdev \( -path "$B/.claude/projects" -o -path "$B/.vscode-server" -o -path "$B/.cache" \) -prune -o -name .git -print 2>/dev/null |
+  find "$B" -xdev \( \( -path "$B/.*" ! -path "$B/.*/*" \) -o -name node_modules \) -prune -o -name .git -print 2>/dev/null |
     sed 's#/\.git$##' | sort -u > "$out/checkouts.txt"
   # Last use of a checkout: files under .git count only when written (commit, fetch, checkout); even read-only git
   # commands, this script's verdict check included, read them and would otherwise make the checkout look used.

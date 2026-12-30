@@ -58,6 +58,16 @@ RUN_OUTPUT = re.compile(
     r"|artifacts?|traces?|[^/]*-trace|profiles?|logs?|dry[^/]*|mock[^/]*|\.codex-tmp|\.analysis|stage[^/]*|shm)"
     r"(/|$)")
 
+# Installed tools and configuration, never deletable: a home's hidden top-level directories other than its caches
+# (dotfiles checkouts, editor servers and plugins, version managers' interpreters, shell frameworks) and installed Node
+# packages, whose build directories hold compiled native modules. A home is a root or a root's direct child.
+TOOL_CACHE = re.compile(r"\.(cache|triton[^/]*|ccache|comgr-cache|torchinductor-cache|npm)")
+
+
+def installed_tool(components: list[str]) -> bool:
+    hidden = [c for c in components[:2] if c.startswith(".") and c not in (".", "..")]
+    return any(not TOOL_CACHE.fullmatch(c) for c in hidden) or "node_modules" in components
+
 
 class Kind(enum.Enum):
     REPRODUCIBLE = "reproducible"
@@ -144,6 +154,8 @@ def classify(path: str, roots: list[str]) -> Kind:
     """Kind by the path below its root (the root's own components, such as /tmp, do not count)."""
     root = max((r for r in roots if path == r or path.startswith(r + "/")), key=len)
     relative = "/" + os.path.relpath(path, root)
+    if installed_tool(relative.strip("/").split("/")):
+        return Kind.OTHER
     if CACHE.search(relative):
         return Kind.REPRODUCIBLE
     if os.path.isfile(os.path.join(path, "pyvenv.cfg")):

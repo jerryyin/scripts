@@ -44,7 +44,8 @@ scan_one() {  # one directory -> size_kb, last use (small files, falling back to
     .cache|cache) c=cache ;;
     build|target|_build|cmake-build-*) c=build ;;
     tmp|.tmp|scratch|.scratch|shm) c=temp ;;
-    *) c=venv ;;
+    *) c=venv  # a name alone is not proof: an environment holds pyvenv.cfg, conda-meta or bin/python
+       [ -e "$d/pyvenv.cfg" ] || [ -d "$d/conda-meta" ] || compgen -G "$d/bin/python*" >/dev/null || return ;;
   esac
   printf '%s\t%s\t%s\t%s\n' "$s" "${t:-0}" "$c" "$d"
 }
@@ -52,7 +53,12 @@ export -f scan_one; export MIN_KB=$((min_mb * 1024))
 
 now=$(date +%s)
 out=$(hc_run_dir stale-scan)
-find "$@" -xdev -name proc -prune -o -type d \( \
+# Installed tools and configuration are never candidates: each root's hidden top-level directories other than its
+# caches (dotfiles, editor servers and plugins, version managers, shell frameworks) and installed Node packages.
+tools=( -name proc -o -name node_modules )
+for r in "$@"; do r=${r%/}; tools+=( -o \( -path "$r/.*" ! -path "$r/.*/*" ! -name .cache ! -name '.triton*' ! -name .ccache
+  ! -name .comgr-cache ! -name .torchinductor-cache ! -name .npm \) ); done
+find "$@" -xdev \( "${tools[@]}" \) -prune -o -type d \( \
     -name comgr -o -name .comgr-cache -o -name .triton -o -name .triton-cache -o -name triton-cache -o -name triton_cache \
     -o -name .torchinductor-cache -o -name 'torchinductor_*' -o -name .torch-extensions -o -name torch_extensions -o -name torch-extensions \
     -o -name .cache -o -name cache -o -name kernel_cache -o -name .ccache -o -name ccache \
