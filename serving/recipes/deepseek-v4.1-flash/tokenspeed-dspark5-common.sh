@@ -405,6 +405,11 @@
 #                          --disable-kvstore and sets --kvstore-ratio R (engine; server_args.py:4519-4530/4490-4501,
 #                          _handle_kvstore: KVStore Host L2 on, R host LCM blocks per device block, capped to the
 #                          node's available host memory). Named kvstore=R
+#   RECIPE_RETRACTION_SNAPSHOT_RATIO default (engine sizing) | 0 -> --retraction-snapshot-ratio 0 after
+#                          --kvstore-ratio. Disables the pinned host snapshot pool independently of KVStore.
+#                          Under capacity pressure the engine aborts the victim (TokenSpeed d59ca2b9,
+#                          server_args.py retraction_snapshot_pool_disabled). Empty values are refused.
+#                          Named retraction_snapshot_ratio=0
 #   RECIPE_REQUEST_TIMEOUT_SECS default (SMG's 1800 s, router_args.py:686/664) | N -> --request-timeout-secs N after
 #                          --policy's value (gateway; router_args.py:2378/2267: the body read and each attempt at a
 #                          worker, 504 past it). Named request_timeout_secs=N
@@ -1404,6 +1409,7 @@ recipe_apply_dense_capture() {
 recipe_apply_observability_variant() {
   local endpoint="${RECIPE_OTLP_TRACES_ENDPOINT:-off}" ratio="${RECIPE_TRACE_SAMPLE_RATIO:-default}"
   local stats="${RECIPE_LOG_REQUEST_STATS:-off}" kvstore="${RECIPE_KVSTORE:-off}" nvtx="${RECIPE_NVTX:-off}"
+  local snapshot="${RECIPE_RETRACTION_SNAPSHOT_RATIO-default}"
   local timeout="${RECIPE_REQUEST_TIMEOUT_SECS:-default}" retries="${RECIPE_DISABLE_RETRIES:-off}"
   local dist="${RECIPE_DIST_INIT_ADDR:-default}" engine=() gateway=() out=() i
   RECIPE_VARIANT_OBS=()
@@ -1445,6 +1451,14 @@ recipe_apply_observability_variant() {
     recipe_set --kvstore-ratio "${kvstore}"
     RECIPE_VARIANT_OBS+=("kvstore=${kvstore}")
   fi
+  case "${snapshot}" in
+    default) ;;
+    0)
+      recipe_insert_after --kvstore-ratio --retraction-snapshot-ratio 0
+      RECIPE_VARIANT_OBS+=("retraction_snapshot_ratio=0")
+      ;;
+    *) recipe_die "RECIPE_RETRACTION_SNAPSHOT_RATIO=${snapshot}: expected 'default' or 0" ;;
+  esac
   recipe_positive_or_default RECIPE_REQUEST_TIMEOUT_SECS "${timeout}"
   if [[ "${timeout}" != default ]]; then
     gateway+=(--request-timeout-secs "${timeout}")

@@ -10,6 +10,8 @@ no server, no TokenSpeed import.
 - The same configurations' start path (an env-printing TS_BIN stub) gives the stub the same argv and environment.
 - Each observability knob, off by default, adds exactly its flags at its anchor and its variant and variant_id items
   when set, reaches the stub on the start path, and each refusal exits 2 with its reason.
+- RECIPE_RETRACTION_SNAPSHOT_RATIO=0 adds --retraction-snapshot-ratio 0 after --kvstore-ratio and records
+  retraction_snapshot_ratio=0. The default leaves the engine to size the pool.
 - So do the port's own expert-placement and Petit sub-batch variants (RECIPE_PETIT_SUB_BATCH also lifts the Gluon
   Petit layouts' chunk bound), and live rebalancing (RECIPE_EPLB with RECIPE_EPLB_INTERVAL, RECIPE_EPLB_WINDOW,
   RECIPE_EPLB_LAYERS_PER_CHUNK, RECIPE_EPLB_ALGORITHM and RECIPE_EPLB_BALANCE_DRAFT).
@@ -80,7 +82,8 @@ COMMENT_ONLY = ("dp8ep8-petit",)
 HOST = {"MODEL_PATH": "/dummy/model", "SERVER_HOST": "127.0.0.1", "SERVER_PORT": "30000"}
 PATHS = {"recipe", "recipe_sha256", "common", "common_sha256"}  # differ by construction: the files' places and digests
 KNOBS = ("RECIPE_OTLP_TRACES_ENDPOINT", "RECIPE_TRACE_SAMPLE_RATIO", "RECIPE_LOG_REQUEST_STATS", "RECIPE_KVSTORE",
-         "RECIPE_REQUEST_TIMEOUT_SECS", "RECIPE_DISABLE_RETRIES", "RECIPE_DIST_INIT_ADDR")
+         "RECIPE_RETRACTION_SNAPSHOT_RATIO", "RECIPE_REQUEST_TIMEOUT_SECS", "RECIPE_DISABLE_RETRIES",
+         "RECIPE_DIST_INIT_ADDR")
 # variants each layout is compared under (beside every configuration's own): defaults, decode, agentic, scheduler,
 # Petit and monokernel variables, accepted and refused
 MATRIX = [
@@ -124,6 +127,16 @@ def departs(env: dict[str, str]) -> bool:
 
 def record(done: subprocess.CompletedProcess[str]) -> dict:
     return json.loads(done.stdout.splitlines()[-1])
+
+
+def start_argv(recipe: Path, env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Run the recipe with a TS_BIN stub that prints each argument on its own line."""
+    with tempfile.TemporaryDirectory() as name:
+        stub = Path(name) / "ts"
+        stub.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+        stub.chmod(0o755)
+        start = {"PATH": "/usr/bin:/bin", **HOST, **env, "TS_BIN": str(stub)}
+        return subprocess.run(["bash", str(recipe)], env=start, text=True, capture_output=True)
 
 
 def assert_refused(test: unittest.TestCase, recipe: Path, env: dict[str, str], says: str) -> None:
@@ -288,6 +301,7 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
             off = record(print_argv(PORT / name, {"RECIPE_OTLP_TRACES_ENDPOINT": "off", "RECIPE_LOG_REQUEST_STATS": "off",
                                                   "RECIPE_KVSTORE": "off", "RECIPE_REQUEST_TIMEOUT_SECS": "default",
                                                   "RECIPE_DISABLE_RETRIES": "off", "RECIPE_DIST_INIT_ADDR": "default",
+                                                  "RECIPE_RETRACTION_SNAPSHOT_RATIO": "default",
                                                   "RECIPE_TRACE_SAMPLE_RATIO": "default"}))
             self.assertEqual({k: v for k, v in off.items() if k not in PATHS},
                              {k: v for k, v in base.items() if k not in PATHS}, layout)
@@ -317,6 +331,9 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
                 ({"RECIPE_LOG_REQUEST_STATS": "on"}, after(argv, "--sampling-backend", ["--enable-log-request-stats"]),
                  ",log_request_stats=on", {"log_request_stats": "on"}),
                 ({"RECIPE_KVSTORE": "2.5"}, kv, ",kvstore=2.5", {"kvstore": "2.5"}),
+                ({"RECIPE_RETRACTION_SNAPSHOT_RATIO": "0"},
+                 after(argv, "--kvstore-ratio", ["--retraction-snapshot-ratio", "0"]),
+                 ",retraction_snapshot_ratio=0", {"retraction_snapshot_ratio": "0"}),
                 ({"RECIPE_REQUEST_TIMEOUT_SECS": "3600"}, after(argv, "--policy", ["--request-timeout-secs", "3600"]),
                  ",request_timeout_secs=3600", {"request_timeout_secs": "3600"}),
                 ({"RECIPE_DISABLE_RETRIES": "on"}, after(argv, "--policy", ["--disable-retries"]),
@@ -333,14 +350,19 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
             # all together: every flag once, the variant_id items in the header's order
             every = {"RECIPE_OTLP_TRACES_ENDPOINT": url, "RECIPE_TRACE_SAMPLE_RATIO": "0.5",
                      "RECIPE_LOG_REQUEST_STATS": "on", "RECIPE_KVSTORE": "2", "RECIPE_REQUEST_TIMEOUT_SECS": "3600",
-                     "RECIPE_DISABLE_RETRIES": "on", "RECIPE_DIST_INIT_ADDR": "127.0.0.1:29910"}
+                     "RECIPE_RETRACTION_SNAPSHOT_RATIO": "0", "RECIPE_DISABLE_RETRIES": "on",
+                     "RECIPE_DIST_INIT_ADDR": "127.0.0.1:29910"}
             got = record(print_argv(PORT / name, every))
             self.assertTrue(got["variant_id"].endswith(",otlp_traces=on,trace_sample_ratio=0.5,log_request_stats=on,"
-                                                       "kvstore=2,request_timeout_secs=3600,disable_retries=on"))
+                                                       "kvstore=2,retraction_snapshot_ratio=0,request_timeout_secs=3600,"
+                                                       "disable_retries=on"))
             for flag in ("--otlp-traces-endpoint", "--trace-sample-ratio", "--enable-log-request-stats",
-                         "--kvstore-ratio", "--request-timeout-secs", "--disable-retries", "--dist-init-addr"):
+                         "--kvstore-ratio", "--retraction-snapshot-ratio", "--request-timeout-secs", "--disable-retries",
+                         "--dist-init-addr"):
                 self.assertEqual(got["argv"].count(flag), 1, flag)
             self.assertNotIn("--disable-kvstore", got["argv"])
+            at = got["argv"].index("--kvstore-ratio")
+            self.assertEqual(got["argv"][at + 1:at + 4], ["2", "--retraction-snapshot-ratio", "0"])
 
     def test_the_knobs_reach_the_server_on_the_start_path(self) -> None:
         with tempfile.TemporaryDirectory() as name:
@@ -379,6 +401,44 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
         for layout in ("dp2tp2", "tp2ep1"):
             for env, says in cases:
                 assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", env, says)
+
+
+class RetractionSnapshotVariantTest(unittest.TestCase):
+    recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+    env = {"GPU_IDS": "0,1,2,3,4,5,6,7", "RECIPE_ENGRAM_HOST_TABLE": "off", "RECIPE_ENGRAM_IRIS_SHARDS": "on"}
+
+    def test_snapshot_ratio_reaches_the_server_only_when_requested(self) -> None:
+        for value in (None, "default", "0"):
+            with self.subTest(value=value):
+                env = dict(self.env)
+                if value is not None:
+                    env["RECIPE_RETRACTION_SNAPSHOT_RATIO"] = value
+                start = start_argv(self.recipe, env)
+                self.assertEqual(start.returncode, 0, start.stderr)
+                printed = record(print_argv(self.recipe, env))
+                self.assertEqual(start.stdout.splitlines(), printed["argv"])
+                self.assertEqual(json.loads(start.stderr.split("recipe-resolved ", 1)[1]), printed)
+                self.assertIn("--disable-kvstore", printed["argv"])
+                self.assertNotIn("--engram-host-table", printed["argv"])
+                if value == "0":
+                    at = printed["argv"].index("--retraction-snapshot-ratio")
+                    self.assertEqual(printed["argv"][at + 1], "0")
+                    self.assertEqual(printed["variant"]["retraction_snapshot_ratio"], "0")
+                    self.assertIn(",retraction_snapshot_ratio=0,", printed["variant_id"])
+                else:
+                    self.assertNotIn("--retraction-snapshot-ratio", printed["argv"])
+                    self.assertNotIn("retraction_snapshot_ratio", printed["variant"])
+                    self.assertNotIn("retraction_snapshot_ratio", printed["variant_id"])
+
+    def test_invalid_snapshot_ratio_is_refused_before_start(self) -> None:
+        for value in ("", "-1", "1", "0.1", "0.0", "off", "0 --enable-metrics"):
+            with self.subTest(value=value):
+                env = {**self.env, "RECIPE_RETRACTION_SNAPSHOT_RATIO": value}
+                reason = f"RECIPE_RETRACTION_SNAPSHOT_RATIO={value}: expected 'default' or 0"
+                assert_refused(self, self.recipe, env, reason)
+                bad = start_argv(self.recipe, env)
+                self.assertEqual((bad.returncode, bad.stdout), (2, ""))
+                self.assertIn(reason, bad.stderr)
 
 
 class ExpertPlacementVariantTest(unittest.TestCase):
