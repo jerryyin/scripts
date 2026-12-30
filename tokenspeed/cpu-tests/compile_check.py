@@ -123,8 +123,11 @@ writes the AMDGCN to --asm-out. KERNEL is one of
                                partials) at --rows R (default 470) with its row bucket's config or --config
                                BLOCK_M,BLOCK_N,BLOCK_K,K_ITERS[,WAVES[,XCD_SLABS]], where the tree has it
   mhc_mega, mhc_shifted        Prepared gfx950 join on a 256-CU MI355X, selecting the named first launch.
-                               Append _reader for the local BF16 addend, _probe for its diagnostic store.
                                A different dispatch is an error. The shifted finish also compiles.
+  mhc_mega_reader, mhc_shifted_reader
+                               Same launches with the local BF16 addend.
+  mhc_mega_probe, mhc_shifted_probe
+                               Reader launches with an additional diagnostic store of the rounded sum.
   mhc_post, mhc_mixes_project, mhc_mixes_reduce, mhc_apply_pre, mhc_seam, mhc_post_apply_pre, mhc_fold, mhc_input_norm,
   mhc_fold_streams, mhc_input_norm_reduce, mhc_split_weight
                                not MoE: DeepSeek V4.1's hc=4 mHC seam on gfx950 (tokenspeed_kernel_amd/ops/gfx950/
