@@ -2253,7 +2253,7 @@ def trace_decode_share(trace, decode, prompt, verify_rows=6):
 def step_kinds(events, window, tol_s=0.02, lag=1, verify_rows=6, decode_edges=STEP_KIND_DECODE_EDGES,
                mix_edges=STEP_KIND_MIX_EDGES, stall_ms=1000.0, coverage=0.95, spans=None, finished=None,
                interval=1, kinds_from=None, max_context_age_s=300.0, split_extend=False, shapes=False,
-               shape_row_edges=None):
+               shape_row_edges=None, shape_prompt_edges=None):
     """Classify every round of one window (step_rounds, round_kind) and summarize: per class (prefill / mixed / decode,
     jointly over the DP ranks, and per rank by its own line), per kind (step_kind_summary), the smallest set of kinds
     covering `coverage` of the rank time (largest shares first; stalls are not a kind), lockstep (ranks per round,
@@ -2376,7 +2376,8 @@ def step_kinds(events, window, tol_s=0.02, lag=1, verify_rows=6, decode_edges=ST
     if shapes:
         out["shapes_rule"] = STEP_SHAPES_RULE
         out["shapes"] = {c: step_shapes([r for r in rounds if r["kind"] != "stall" and r["joint"] == c],
-                                        row_edges=tuple(shape_row_edges or STEP_SHAPE_ROW_EDGES))
+                                        row_edges=tuple(shape_row_edges or STEP_SHAPE_ROW_EDGES),
+                                        prompt_edges=tuple(shape_prompt_edges or STEP_SHAPE_PROMPT_EDGES))
                          for c in ("decode", "mixed") if any(r["kind"] != "stall" and r["joint"] == c for r in rounds)}
     if kinds_from:
         out["shares_of_given_kinds"] = {k: kinds[k]["share_of_rank_time"] if k in kinds else 0.0 for k in kinds_from}
@@ -2466,7 +2467,8 @@ def step_shapes(rounds, row_edges=STEP_SHAPE_ROW_EDGES, ctx_edges=STEP_SHAPE_CTX
            if tot else []}
     if prompt:
         out.update({"prompt_tokens": _wq(prompt), "prompt_tokens_hist": _whist(prompt, prompt_edges),
-                    "prompt_tokens_max_rank": _wq(prompt_max), "cached_tokens": _wq(cached)})
+                    "prompt_tokens_max_rank": _wq(prompt_max),
+                    "prompt_tokens_max_rank_hist": _whist(prompt_max, prompt_edges), "cached_tokens": _wq(cached)})
     return out
 
 
@@ -2707,7 +2709,9 @@ def main_step_kinds(a, ap):
                          kinds_from=results[0]["chosen"] if results else None,
                          max_context_age_s=a.step_kinds_context_age_s, split_extend=a.step_kinds_split_extend,
                          shapes=a.step_kinds_shapes,
-                         shape_row_edges=edges(a.step_kinds_shapes_row_edges) if a.step_kinds_shapes_row_edges else None)
+                         shape_row_edges=edges(a.step_kinds_shapes_row_edges) if a.step_kinds_shapes_row_edges else None,
+                         shape_prompt_edges=(edges(a.step_kinds_shapes_prompt_edges)
+                                             if a.step_kinds_shapes_prompt_edges else None))
         res["log"] = lg; res["log_sha256"] = sha256(lg)
         if interval > 1:
             print(f"WARNING: {os.path.basename(lg)}: --decode-log-interval {interval}: decode-only rounds between "
@@ -3154,6 +3158,11 @@ def main():
                          "ascending; lower edge inclusive) in place of STEP_SHAPE_ROW_EDGES, e.g. bands around the "
                          "rows a kernel bench times (graph rows x verify rows = its GEMM M), so each timed shape's "
                          "share of the class's time is read directly")
+    sk.add_argument("--step-kinds-shapes-prompt-edges", metavar="E1,E2,...",
+                    help="with --step-kinds-shapes: the prompt tokens histograms' edges (prompt_tokens_hist and the "
+                         "busiest rank's prompt_tokens_max_rank_hist; ascending, lower edge inclusive) in place of "
+                         "STEP_SHAPE_PROMPT_EDGES, e.g. a kernel region's band (r3-scr7: 32401,32769), so its share of "
+                         "the class's time is read directly instead of interpolated")
     sk.add_argument("--step-kinds-spec", metavar="OUT", help="write the step-proxy-spec/1 JSON of the first --log")
     sk.add_argument("--step-kinds-request-sample", type=int, default=0, metavar="N",
                     help="each spec kind with request spans lists up to N of its prefilled requests' [prompt, cached] "
@@ -3185,6 +3194,15 @@ def main():
             ap.error("--step-kinds-shapes-row-edges: comma-separated integers")
         if not row_edges or any(x <= 0 for x in row_edges) or row_edges != sorted(set(row_edges)):
             ap.error("--step-kinds-shapes-row-edges: positive, strictly ascending integers")
+    if a.step_kinds_shapes_prompt_edges:
+        if not a.step_kinds_shapes:
+            ap.error("--step-kinds-shapes-prompt-edges needs --step-kinds-shapes")
+        try:
+            prompt_edges = [int(x) for x in a.step_kinds_shapes_prompt_edges.split(",")]
+        except ValueError:
+            ap.error("--step-kinds-shapes-prompt-edges: comma-separated integers")
+        if not prompt_edges or any(x <= 0 for x in prompt_edges) or prompt_edges != sorted(set(prompt_edges)):
+            ap.error("--step-kinds-shapes-prompt-edges: positive, strictly ascending integers")
     from batch_log import apply_record_time_zone
     apply_record_time_zone(a, a.log or a.server_log)
     if a.decode_contexts:

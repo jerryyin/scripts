@@ -1314,6 +1314,27 @@ def test_step_kinds_shapes_weight_each_rank_by_its_round_time() -> None:
     assert "| decode | rows (decode requests) a rank |" in md and "mixed rows x context, largest cells:" in md
 
 
+def test_step_kinds_shapes_prompt_edges_band_a_prompt_region() -> None:
+    """--step-kinds-shapes-prompt-edges (r3-scr7): the prompt histograms, the busiest rank's among them, take the given
+    edges, their shares sum to 1, the quantiles do not move, and a bad edge list is a usage error."""
+    e2e = load("e2e_decompose.py")
+    import batch_log
+    events = batch_log.parse_lines(open(STEP_KINDS_FX / "dp8-c1024-cut.log"))
+    win = (batch_log.parse_ts("2026-12-05T13:14:58.121558Z")[0], batch_log.parse_ts("2026-12-05T13:14:59.216172Z")[0])
+    base = e2e.step_kinds(events, win, shapes=True)["shapes"]["mixed"]
+    sh = e2e.step_kinds(events, win, shapes=True, shape_prompt_edges=(1000, 4000))["shapes"]["mixed"]
+    for k in ("prompt_tokens_hist", "prompt_tokens_max_rank_hist"):
+        assert list(sh[k]) == ["[0,1000)", "[1000,4000)", "[4000,inf)"], sh[k]
+        assert abs(sum(sh[k].values()) - 1) < 1e-9
+    assert list(base["prompt_tokens_max_rank_hist"]) == list(base["prompt_tokens_hist"])
+    assert sh["prompt_tokens"] == base["prompt_tokens"] and sh["prompt_tokens_max_rank"] == base["prompt_tokens_max_rank"]
+    for bad in ("38,30", "0,5", "5,x"):
+        r = subprocess.run([sys.executable, str(HERE / "e2e_decompose.py"), "--step-kinds", "--step-kinds-shapes",
+                            "--step-kinds-shapes-prompt-edges", bad, "--log", "absent.log", "--window", "1,2",
+                            "--decode-log-interval", "1"], capture_output=True, text=True)
+        assert r.returncode == 2 and "--step-kinds-shapes-prompt-edges" in r.stderr, (bad, r.stderr[-300:])
+
+
 def test_step_kinds_shapes_row_edges_band_the_timed_rows() -> None:
     """--step-kinds-shapes-row-edges: the rows and graph rows histograms take the given edges (a band a timed GEMM M),
     their shares still sum to 1, the quantiles do not move, and a bad edge list is a usage error."""
