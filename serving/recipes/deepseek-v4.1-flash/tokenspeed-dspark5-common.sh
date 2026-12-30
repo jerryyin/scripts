@@ -63,6 +63,8 @@
 #                          server's --max-num-seqs. The engine captures per rank up to the per-rank
 #                          capture cap min(N, max_num_seqs // dp) (execution/forward_step.py
 #                          get_batch_sizes_to_capture), variant cudagraph_max_bs_per_rank
+#   RECIPE_CUDAGRAPH_SIZES default | N1,N2,... -> replace --cudagraph-capture-sizes with ascending
+#                          positive per-rank request counts up to the capture cap. Excludes DENSE_BS.
 #   RECIPE_CUDAGRAPH_DENSE_BS default | N | max -> every batch size 1..N added to
 #                          --cudagraph-capture-sizes (the list RECIPE_CUDAGRAPH_MAX_BS or the layout
 #                          resolved, sorted, sizes above N kept), so a decode batch of 3, 5, 6 or 7 runs
@@ -405,6 +407,12 @@
 #                          --disable-kvstore and sets --kvstore-ratio R (engine; server_args.py:4519-4530/4490-4501,
 #                          _handle_kvstore: KVStore Host L2 on, R host LCM blocks per device block, capped to the
 #                          node's available host memory). Named kvstore=R
+#   RECIPE_SEED            default | N -> --seed N (unsigned 32-bit engine seed, including zero)
+#   RECIPE_TRUST_REMOTE_CODE on (default) | off -> off removes --trust-remote-code from engine and gateway
+#   RECIPE_ENGINE_STARTUP_TIMEOUT default | N -> --engine-startup-timeout N (seconds to engine readiness)
+#   RECIPE_WORKER_STARTUP_TIMEOUT_SECS default | N -> --worker-startup-timeout-secs N (gateway worker wait)
+#   RECIPE_MAX_CONCURRENT_REQUESTS default | N -> --max-concurrent-requests N (gateway admission permits)
+#   RECIPE_RATE_LIMIT_TOKENS_PER_SECOND default | N -> --rate-limit-tokens-per-second N (requests/s)
 #   RECIPE_RETRACTION_SNAPSHOT_RATIO default (engine sizing) | 0 -> --retraction-snapshot-ratio 0 after
 #                          --kvstore-ratio. Disables the pinned host snapshot pool independently of KVStore.
 #                          Under capacity pressure the engine aborts the victim (TokenSpeed d59ca2b9,
@@ -1384,14 +1392,29 @@ recipe_apply_decode_variant() {
   recipe_set --max-model-len "${len}"
   cap=$((graph < seqs / dp ? graph : seqs / dp)) # the per-rank capture cap (see the header)
   RECIPE_VARIANT_DECODE="${pc} ${nan} ${seqs} ${graph} ${len} ${dp} ${cap}"
-  recipe_apply_dense_capture "${graph}" "$((seqs / dp))" "${cap}"
+  recipe_apply_decode_capture "${graph}" "$((seqs / dp))" "${cap}"
 }
 
-# recipe_apply_dense_capture GRAPH PER_RANK_SEQS CAP: RECIPE_CUDAGRAPH_DENSE_BS (see the header) adds every
-# batch size 1..N to --cudagraph-capture-sizes; RECIPE_VARIANT_GRAPH names it in variant and variant_id.
-recipe_apply_dense_capture() {
+# recipe_apply_decode_capture GRAPH PER_RANK_SEQS CAP: replace the decode ladder or add every batch size through N.
+recipe_apply_decode_capture() {
   local dense="${RECIPE_CUDAGRAPH_DENSE_BS:-default}" cap="$3" sizes
+  local list="${RECIPE_CUDAGRAPH_SIZES-default}" s prev=0
   RECIPE_VARIANT_GRAPH=()
+  if [[ "${list}" != default ]]; then
+    [[ "${dense}" == default ]] ||
+      recipe_die "RECIPE_CUDAGRAPH_SIZES and RECIPE_CUDAGRAPH_DENSE_BS are mutually exclusive"
+    [[ "${list}" =~ ^[1-9][0-9]*(,[1-9][0-9]*)*$ ]] ||
+      recipe_die "RECIPE_CUDAGRAPH_SIZES=${list}: expected 'default' or comma-separated positive integers"
+    IFS=, read -r -a sizes <<<"${list}"
+    for s in "${sizes[@]}"; do
+      ((s > prev && s <= cap)) ||
+        recipe_die "RECIPE_CUDAGRAPH_SIZES=${list}: expected ascending sizes up to per-rank cap ${cap}"
+      prev="${s}"
+    done
+    recipe_set --cudagraph-capture-sizes "${sizes[@]}"
+    RECIPE_VARIANT_GRAPH+=("cudagraph_sizes=${list//,/-}")
+    return 0
+  fi
   [[ "${dense}" == default ]] && return 0
   [[ "${dense}" == max ]] && dense="${cap}"
   [[ "${dense}" =~ ^[1-9][0-9]*$ ]] ||
@@ -1438,6 +1461,32 @@ recipe_apply_observability_variant() {
     on) engine+=(--enable-nvtx); RECIPE_VARIANT_OBS+=("nvtx=on") ;;
     *) recipe_die "RECIPE_NVTX=${nvtx}: expected off or on" ;;
   esac
+  local seed="${RECIPE_SEED-default}" trust="${RECIPE_TRUST_REMOTE_CODE-on}" name value key
+  if [[ "${seed}" != default ]]; then
+    [[ "${seed}" =~ ^(0|[1-9][0-9]{0,9})$ ]] && ((seed <= 4294967295)) ||
+      recipe_die "RECIPE_SEED=${seed}: expected 'default' or an unsigned 32-bit integer"
+    engine+=(--seed "${seed}")
+    RECIPE_VARIANT_OBS+=("seed=${seed}")
+  fi
+  case "${trust}" in
+    on) ;;
+    off) recipe_drop --trust-remote-code; RECIPE_VARIANT_OBS+=("trust_remote_code=off") ;;
+    *) recipe_die "RECIPE_TRUST_REMOTE_CODE=${trust}: expected on or off" ;;
+  esac
+  for name in RECIPE_ENGINE_STARTUP_TIMEOUT RECIPE_WORKER_STARTUP_TIMEOUT_SECS RECIPE_MAX_CONCURRENT_REQUESTS \
+    RECIPE_RATE_LIMIT_TOKENS_PER_SECOND; do
+    value="${!name-default}"
+    recipe_positive_or_default "${name}" "${value}"
+    [[ "${value}" == default ]] && continue
+    key="${name#RECIPE_}"
+    key="${key,,}"
+    if [[ "${name}" == RECIPE_ENGINE_STARTUP_TIMEOUT ]]; then
+      recipe_set --engine-startup-timeout "${value}"
+    else
+      gateway+=("--${key//_/-}" "${value}")
+    fi
+    RECIPE_VARIANT_OBS+=("${key}=${value}")
+  done
   recipe_memory_records_variant
   ((${#engine[@]} == 0)) || recipe_insert_after --sampling-backend "${engine[@]}"
   if [[ "${kvstore}" != off ]]; then
