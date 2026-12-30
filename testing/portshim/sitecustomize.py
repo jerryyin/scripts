@@ -10,10 +10,17 @@ a network namespace.
 PORT_SHIM_HOST_NETNS (run_owner_tests.sh sets it to its own /proc/self/ns/net): a process in another network
 namespace (a test that runs its job under `unshare -rn`, as serving/test_reference_recipes.py's AtomDep8StartTest
 does) binds nothing of the host's, so the shim leaves its binds alone and logs none of them
-(dsv41-mi355-c256-1024-vs-vllm-atom r1-tk-promote read such binds of 26051, 40871 and 40872 as host ones)."""
+(dsv41-mi355-c256-1024-vs-vllm-atom r1-tk-promote read such binds of 26051, 40871 and 40872 as host ones).
+
+Either way it then runs the sitecustomize it shadows (the next one on sys.path): the CPU platform stand-in's
+(tokenspeed/cpu-tests/sitecustomize.py, CPU_TESTS_PLATFORM_STANDIN=1) or the interpreter's own; before, a run with
+both on PYTHONPATH lost the stand-in (dsv41-mi355-dep8-catch-up-vllm round 8: 23 device initialization errors)."""
+import importlib.machinery
+import importlib.util
 import os
 import random
 import socket
+import sys
 
 
 def _own_netns() -> str:
@@ -51,3 +58,10 @@ if _RANGE and not (_HOST_NETNS and _own_netns() not in ("", _HOST_NETNS)):
         return _orig_bind(self, address)
 
     socket.socket.bind = _bind
+
+_here = os.path.dirname(os.path.abspath(__file__))
+_spec = importlib.machinery.PathFinder.find_spec(
+    "sitecustomize", [p for p in sys.path if os.path.abspath(p or os.curdir) != _here])
+if _spec is not None and _spec.loader is not None:
+    _mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)
