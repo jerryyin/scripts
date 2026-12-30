@@ -23,6 +23,32 @@ import log_fixtures  # noqa: E402
 T = 1_800_000_000.0  # 2027-01-15T08:00:00Z, a whole second
 
 
+def test_dispatch_exposure_lag_and_partial():
+    def row(t, kind="Decode", n=2):
+        return dict(ts=t, lines={i: dict(kind=kind, ts=t) for i in range(n)})
+
+    rounds = [row(1, "Mix"), row(2), row(3.1), row(3.3), row(4, n=1), row(5)]
+    v = batch_log.dispatch_exposure((2, 5), 2, [(3, 3.5)], [(2, 3.1)], rounds=rounds)
+    assert v["coverage"]["complete"] == 3 and v["coverage"]["excluded"] == 2
+    assert v["cells"]["prompt", True, True]["long"] == 1
+    assert v["cells"]["decode_only", True, False]["slow"] == 1
+    assert len(v["stalls"]) == 2
+
+
+def test_expert_windows_local_stamp():
+    line = "INFO 01-15 03:00:00 [worker] Async EPLB rearranged 40/40 layers of m in 2.00 s."
+    assert batch_log.expert_windows([line], (T - 1, T), 2027, -18000) == [(T - 2.005, T + 1)]
+
+
+def test_dispatch_exposure_indexed_controls():
+    steps = [dict(dp=d, start=10.0, end=10.2, i=4, gpu_ms=200, dummy=0, ctx_tokens=0, gen_reqs=1)
+             for d in (0, 1)]
+    v = batch_log.dispatch_exposure((0, 20), 2, [(10.1, 11)], [(15, 16)], steps=steps)
+    assert v["controls"]["decode_only", 0] == {"n": 1, "eviction": 1, "move": 0}
+    assert v["controls"]["decode_only", 5] == {"n": 1, "eviction": 0, "move": 1}
+    assert v["controls"]["decode_only", -5] == {"n": 1, "eviction": 0, "move": 0}
+
+
 def spread_log() -> list[str]:
     lines = ["\x1b[2m"]  # ANSI noise is stripped by the parser
     # smoke window [T, T+10): 4 requests over ranks 0..3
