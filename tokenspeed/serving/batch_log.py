@@ -11991,19 +11991,32 @@ def render_books(b):
     return "\n".join(out)
 
 
-def replay_prices(book, audits, rt):
-    """Additive gap from forced replay. Per-pass terms use the tested run's exposure, workload the reference cycle."""
+def replay_prices(book, audits, rt, *, allocations=None, reverse_weights=False):
+    """Price a pair of forced replays or request-work membership allocations.
+
+    With allocations={label: test}, pass membership objects as audits and just this/ref labels in book.
+    Use timed generation-row means without a work fit. Reverse weights changes only pass substitution order.
+    """
     ts, ref = book["this"], book["ref"]
-    a, b = audits[ts], audits[ref]
-    if a["forced_replay"]["band"] != b["forced_replay"]["band"]:
+    if allocations is None:
+        if reverse_weights:
+            raise ValueError("reverse weights requires membership allocations")
+        replays = {k: a["forced_replay"] for k, a in audits.items()}
+        rounds = book["rounds"]
+    else:
+        if set(allocations) != set(audits) or set(audits) != {ts, ref}:
+            raise ValueError("expected one allocation per side")
+        replays = {k: a["tests"][allocations[k]]["pricing"] for k, a in audits.items()}
+        rounds = audits
+    if replays[ts]["band"] != replays[ref]["band"]:
         raise ValueError("different replay bands")
     rtm = _load_request_times_module()
     terms = {x["label"]: rtm.steer_terms(x) for x in rt["inputs"] if x["label"] in audits}
     scores = {}
     for label, audit in audits.items():
-        t, r = terms[label], audit["forced_replay"]
-        if not math.isclose(audit["profile" if label == ts else "client"]["pooled_ms"]["book"],
-                            book["rounds"][label]["rebuilt_pooled_ms"]):
+        t, r = terms[label], replays[label]
+        if allocations is None and not math.isclose(
+                audit["profile" if label == ts else "client"]["pooled_ms"]["book"], rounds[label]["rebuilt_pooled_ms"]):
             raise ValueError(f"step book does not match audit for {label}")
         pred = rtm.steer_predict(r["pooled_ms"], t["ttft_s"], w=t, gpus=t["gpus"])
         scores[label] = {"total": pred["total"], "cycle_s": pred["cycle_s"], "pooled_ms": r["pooled_ms"],
@@ -12013,24 +12026,28 @@ def replay_prices(book, audits, rt):
                 r["pooled_ms"], t["ttft_s"], fit=book["steer_fit"], gpus=t["gpus"])["total"]
 
     def split(key):
-        x, y = a["forced_replay"][key], b["forced_replay"][key]
+        left, right = (ref, ts) if reverse_weights else (ts, ref)
+        x, y = replays[left][key], replays[right][key]
         out = {}
         for kind, field in (("decode", "LD_ms"), ("prompt", "LM_ms")):
             u, v = x[kind], y[kind]
             w = u["steps_per_token"]
-            for part in ("equal_work", "imbalance", "load"):
-                out[kind + "_" + part] = w * book["pieces"]["per_pass"][kind][part]
-            for part in ("covariance_ms", "excluded_ms", "retained_mean_ms"):
-                out[kind + "_" + part] = w * (a["fits"][kind][part] - b["fits"][kind][part])
-            ld, lr = (book["rounds"][lab]["seen"][field] for lab in (ts, ref))
+            ld, lr = (rounds[lab]["seen"][field] for lab in (left, right))
+            if allocations is None:
+                for part in ("equal_work", "imbalance", "load"):
+                    out[kind + "_" + part] = w * book["pieces"]["per_pass"][kind][part]
+                for part in ("covariance_ms", "excluded_ms", "retained_mean_ms"):
+                    out[kind + "_" + part] = w * (audits[ts]["fits"][kind][part] - audits[ref]["fits"][kind][part])
+            else:
+                out[kind + "_duration"] = w * (ld - lr)
             out[kind + "_exposure"] = (u["ms_per_token"] - w * ld) - (v["ms_per_token"] - v["steps_per_token"] * lr)
-        base = book["rounds"][ref]["seen"]
+        base = rounds[right]["seen"]
         f, g = (sum(z[k]["steps_per_token"] for k in ("prompt", "decode")) for z in (x, y))
         sx, sy = x["prompt"]["steps_per_token"] / f, y["prompt"]["steps_per_token"] / g
         out["cadence"] = f * (sx - sy) * (base["LM_ms"] - base["LD_ms"])
         out["steps_per_token"] = (f - g) * ((1 - sy) * base["LD_ms"] + sy * base["LM_ms"])
         out["quantile_offset"] = x["offset_ms"] - y["offset_ms"]
-        return out
+        return {k: -v for k, v in out.items()} if reverse_weights else out
 
     # T = busy * tokens / (gpus * cycle). Change cycle first, then tokens, then busy sessions.
     p, q = split("pooled"), split("tail")
@@ -13574,14 +13591,28 @@ def _membership_scores(t, ms, prompt, first, start, n, y, actual, numerator, ori
     residual = _occupancy(start, n + extra, rank, g) - g
     excess = np.maximum(residual, 0)
     p90 = percentile(itl.tolist(), 0.9)
+    mixed_steps = sums(prompt)
+
+    def parts(tail):
+        def weight(values):
+            return (values[use][right] / y[use][right]).mean() if tail else values.sum() / y.sum()
+
+        return dict(
+            decode=dict(steps_per_token=weight(n - mixed_steps), ms_per_token=weight(elapsed - mixed)),
+            prompt=dict(steps_per_token=weight(mixed_steps), ms_per_token=weight(mixed)),
+            offset_ms=p90 - weight(elapsed) if tail else 0.,
+        )
+
     return dict(
+        pricing=dict(band=[0.89, 0.91], pooled_ms=elapsed.sum() / y.sum(), p90_ms=p90,
+                     pooled=parts(False), tail=parts(True)),
         span=span,
         throughput=numerator / span / g.shape[1],
         p90=p90,
         interactivity=1000 / p90,
         pooled=elapsed.sum() / y.sum(),
         passes=n.sum(),
-        mixed=sums(prompt).sum(),
+        mixed=mixed_steps.sum(),
         elapsed=elapsed.sum(),
         mixed_ms=mixed.sum(),
         excess=excess.sum(0),
@@ -13649,6 +13680,14 @@ def _membership(data, counters, forced, stop, replay, width, first_index=0):
         rounds=len(t),
         untimed_rows=g[-2:].sum() if ts else 0,
     )
+    weights = g.sum(1)
+    if ts:
+        weights[-2:] = 0
+    out["seen"] = {}
+    for field, mask in (("LD_ms", ~prompt), ("LM_ms", prompt)):
+        count = weights[mask].sum()
+        out["seen"][field] = np.average(ms[mask], weights=weights[mask]) if count else None
+        out["seen"][field + "_rows"] = count
     tests = out["tests"] = {}
 
     def check(name, i, n, clock=ms, extra=0):
