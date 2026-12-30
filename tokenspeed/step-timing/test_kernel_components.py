@@ -4785,3 +4785,34 @@ def test_symbol_sum_part_counts_only_the_parts_own_launches():
     assert draft["sym: gemm"] == 0.5 and draft["sym: markov"] == 0.25
     assert kc._record_rows(rec, (), sums, "kernel", "DSpark draft")["sym: gemm"] == 0.75
     assert draft["DSpark draft"] == 0.75 and draft["(idle)"] == 0.25
+
+
+def test_capture_dispatch_lag_and_grid(capsys):
+    def row(t, n, p=0):
+        return dict(t=t, g=[n]*8, p=[p]*8, active=8, ms=20)
+
+    def interval(ms, n=None):
+        x = dict(start_utc_epoch=ms/1000, start_ns=ms*10**6, wall_ms=20,
+                 type="decode-only" if n else "prefill-carrying", shape={"decode_requests": n})
+        return dict(start_utc_epoch=x["start_utc_epoch"], records=[dict(x) for _ in range(8)])
+
+    rows = [row(.01, 2), row(.03, 3, 42), row(.05, 4), row(.07, 4)]
+    passes = [interval(32, 2), interval(52)]
+    assert kc._capture_dispatches(passes, rows, 3) == rows[:2]
+    assert "alignment 0 2 2" in capsys.readouterr().out
+    passes[0]["records"][4]["shape"] = {"decode_requests": 3}
+    with pytest.raises(ValueError, match="0 compatible"):
+        kc._capture_dispatches(passes, rows, 3)
+    with pytest.raises(ValueError, match="2 compatible"):
+        kc._capture_dispatches([interval(32, 2)], [row(.01, 2)] * 4, 30)
+    with pytest.raises(ValueError, match="uninterrupted"):
+        kc._capture_dispatches([interval(32, 2), interval(54)], rows, 5)
+    with pytest.raises(ValueError, match="boundary"):
+        kc._capture_dispatches([interval(32, 2)], [*rows[:2], row(.09, 4)], 5)
+
+
+def test_capture_common_cells_exclude_unobserved_and_balance_repeats():
+    a, b = [dict(k=1, ms=2), dict(k=2, ms=6), dict(k=2, ms=6)], [dict(k=1), dict(k=2), dict(k=3)]
+    groups, control = kc._capture_cells([a, b], lambda r: r["k"])
+    assert kc._capture_means(groups, ["ms"]) == "4.0000"
+    assert control == [[b[0]], [b[1]]]

@@ -7278,7 +7278,7 @@ def _merge_prep(records, prep_ms, fragments_only=False):
 
 def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=None, slack_ms=50.0, max_lag_ms=600.0,
                 groups=None, windows=None, rebook=(), sums=(), prep_ms=0.0, min_tokens=1.0, basis="kernel",
-                sum_part=None, decode_rows=False, vllm_log=None):
+                sum_part=None, decode_rows=False, vllm_log=None, keep_records=False):
     """--step-bins: one side's data-parallel passes from its --step-records records (STEP_BINS_RULE). Returns
     (passes, info): each pass {window, start_ns, start_utc_epoch, ranks, tokens {rank: T}, rows {rank: decode rows},
     T, Tmax, tmax_rank, setter_rank, wall_ms, wall_spread_ms, log_ms, log_lag_ms, views {setter|mean|tmax: {row:
@@ -7392,6 +7392,8 @@ def step_passes(records, tol_us=5000.0, ranks=None, rounds=None, agent_ranks=Non
             names = sorted({q for g in per.values() for q in g})
             p["views"] = dict(setter=dict(per[p["setter_rank"]]), tmax=dict(per[p["tmax_rank"]]),
                               mean={q: sum(g.get(q, 0.0) for g in per.values()) / len(per) for q in names})
+            if keep_records:
+                p["records"] = sorted(c, key=lambda x: amap[x["agent"]])
             passes.append(p)
     if vllm_log is not None:
         info["windows"] = {}
@@ -7561,6 +7563,234 @@ def units_basis(ap, text, side):
     if len(basis) != 3:
         ap.error("--units-basis OUT,PRE,WALL_MS")
     return basis
+
+
+def _capture_dispatches(passes, rows, slack_ms):
+    """Align a contiguous DEP8 capture to a unique run by local kind and decode grid, then audit both clocks."""
+    def agrees(p, row):
+        if row["active"] != 8 or row["ms"] is None:
+            return False
+        for d, x in enumerate(p["records"]):
+            if row["p"][d]:
+                if x["type"] != "prefill-carrying":
+                    return False
+            elif x["type"] != "decode-only" or x["shape"].get("decode_requests") != row["g"][d]:
+                return False
+        return True
+
+    for a, b in zip(passes, passes[1:]):
+        if any(abs(x["start_ns"] + x["wall_ms"] * 1e6 - y["start_ns"]) > 1000
+               for x, y in zip(a["records"], b["records"])):
+            raise ValueError("dispatch alignment needs uninterrupted rank streams")
+    t = passes[0]["start_utc_epoch"]
+    starts = [j for j in range(len(rows) - len(passes) - 1)
+              if abs(rows[j + 1]["t"] - t) * 1000 <= slack_ms and
+              all(agrees(p, rows[j + i]) for i, p in enumerate(passes))]
+    if len(starts) != 1:
+        raise ValueError(f"{len(starts)} compatible dispatch sequences for {len(passes)} passes")
+    j = starts[0]
+    for shift in (-1, 0, 1):
+        if j + shift >= 0:
+            print("alignment", shift, sum(agrees(p, rows[j + i + shift]) for i, p in enumerate(passes)), len(passes))
+    for i, p in enumerate(passes, j):
+        edge = max(abs(x["start_utc_epoch"] + delta - rows[i + k]["t"]) * 1000
+                   for x in p["records"] for k, delta in ((1, 0), (2, x["wall_ms"] / 1000)))
+        if edge > slack_ms:
+            raise ValueError(f"dispatch boundary off by {edge:.3f} ms")
+        p.update(max_edge_ms=edge, iteration=i)
+    return rows[j:j + len(passes)]
+
+
+def _capture_join(engine, point, records, rows, slack_ms):
+    opts = {}
+    if engine == "T":
+        with (point / "server.stderr.log").open(errors="replace") as f:
+            ids = {int(pid): int(dp) for line in f if "rocprofv3_main" in line
+                   for pid, dp in re.findall(r"\[PID=(\d+)\].*--process-title tokenspeed::scheduler_\w+_dp(\d+)\b", line)}
+        ranks = {x["agent"]: ids[x["pid"]] for x in records}
+        if (len(ids) != 8 or len(ranks) != 8 or set(ranks.values()) != set(range(8))
+                or any(ranks[x["agent"]] != ids[x["pid"]] for x in records)):
+            raise ValueError("inconsistent scheduler IDs")
+        opts["agent_ranks"] = ranks
+    else:
+        opts.update(vllm_log=point / "server.stdout.log", prep_ms=100)
+    passes, info = step_passes(records, ranks=8, min_tokens=0, keep_records=True, slack_ms=slack_ms, **opts)
+    if engine == "V":
+        ranks = info["agent_ranks"]
+        indexed = {r["index"]: r for r in rows}
+        matched = [indexed[p["iteration"]] for p in passes]
+        for p, r in zip(passes, matched):
+            if any((p["rows"][d], p["tokens"][d]) != (r["g"][d], r["p"][d]) for d in range(8)):
+                raise ValueError("timer join disagrees with indexed stream")
+    else:
+        matched = []
+        for wi in sorted({p["window"] for p in passes}):
+            matched.extend(_capture_dispatches([p for p in passes if p["window"] == wi], rows, slack_ms))
+    print("join", engine, ranks, len(records), info["merged_prep"], info["few_ranks"], info["few_rank_records"],
+          info.get("dropped"), len(passes))
+    if len(set(map(id, matched))) != len(passes):
+        raise ValueError("duplicate round in capture")
+    for p, r in zip(passes, matched):
+        r["capture"] = p
+    return matched
+
+
+def _capture_cells(samples, key):
+    tables = []
+    for sample in samples:
+        table = defaultdict(list)
+        for row in sample:
+            table[key(row)].append(row)
+        tables.append(table)
+    common = sorted(set.intersection(*(set(t) for t in tables)))
+    return [[t[k] for k in common] for t in tables]
+
+
+def _capture_mass(rows):
+    return "%d:%d:%d:%.4f" % (len(rows), sum(r["G"] for r in rows), sum(r["P"] for r in rows),
+                              sum(r["ms"] or 0 for r in rows))
+
+
+def _capture_means(groups, fields):
+    # Equal weight per occupied cell and per round within that cell.
+    return " ".join(f"{statistics.mean(statistics.mean(r[f] for r in g) for g in groups):.4f}" for f in fields)
+
+
+def _capture_parts(label, groups, collective, ranks=False):
+    rows = [r for g in groups for r in g]
+    values = []
+    for r in rows:
+        p = r["capture"]
+        for d, x in enumerate(p["records"]):
+            v = dict(wall=x["wall_ms"], busy=x["busy_ms"], kernel=x["kernel_ms"], idle=x["idle_ms"],
+                     overlap=x["overlap_ms"], peer=x["parts"].get(PEER_WAIT, 0),
+                     collective=sum(s[1] for k, s in x["symbols"].items() if collective.search(k.split("\t", 1)[1])),
+                     G=r["g"][d], P=r["p"][d])
+            v["balance"] = v["wall"] - sum(x["parts"].values()) - v["idle"] + v["overlap"]
+            v["share_balance"] = v["busy"] - sum(x["parts_share"].values())
+            values.append(v)
+            x["account"] = v
+    fields = "G P wall kernel busy idle overlap peer collective".split()
+    if ranks:
+        for d in range(8):
+            print("rank", label, d, _capture_means([values[d::8]], fields))
+    cells = [[x for r in g for x in r["capture"]["records"]] for g in groups]
+    print("parts", label, len(rows), _capture_means([[x["account"] for x in c] for c in cells], fields),
+          "%.6g" % max(abs(v[f]) for v in values for f in ("balance", "share_balance")))
+    for name in sorted({k for c in cells for x in c for k in x["parts"]}):
+        raw, share = [statistics.mean(statistics.mean(x[k].get(name, 0) for x in c) for c in cells)
+                      for k in ("parts", "parts_share")]
+        print("piece", label, name, f"{raw:.4f} {share:.4f}")
+
+
+def _capture_summary(engine, rows, records, windows, coll):
+    span = sum(w["span_s"] for w in windows) * 1000
+    closed = sum(x["wall_ms"] for x in records)
+    kept = sum(r["capture"]["wall_ms"] for r in rows) * 8
+    print("span", engine, len(windows), "%.4f %.4f %.4f %.4f %.4f" % (span, closed, kept, span-closed, closed-kept))
+    for kind in sorted({r["kind"] for r in rows}):
+        sample = [r for r in rows if r["kind"] == kind]
+        for wi in ["all"] + sorted({r["capture"]["window"] for r in sample}):
+            sub = [r for r in sample if wi == "all" or r["capture"]["window"] == wi]
+            ps = [r["capture"] for r in sub]
+            print("trace", engine + kind, wi, _capture_mass(sub), ps[0]["iteration"], ps[-1]["iteration"],
+                  "%.4f %.4f %.4f %.4f %.4f %.4f" % (
+                      sum(p["wall_ms"] for p in ps), sum(r["alt"] for r in sub),
+                      max(p["max_edge_ms"] for p in ps), max(p["wall_spread_ms"] for p in ps),
+                      statistics.mean(abs(r["ms"] - r["capture"]["wall_ms"]) for r in sub),
+                      statistics.mean(abs(r["alt"] - r["capture"]["wall_ms"]) for r in sub)),
+                  sum(r["chunks"] for r in sub), sum(r["verify"] for r in sub),
+                  sum(sum(p.get("rejection_rows", {}).values()) for p in ps),
+                  sum(sum(p.get("query_slots", {}).values()) for p in ps))
+        print("range", engine + kind, *[(min(r[k] for r in sample), max(r[k] for r in sample))
+                                        for k in ("G", "gm", "P", "pm", "chunks")])
+        _capture_parts(engine + kind, [sample], coll, True)
+
+
+def _capture_compare(kind, samples, bl, collectives):
+    fields = "G gm P pm chunks ms".split()
+    for name, keys in (("pair", "TV"), ("all", "TVabcd"), ("T", "Tabt"), ("V", "Vcdv")):
+        selected = [samples[k] for k in keys]
+        for mode in ("vector", "exact", "totals", "ranks", "joint", "coarse", "wide"):
+            def key(r):
+                if mode == "totals":
+                    return r["G"], r["P"]
+                if mode == "coarse":
+                    return r["G"] // 64, r["P"] // 16384
+                if mode == "wide":
+                    return r["G"] // 128, r["gm"] // 32, r["P"] // 32768, r["pm"] // 8192
+                return bl._joint_key(r, mode, 1)
+
+            cells = _capture_cells(selected, key)
+            print("support", kind, name, mode, len(cells[0]),
+                  *[_capture_mass([r for g in groups for r in g]) for groups in cells])
+            if not cells[0]:
+                continue
+            for k, groups in zip(keys, cells):
+                print("mean", kind, name, mode, k, _capture_means(groups, fields + (["trace_ms"] if k in "TV" else [])))
+                if name == "pair" and mode in ("exact", "joint", "coarse", "wide"):
+                    _capture_parts(kind + mode + k, groups, collectives[k])
+    if not samples["T"] or not samples["V"]:
+        return
+    for peak in (False, True):
+        scales = dict(G=64, P=16384)
+        if peak:
+            scales.update(gm=16, pm=4096)
+        def distance(pair):
+            a, b = pair
+            return sum(abs(a[k] - b[k]) / w for k, w in scales.items())
+        pair = min(((a, b) for a in samples["T"] for b in samples["V"]), key=distance)
+        for engine, r in zip("TV", pair):
+            print("closest", kind, peak, distance(pair), engine, r["capture"]["iteration"], r["g"], r["p"],
+                  _capture_means([[r]], fields + ["trace_ms"]))
+            _capture_parts(kind + str(peak) + engine, [[r]], collectives[engine])
+
+
+def capture_work(captures, controls, slack_ms):
+    """Compare DEP8 step records to their own point and two untraced controls per engine at verify width six."""
+    from pathlib import Path
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
+    import batch_log as bl
+    samples, collectives = {}, {}
+    for eng, (point, trace, steps, parts), keys in zip("TV", captures, ("ab", "cd")):
+        collectives[eng] = re.compile(read_parts(parts)["collective_kernel"])
+        for key, path in zip(eng + keys, (point, *controls["TV".index(eng)])):
+            marks, rows, _, audit = bl.joint_point(Path(path), eng, 8, 6, 0.02)
+            print("point", key, *marks, *audit)
+            start, stop, end = (int(x) / 1e9 for x in marks)
+            send = [r for r in rows if r["t"] < stop]
+            for phase, group in (("send", send), ("drain", rows[len(send):])):
+                print("period", key, phase, _capture_mass(group),
+                      "%.3f" % ((stop-start if phase == "send" else end-stop)*1000 - sum(r["ms"] or 0 for r in group)))
+                for kind in sorted({r["kind"] for r in group}):
+                    sub = [r for r in group if r["kind"] == kind]
+                    print("mass", key, phase, kind, _capture_mass(sub),
+                          _capture_mass([r for r in sub if r["active"] < 8 or r["ms"] is None or r.get("short")]))
+            eligible = [r for r in send if r["active"] == 8 and r["ms"] is not None and not r.get("short")]
+            if key != eng:
+                samples[key] = eligible
+                continue
+            with open(steps) as f:
+                records = json.load(f)["records"]
+            with open(trace) as f:
+                windows = json.load(f)["windows"]
+            if (sum(a["steps"] for w in windows for a in w["by_type"].values()) != len(records)
+                    or any(not start <= w["steps_start_utc_epoch"] < w["steps_end_utc_epoch"] <= stop for w in windows)):
+                raise ValueError("need all closed records within sending")
+            matched = _capture_join(eng, Path(point), records, rows, slack_ms)
+            if any(r["t"] >= stop or r["active"] != 8 or r.get("short") for r in matched):
+                raise ValueError("ineligible captured round")
+            for r in matched:
+                r["trace_ms"] = r["capture"]["wall_ms"]
+            _capture_summary(eng, matched, records, windows, collectives[eng])
+            samples[eng] = matched
+            spans = [(w["steps_start_utc_epoch"] - 1, w["steps_end_utc_epoch"] + 1) for w in windows]
+            samples[eng.lower()] = [r for r in eligible if "capture" not in r and
+                                    not any(a <= r["t"] <= b for a, b in spans)]
+    for kind in ("D", "M"):
+        data = {k: [r for r in rs if r["kind"] == kind] for k, rs in samples.items()}
+        print("eligible", kind, *[k + "=" + _capture_mass(v) for k, v in data.items()])
+        _capture_compare(kind, data, bl, collectives)
 
 
 def main():
@@ -8005,7 +8235,16 @@ def main():
                     help="LDS bytes per workgroup (static + dynamic) by kernel symbol, a JSON object or a Triton cache "
                          "directory (repeatable; analyze_trace.py LDS_RULE): the parts table's and CSV's lds_bytes")
     ap.add_argument("--top", type=int, default=30, help="launch shapes listed in the --parts table")
+    ap.add_argument("--capture-work", nargs=4, action="append", metavar=("POINT", "TRACE_JSON", "STEPS", "PARTS"),
+                    help="DEP8 width six: compare captures at joint work and audit lag, closure and untraced support. "
+                         "Give TokenSpeed then vLLM, with all --step-records types, PID and clock. Uses --bins-slack-ms")
+    ap.add_argument("--controls", nargs=2, action="append", metavar=("H1", "H2"),
+                    help="--capture-work untraced points, once per engine in the same order")
     a = ap.parse_args()
+    if a.capture_work or a.controls:
+        if len(a.capture_work or []) != 2 or len(a.controls or []) != 2:
+            ap.error("need --capture-work and --controls twice each")
+        return capture_work(a.capture_work, a.controls, a.bins_slack_ms)
     if a.step_records_pids and not (a.trace and a.step_records):
         ap.error("--step-records-pids needs --trace and --step-records")
     if a.bins_vllm_log and not a.step_bins:

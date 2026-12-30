@@ -9004,6 +9004,32 @@ def _work_matches(hours, ref_start, ranks, width, detail):
                         print(k, kind, label, *(f"{r[k]:.2f}" for r in results))
 
 
+def joint_point(point, engine, ranks, width, tol, audit=False):
+    """Read the sending and drain boundaries and the complete dispatch or indexed event stream of one point."""
+    marks = re.findall(r"PhaseRecordsStats\(phase=CreditPhase.PROFILING, .*?\bstart_ns=(\d+), "
+                       r"sent_end_ns=(\d+), requests_end_ns=(\d+)", (point / "aiperf/aiperf.log").read_text())
+    if len(marks) != 1:
+        raise ValueError(f"{point}: need one profiling phase with sending and drain boundaries")
+    start, stop, end = (int(x) / 1e9 for x in marks[0])
+    holds = None
+    if engine == "T":
+        with (point / "server.stderr.log").open(errors="replace") as fh:
+            events = [e for e in parse_lines(l for l in fh if " batch." in l)
+                      if e["kind"] in ROUND_LINE_KINDS and start <= e["ts"] < end]
+        rows = _dispatch_work(events, ranks, width, tol)
+        summary = ("dispatch", len(events), len(rows), len(dp_rounds(events, tol / 10)) if audit else None)
+    elif engine == "V":
+        holds = []
+        with (point / "server.stdout.log").open(errors="replace") as fh:
+            steps, anchors, _ = parse_vllm_steps(fh, holds)
+        rows, indices = _timer_work(steps, start, end, ranks, width)
+        summary = ("index", indices["first"], indices["last"], indices["nearest_wrong_pairs"],
+                   indices["nearest_changed_rounds"], len(anchors), max(x["sync_us"] for x in anchors))
+    else:
+        raise ValueError(engine)
+    return marks[0], rows, holds, summary
+
+
 def joint_work_main(argv):
     import argparse
     from pathlib import Path
@@ -9033,28 +9059,11 @@ def joint_work_main(argv):
     for engine, points in (("T", a.tokenspeed), ("V", a.vllm)):
         for i, point in enumerate(points, 1):
             label = engine + str(i)
-            marks = re.findall(r"PhaseRecordsStats\(phase=CreditPhase.PROFILING, .*?\bstart_ns=(\d+), "
-                               r"sent_end_ns=(\d+), requests_end_ns=(\d+)", (point / "aiperf/aiperf.log").read_text())
-            if len(marks) != 1:
-                ap.error(f"{point}: need one profiling phase with sending and drain boundaries")
-            start, stop, end = (int(x) / 1e9 for x in marks[0])
-            print("phase", label, *marks[0])
-            holds = None
-            if engine == "T":
-                with (point / "server.stderr.log").open(errors="replace") as fh:
-                    events = [e for e in parse_lines(l for l in fh if " batch." in l)
-                              if e["kind"] in ROUND_LINE_KINDS and start <= e["ts"] < end]
-                rows = _dispatch_work(events, a.ranks, a.verify_rows, a.peer_tol_ms / 1000)
-                print("dispatch", label, len(events), len(rows), len(dp_rounds(events, a.peer_tol_ms / 10000)))
-                del events
-            else:
-                holds = []
-                with (point / "server.stdout.log").open(errors="replace") as fh:
-                    steps, anchors, _ = parse_vllm_steps(fh, holds)
-                rows, audit = _timer_work(steps, start, end, a.ranks, a.verify_rows)
-                print("index", label, audit["first"], audit["last"], audit["nearest_wrong_pairs"],
-                      audit["nearest_changed_rounds"], len(anchors), max(x["sync_us"] for x in anchors))
-                del steps
+            marks, rows, holds, summary = joint_point(point, engine, a.ranks, a.verify_rows, a.peer_tol_ms / 1000,
+                                                       audit=True)
+            start, stop, end = (int(x) / 1e9 for x in marks)
+            print("phase", label, *marks)
+            print(summary[0], label, *summary[1:])
             if a.audit_budget:
                 buckets = _work_buckets(point, engine)
                 print("ladder", label, buckets)
