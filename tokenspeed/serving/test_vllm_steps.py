@@ -127,6 +127,51 @@ def test_pool_audit_respects_timer_index(tmp_path, capsys) -> None:
         batch_log.pool_audit_main(args)
 
 
+def _request_work_point(point):
+    import log_fixtures as logs
+    root = point / "aiperf"
+    root.mkdir()
+    start, stop, end = [int(T0 + t) * 10**9 for t in (0, 2, 4)]
+    (root / "aiperf.log").write_text(f"PhaseRecordsStats(phase=CreditPhase.PROFILING, start_ns={start}, "
+                                     f"sent_end_ns={stop}, requests_end_ns={end})\n")
+    series = [dict(endpoint_url="engine", labels=dict(dp_rank=str(d)), stats=dict(total=3)) for d in (0, 1)]
+    metrics = {"tokenspeed:target_forward_dispatches": dict(type="counter", series=series)}
+    (root / "server_metrics_export.json").write_text(json.dumps(dict(
+        summary=dict(phase_time_ranges=dict(profiling=dict(start_ns=start, end_ns=end))),
+        metrics=metrics, warmup_metrics=metrics)))
+    records, lines = [], []
+    cancelled = "b" * 36
+    for d, rid in enumerate(("a" * 36, cancelled)):
+        md = dict(x_request_id=rid, request_start_ns=start, request_end_ns=end, was_cancelled=rid == cancelled)
+        lengths = dict(input_sequence_length=dict(value=20), usage_prompt_cache_read_tokens=dict(value=10),
+                       output_sequence_length=dict(value=6))
+        records.append(json.dumps(dict(metadata=md, metrics=lengths)))
+        lines += [logs.request_accepted(T0 + .1, rid, 20, max_new=6),
+                  logs.batch(T0 + .2, "Prefill", d, new_seq=1, new_token=10, cached_token=10, running_req=1),
+                  logs.batch(T0 + 1, "Decode", d, running_req=1),
+                  logs.batch(T0 + 2.5, "Decode", d, running_req=1),
+                  logs.finish_acc(T0 + 3, rid, 2.5), logs.request_finished(T0 + 3, rid, 20, 10, out=6)]
+    lines.append(f'auto-aborting request due to dropped stream request_id="chatcmpl-{cancelled}-0"\n')
+    (root / "profile_export.jsonl").write_text("\n".join(records))
+    (point / "server.stderr.log").write_text("".join(lines))
+    (point / "server.stdout.log").write_text(FIXTURE.read_text())
+    return [str(point), "--sent-end-ns", str(stop), "--ranks", "2"]
+
+
+def test_request_work_cli_cancelled_export_and_dropped_stream(tmp_path):
+    cmd = [sys.executable, str(HERE / "batch_log.py"), "request-work", *_request_work_point(tmp_path)]
+    ts = json.loads(subprocess.check_output(cmd))
+    assert ts["clients"]["cancelled"]["n"] == 1
+    assert ts["join"]["groups"]["failed/length"]["min_verifies_dispatched_before_stop"] == 1
+    assert ts["join"]["groups"]["drain/length"]["verifies"] == 2
+    assert ts["dispatch"]["sending"]["prompt"] == 20 and ts["dispatch"]["grace"]["rows"] == 2
+    assert ts["all_dispatch"]["lines"] == ts["counters"]["tokenspeed:target_forward_dispatches"] == 6
+    ref = json.loads(subprocess.check_output(cmd + ["--engine", "vllm"]))
+    assert ref["indices"] == [0, 39] and ref["all_dispatch"]["complete"] == 40
+    assert ref["dropped_streams"] == dict(lines=1, distinct=1, exported=1)
+    assert "join" not in ref
+
+
 def test_joint_support_requires_both_dimensions_and_tracks_rank_pairs():
     def row(g, p, ms):
         return batch_log._work_round(0, ms, g, p, 1, 2, 0, 6 * sum(g), ms, live=10)
