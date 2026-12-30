@@ -33,7 +33,8 @@ change, recorded in run.json tokenspeed_source_check (with --config they are pas
 job checks when it executes), and unless the server imports that checkout's tokenspeed and compiled packages built
 from it (TREE_CHECK_RULE, run.json tokenspeed_tree_check); with --emit-job JOB it writes the gpu-queue job that checks the client prerequisites
 and runs it, and runs nothing. infx-acceptance --result-dir DIR --engine ENGINE --output FILE writes the
-acceptance length an infx-agentic point achieved (InferenceX's reader over AIPerf's server_metrics_export.json).
+acceptance length an infx-agentic point achieved (InferenceX's reader over AIPerf's server_metrics_export.json), with
+each scraped endpoint's counts and the engine's own (ACCEPTANCE_ENDPOINT_RULE).
 gsm8k-dataset-pin --revision R --output FILE pins a gsm8k client's dataset at R in the Hugging Face cache in use
 (GSM8K_PIN_RULE). tree-check --tokenspeed-source TREE --require-tokenspeed-commit SHA [--require-clean-tokenspeed]
 [--pythonpath P] [--ts-bin TS] runs run's TokenSpeed source and tree checks alone, before any lease (TREE_CHECK_CLI_RULE):
@@ -4592,6 +4593,18 @@ def gsm8k_dataset_pin_command(revision: str, dataset: str, config: str, output: 
     return {**record, "fetched": fetched, "check_before": before.stderr.strip() if fetched else None}
 
 
+# What the acceptance record's counts are when AIPerf scraped more than one endpoint (dsv41-mi355-dep8-first-principles
+# r2-ref-replay: the reference's hours recorded 185990166 accepted drafts in 74098946 verifications, twice the
+# engine's own 92995083 in 37049473, because vllm-router's /metrics repeats the engine's).
+ACCEPTANCE_ENDPOINT_RULE = (
+    "accepted_draft_tokens and verifications are InferenceX's reader over every series of the export, so over every "
+    "endpoint AIPerf scraped: a router whose /metrics repeats the engine's counters (vllm-router beside the engine "
+    "endpoint --server-metrics names) doubles both, and acceptance_length, their ratio, is unchanged. endpoints is the "
+    "reader on each endpoint's series alone; engine_accepted_draft_tokens and engine_verifications count each "
+    "distinct endpoint reading once, the engine's own counts"
+)
+
+
 def infx_acceptance(result_dir: Path, inferencex: Path, engine: str = "tokenspeed") -> dict:
     """The acceptance length an infx-agentic point achieved, from AIPerf's server_metrics_export.json.
 
@@ -4600,6 +4613,8 @@ def infx_acceptance(result_dir: Path, inferencex: Path, engine: str = "tokenspee
     infx/results/agentic/spec_decode.py READERS[engine] (for TokenSpeed
     tokenspeed:spec_decode_num_accepted_tokens / tokenspeed:spec_decode_num_drafts), imported from
     the InferenceX checkout. acceptance_length is None, with a reason, when no export or no counter.
+    The same reader on each scraped endpoint's series gives `endpoints` and the engine's own counts
+    (ACCEPTANCE_ENDPOINT_RULE).
     """
     exports = sorted(result_dir.rglob("server_metrics_export.json"))
     record: dict = {
@@ -4611,6 +4626,10 @@ def infx_acceptance(result_dir: Path, inferencex: Path, engine: str = "tokenspee
         "acceptance_length": None,
         "reason": None,
         "reader": f"{inferencex}/inferencex-e2e/infx/results/agentic/spec_decode.py READERS[{engine!r}]",
+        "endpoints": None,
+        "engine_accepted_draft_tokens": None,
+        "engine_verifications": None,
+        "endpoint_rule": ACCEPTANCE_ENDPOINT_RULE,
     }
     if len(exports) != 1:
         record["reason"] = f"expected one server_metrics_export.json under {result_dir}, found {len(exports)}"
@@ -4622,21 +4641,35 @@ def infx_acceptance(result_dir: Path, inferencex: Path, engine: str = "tokenspee
     finally:
         sys.path.pop(0)
     counters: dict[str, list[tuple[dict[str, str], float]]] = {}
+    by_endpoint: dict[str, dict[str, list[tuple[dict[str, str], float]]]] = {}
     for name, metric in (json.loads(exports[0].read_text()).get("metrics") or {}).items():
         for series in metric.get("series") or []:
             total = (series.get("stats") or {}).get("total")
             if total is not None:
-                family = counters.setdefault(name.removesuffix("_total"), [])
-                family.append((series.get("labels") or {}, float(total)))
+                value = (series.get("labels") or {}, float(total))
+                counters.setdefault(name.removesuffix("_total"), []).append(value)
+                endpoint = by_endpoint.setdefault(str(series.get("endpoint_url") or ""), {})
+                endpoint.setdefault(name.removesuffix("_total"), []).append(value)
     reading = READERS[engine](counters)
     if reading is None or not reading[1]:
         record["reason"] = f"no {engine} verification counter (or zero verifications) in the export"
         return record
     accepted, verifications = reading
+    endpoints = []
+    for url, own in sorted(by_endpoint.items()):
+        own_reading = READERS[engine](own)
+        if own_reading is not None:
+            endpoints.append(
+                {"endpoint": url or None, "accepted_draft_tokens": own_reading[0], "verifications": own_reading[1]}
+            )
+    distinct = {(e["accepted_draft_tokens"], e["verifications"]) for e in endpoints}
     record.update(
         accepted_draft_tokens=accepted,
         verifications=verifications,
         acceptance_length=1.0 + accepted / verifications,
+        endpoints=endpoints,
+        engine_accepted_draft_tokens=sum(a for a, _ in distinct),
+        engine_verifications=sum(v for _, v in distinct),
     )
     return record
 
