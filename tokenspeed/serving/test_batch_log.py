@@ -23,6 +23,18 @@ import log_fixtures  # noqa: E402
 T = 1_800_000_000.0  # 2027-01-15T08:00:00Z, a whole second
 
 
+def test_joint_point_reports_profile_bounds_and_excludes_warmup(tmp_path):
+    (tmp_path / "aiperf").mkdir()
+    (tmp_path / "aiperf/aiperf.log").write_text(
+        "PhaseRecordsStats(phase=CreditPhase.PROFILING, phase_index=0, start_ns=1800000000000000000, "
+        "sent_end_ns=1800000001000000000, requests_end_ns=1800000002000000000)\n")
+    (tmp_path / "server.stderr.log").write_text("".join(
+        batch(T + i, "Decode", 0, running_req=1) for i in (-1, 0, 1, 2)))
+    marks, rows, _, _ = batch_log.joint_point(tmp_path, "T", 1, 6, .02)
+    assert tuple(map(int, marks)) == (1800000000000000000, 1800000001000000000, 1800000002000000000)
+    assert [r["t"] for r in rows] == [T, T + 1]
+
+
 def test_dispatch_exposure_lag_and_partial():
     def row(t, kind="Decode", n=2):
         return dict(ts=t, lines={i: dict(kind=kind, ts=t) for i in range(n)})

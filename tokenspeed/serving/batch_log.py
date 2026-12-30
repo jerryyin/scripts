@@ -9024,7 +9024,8 @@ def _profile_bounds(point):
 
 def joint_point(point, engine, ranks, width, tol, audit=False):
     """Read the sending and drain boundaries and the complete dispatch or indexed event stream of one point."""
-    start, stop, end = (ns / 1e9 for ns in _profile_bounds(point))
+    marks = _profile_bounds(point)
+    start, stop, end = (ns / 1e9 for ns in marks)
     holds = None
     if engine == "T":
         with (point / "server.stderr.log").open(errors="replace") as fh:
@@ -9041,7 +9042,7 @@ def joint_point(point, engine, ranks, width, tol, audit=False):
                    indices["nearest_changed_rounds"], len(anchors), max(x["sync_us"] for x in anchors))
     else:
         raise ValueError(engine)
-    return marks[0], rows, holds, summary
+    return tuple(map(str, marks)), rows, holds, summary
 
 
 def joint_work_main(argv):
