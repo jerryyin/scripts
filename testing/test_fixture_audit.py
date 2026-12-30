@@ -15,6 +15,9 @@ def test_reads_fixture():
 def test_child_process_is_audited_too():
     code = "open('fixtures/child.txt').read(); open('not-a-fixture.txt').read()"
     subprocess.run([sys.executable, "-c", code], cwd=Path(__file__).parent, check=True)
+def test_bare_name_opened_inside_fixtures():
+    subprocess.run([sys.executable, "-c", "open('bare.txt').read()"], cwd=Path(__file__).parent / "fixtures",
+                   check=True)
 """
 TEST_PLAIN = "def test_ok():\n    pass\n"
 
@@ -22,7 +25,7 @@ TEST_PLAIN = "def test_ok():\n    pass\n"
 def tree(tmp_path: Path) -> Path:
     t = tmp_path / "tree"
     (t / "fixtures").mkdir(parents=True)
-    for name, text in [("read.txt", "r\n"), ("child.txt", "c\n"), ("unread.txt", "u\n")]:
+    for name, text in [("read.txt", "r\n"), ("child.txt", "c\n"), ("bare.txt", "b\n"), ("unread.txt", "u\n")]:
         (t / "fixtures" / name).write_text(text)
     (t / "not-a-fixture.txt").write_text("n\n")
     (t / "test_reads.py").write_text(TEST_READS)
@@ -40,12 +43,13 @@ def test_counts_reads_and_lists_unread(tmp_path):
               sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "test_reads.py", "test_plain.py")
     assert r.returncode == 0, r.stdout + r.stderr
     logged = (t / "audit.log").read_text().splitlines()
-    assert sorted({p for p in logged if p.startswith(str(t))}) == [str(t / "fixtures" / "child.txt"), str(t / "fixtures" / "read.txt")]
+    assert sorted({p for p in logged if p.startswith(str(t))}) == [str(t / "fixtures" / "bare.txt"), str(t / "fixtures" / "child.txt"),
+                                                                    str(t / "fixtures" / "read.txt")]
     assert str(t / "not-a-fixture.txt") not in logged
     lines = [line for line in r.stderr.splitlines() if line.startswith("fixture-audit:")]
     assert lines[0].startswith("fixture-audit: ") and lines[0].endswith(' files read whose path contains "fixtures"')
     assert lines[1:] == [f"fixture-audit: unread {t / 'fixtures' / 'unread.txt'}",
-                         f"fixture-audit: {t / 'fixtures'}: 2 of 3 files read, 1 unread"]
+                         f"fixture-audit: {t / 'fixtures'}: 3 of 4 files read, 1 unread"]
 
 
 def test_log_starts_empty_and_command_status_is_kept(tmp_path):
