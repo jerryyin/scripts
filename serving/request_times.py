@@ -783,6 +783,47 @@ def stream_forecast(rows, turns, stop, gpus, grace_s, idle_s):
                 predicted=_feedback_summary(predicted, stop, gpus))
 
 
+def tree_idle_check(rows, turns, idle_s):
+    """How much later could the first tree-idle jump be, given other observed successes before this credit?"""
+    trees = _by(rows, "root")
+    for tree in trees.values():
+        tree.sort(key=lambda r: r["start"])
+    idle = round(idle_s * 1e9)
+    old, new = [], []
+    example = None
+    for stream in _by(rows, "sess").values():
+        stream.sort(key=lambda r: r["start"])
+        for prev, r in zip(stream, stream[1:]):
+            if r["turn"] != prev["turn"] + 1:
+                continue
+            t, duration, _ = turns[prev["source"]]
+            delay = round((turns[r["source"]][0] - t - duration) * 1e9)
+            if delay <= idle:
+                continue
+            base = prev["end"] + idle
+            deadline = prev["end"] + delay
+            earliest = base
+            resets = []
+            for peer in trees[r["root"]]:
+                if peer["start"] >= min(earliest, deadline, r["credit"]):
+                    break
+                if peer["sess"] != r["sess"] and peer["end"] + idle > earliest:
+                    earliest = peer["end"] + idle
+                    resets.append(peer)
+            old.append(r["start"] - base)
+            new.append(r["start"] - min(earliest, deadline))
+            if example is None and len(resets) == 1 and earliest < deadline and old[-1] > 1e9 and abs(new[-1]) < 1e7:
+                peer = resets[0]
+                example = dict(root=r["root"], sources=[prev["source"], peer["source"], r["source"]],
+                               previous_end=prev["end"], peer_start=peer["start"], peer_end=peer["end"],
+                               credit=r["credit"], start=r["start"], raw_s=delay / 1e9)
+    return dict(long_pairs=len(old), later_by_1s=sum(x > 1e9 for x in old),
+                later_s=sum(max(x, 0) for x in old) / 1e9, shifted=sum(x != y for x, y in zip(old, new)),
+                tree_later_by_1s=sum(x > 1e9 for x in new), tree_earlier_by_1s=sum(x < -1e9 for x in new),
+                tree_later_s=sum(max(x, 0) for x in new) / 1e9, tree_earlier_s=-sum(min(x, 0) for x in new) / 1e9,
+                example=example)
+
+
 def selection_bounds(donor, target):
     """Extrema under maximal matching by source turn, allowing arbitrary pairing of repeat visits."""
     a, b = _by(donor, "source"), _by(target, "source")
@@ -881,6 +922,7 @@ def feedback(points, corpus, grace_s, idle_s):
                             forecast=stream_forecast(rows, turns, stop, gpus, grace_s, idle_s)))
     for i, result in enumerate(results):
         result["to"] = results[1 - i]["label"]
+        result["tree_idle"] = tree_idle_check(hours[i][1], turns, idle_s)
         result["selection"] = selection_bounds(hours[i][1], hours[1 - i][1])
         other = results[1 - i]["measured"]
         result["error"] = {key: result["forecast"]["predicted"][key] - other[key]
