@@ -437,7 +437,7 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            Join AIPerf exports to server finishes, including unexported work. NS is the profiling sent_end_ns in
            aiperf.log. Use a drained warmup and a log with every dispatch and full precision acceptance averages.
            vLLM defaults to indexed dispatch and endpoint totals. With --events-dir DIR --requests-out FILE
-           [--batches-out FILE], join the closed step observer instead. NS defaults to the recorded sending end then.
+           [--batches-out FILE], join the closed engine observer instead. NS defaults to the recorded sending end then.
            With --membership, test per-rank allocations on synthetic overlap runs, including indexed vLLM
            timers with sticky correlation-ID routing. See README for assumptions and counter checks.
        batch_log.py startup LOG [--engine tokenspeed|vllm] [--json]
@@ -9542,7 +9542,7 @@ def aiperf_request_records(export, chunks=False, work=False, gap_summary=False):
     return list(_iter_aiperf_request_records(export, chunks, work, gap_summary=gap_summary))
 
 
-def _iter_aiperf_request_records(export, chunks=False, work=False, timestamps=False, gap_summary=False):
+def _iter_aiperf_request_records(export, chunks=False, work=False, timestamps=False, gap_summary=False, attempts=False):
     import json
     with open(export) as fh:
         for line in fh:
@@ -9568,6 +9568,8 @@ def _iter_aiperf_request_records(export, chunks=False, work=False, timestamps=Fa
             if chunks:
                 row.update({"osl": val("output_sequence_length") or 0, "itl_ms": val("inter_token_latency"),
                             "icl_ms": val("inter_chunk_latency") or []})
+            if attempts:
+                row.update(phase_index=md.get("phase_index"), credit=md.get("session_num"))
             if timestamps:
                 row.update(start_ns=md.get("request_start_ns"), end_ns=md.get("request_end_ns"))
             yield row
@@ -13217,6 +13219,671 @@ def vllm_observer_join(point, events, ranks, width, windows, requests_out, batch
         return summary
 
 
+def _ts_events(path, rank, pid, control):
+    import json
+    closed, last = False, 0
+    with path.open("rb") as stream:
+        for seq, line in enumerate(stream, 1):
+            e = json.loads(line)
+            if (not line.endswith(b"\n") or closed or e["dropped"] != 0
+                    or (e["v"], e["rank"], e["pid"], e["seq"]) != (1, rank, pid, seq)
+                    or type(e["mono_ns"]) is not int or type(e["wall_ns"]) is not int
+                    or e["mono_ns"] < last or e["wall_ns"] <= 0
+                    or (control and (e["dp"] != rank or (seq == 1) != (e["event"] == "open")))):
+                raise ValueError(f"{path.name}:{seq}: identity, clock, partial line, sequence or drops")
+            closed, last = e["event"] == "close", e["mono_ns"]
+            yield e
+    if not closed:
+        raise ValueError(f"{path.name}: missing close")
+
+
+def _ts_index(db, dp, pid, control, forward, ranks, width, summary):
+    """Index launches first. Active forwards can be written after a later idle forward."""
+    import json
+    stats = summary["ranks"][dp] = collections.Counter()
+    launched = dispatched = 0
+    for e in _ts_events(forward, dp, pid, False):
+        f = e["forward"]
+        if e["event"] == "close":
+            if f is not None or e["dispatched"] != launched or dispatched > launched:
+                raise ValueError(f"rank {dp}: forward trailer count")
+            continue
+        if (e["event"] != "forward" or not 1 <= f["index"] <= e["dispatched"] or e["dispatched"] < dispatched
+                or not 0 < f["mono_ns"] <= f["submitted_ns"] <= e["mono_ns"] or f["wall_ns"] <= 0):
+            raise ValueError(f"rank {dp}: invalid launch")
+        a, b = f["sync_begin_ns"], f["sync_end_ns"]
+        if f["rows"]:
+            if not f["submitted_ns"] <= a <= b <= e["mono_ns"]:
+                raise ValueError(f"rank {dp}: copy clock")
+            stats["copy_wait_ns"] += b - a
+        elif a is not None or b is not None:
+            raise ValueError(f"rank {dp}: idle copy")
+        stats["submit_ns"] += f["submitted_ns"] - f["mono_ns"]
+        for key in ("decode", "prefill"):
+            stamp = f[key + "_ns"]
+            if (stamp is None) != (f[key] is None) or (stamp is not None and not f["mono_ns"] <= stamp <= f["submitted_ns"]):
+                raise ValueError(f"rank {dp}: {key} graph clock")
+        db.execute("insert into launch values(?,?,?)", (dp, f["index"], json.dumps(f)))
+        launched += 1
+        dispatched = e["dispatched"]
+
+    i, previous, agreement, phase = 0, 0, None, "serve"
+    for e in _ts_events(control, dp, pid, True):
+        event = e["event"]
+        stats[event] += 1
+        if event == "phase":
+            phase = e["phase"]
+        if (event not in ("agreement", "dispatch", "verify", "commit")
+                and not (event == "finish" and e["from_verify"]) and e["index"] != i):
+            raise ValueError(f"rank {dp}: stale {event} marker")
+        if (phase not in ("startup", "serve") or e["phase"] != phase
+                or (event == "open" and e["verify_width"] != width)):
+            raise ValueError(f"rank {dp}: unexpected phase or verify width")
+        if event == "agreement":
+            if agreement or e["index"] != i + 1 or not 0 < e["begin_ns"] <= e["returned_ns"] <= e["mono_ns"]:
+                raise ValueError(f"rank {dp}: agreement order or clock")
+            agreement = [e[k] for k in ("tokens", "sizes", "extends")]
+            if any(len(v) != ranks for v in agreement) or not any(agreement[0]):
+                raise ValueError(f"rank {dp}: invalid agreement")
+            stats["agreement_ns"] += e["returned_ns"] - e["begin_ns"]
+        elif event == "dispatch":
+            i += 1
+            rows, inputs, n = e["rows"], e["input"], len(e["prompt"])
+            if (not agreement or e["index"] != i or len(rows) != len(inputs) or n > len(rows)
+                    or e["idle"] != (not rows) or len(e["prefix"]) != n or len(e["replay"]) != n
+                    or any(x <= 0 for x in inputs) or any(x != width for x in inputs[n:])
+                    or [v[dp] for v in agreement] != [sum(inputs), len(rows), n]
+                    or [j for j, rid in e["unresolved"]] != [j for j, r in enumerate(rows) if r is None]):
+                raise ValueError(f"rank {dp} index {i}: dispatch differs from agreement or row layout")
+            rec = db.execute("select data from launch where dp=? and i=?", (dp, i)).fetchone()
+            f = json.loads(rec[0]) if rec else None
+            if (not f or (phase, len(rows)) != (f["phase"], f["rows"]) or f["mono_ns"] <= previous
+                    or (not rows and f["first_id"] is not None)
+                    or (rows and rows[0] and rows[0][0] != f["first_id"])):
+                raise ValueError(f"rank {dp} index {i}: missing or mismatched forward")
+            previous = f["mono_ns"]
+            stats["idle"] += int(e["idle"])
+            stats["unresolved"] += len(e["unresolved"])
+            stats["inputs"] += sum(inputs)
+            stats["decode_rows"] += len(rows) - n
+            stats["chunks"] += n
+            stats["prompt_tokens"] += sum(inputs[:n])
+            stats["decode_graph"] += int(f["decode"] is not None)
+            stats["prefill_graph"] += int(f["prefill"] is not None)
+            if f["decode"] is not None:
+                size = f["decode"][1]
+                if size < len(rows):
+                    raise ValueError(f"rank {dp} index {i}: undersized decode graph")
+                stats["decode_padding_rows"] += size - len(rows)
+            if rows:
+                db.execute("insert into active_batch values(?,?,?,?,?,?)",
+                           (dp, i, e["wall_ns"], len(rows), n, sum(inputs)))
+            vectors = json.dumps(agreement)
+            if dp == 0:
+                mixed = sum(agreement[2])
+                kind = ("M" if sum(agreement[1]) > mixed else "P") if mixed else "D"
+                db.execute("insert into rounds(i,phase,vectors,t,kind) values(?,?,?,?,?)",
+                           (i, phase, vectors, e["wall_ns"], kind))
+            elif not db.execute("update rounds set t=min(t,?) where i=? and phase=? and vectors=?",
+                                (e["wall_ns"], i, phase, vectors)).rowcount:
+                raise ValueError(f"rank {dp} index {i}: peer disagreement")
+            agreement = None
+        elif event == "admit":
+            if e["id"] <= 0 or not e["rid"]:
+                raise ValueError("invalid admission")
+            db.execute("insert into admissions values(?,?,?,?)", (dp, e["id"], e["rid"], _ts_wire(e["rid"])))
+        elif event == "close":
+            if agreement or i != launched or e["index"] != i or not i or i != summary.setdefault("rounds", i):
+                raise ValueError(f"rank {dp}: incomplete dispatch or unequal rank counts")
+        elif event == "apply":
+            hi = e["wall_ns"]
+            db.execute("insert into updates values(?,?,?)", (dp, hi-e["mono_ns"]+e["begin_ns"], hi))
+        elif event not in ("open", "phase", "verify", "commit", "abort", "finish", "send",
+                           "load", "reduce_load", "plan"):
+            raise ValueError(f"rank {dp}: unknown event {event}")
+
+
+def _ts_wire(rid):
+    # The gateway appends a UUID. Do not truncate arbitrary identifiers to 36 characters.
+    uuid = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+    match = re.fullmatch(f"({uuid})-{uuid}", rid)
+    return match[1] if match else rid
+
+
+def _ts_log_clock(db, path, ranks, width, windows, summary):
+    """Pair the profile log in local dispatch order. Idle ranks emit no batch line."""
+    start, end = windows[1][1], windows[-1][2]
+    sql = "select i,t,rows,chunks,inputs from active_batch where dp=? and t>=? and t<? order by i"
+    batches = [iter(db.execute(sql, (dp, start, end))) for dp in range(ranks)]
+    with path.open(errors="replace") as stream:
+        for line in stream:
+            if " batch." not in line:
+                continue
+            e = parse_line(line)
+            if not e or e["kind"] not in ROUND_LINE_KINDS:
+                continue
+            t = round(e["ts"] * 1e9)
+            if not start <= t < end:
+                continue
+            dp = e["dp_rank"]
+            item = next(batches[dp], None)
+            if not item or item[2:] != (e["running"], e.get("new_seq", 0), line_moe_rows(e, width)):
+                raise ValueError(f"rank {dp}: profile log and indexed batch differ at {t}")
+            i, stamp = item[:2]
+            stats = summary["ranks"][dp]
+            stats["log_lines"] += 1
+            stats["max_stamp_delta_ns"] = max(stats["max_stamp_delta_ns"], abs(t-stamp))
+            db.execute("update rounds set logged=min(coalesce(logged,?),?) where i=?", (t, t, i))
+    if any(next(it, None) for it in batches):
+        raise ValueError("missing profile batch log lines")
+    db.execute("update rounds set t=logged where logged is not null")
+
+
+def _ts_clock(db, windows, summary):
+    """The same lag as dp_rounds, keyed by consensus index instead of nearest timestamps."""
+    import json
+    start, end = windows[1][1], windows[-1][2]
+    prev, sums = 0, collections.Counter()
+    query = """select r.i,r.t,r.kind,r.vectors,a.t,b.t,r.phase,a.phase,b.phase
+               from rounds r left join rounds a on a.i=r.i+? left join rounds b on b.i=r.i+? order by r.i"""
+    for i, t, kind, vectors, lo, hi, phase, first, last in db.execute(query, (ROUND_LAG, ROUND_LAG + 1)):
+        if t <= prev:
+            raise ValueError(f"non-increasing dispatch clock at index {i}")
+        prev = t
+        window = next((name for name, a, b in windows if a <= t < b), "outside")
+        key = phase + "/" + window + "/" + kind
+        stats = summary["dispatch"][key]
+        tokens, sizes, extends = json.loads(vectors)
+        stats.update(rounds=1, rows=sum(sizes)-sum(extends), chunks=sum(extends), inputs=sum(tokens))
+        if hi is None or phase != first or phase != last or (start <= t < end <= hi):
+            lo = hi = None
+            stats["untimed"] += 1
+            stats["untimed_rows"] += sum(sizes) - sum(extends)
+        else:
+            stats["lag_ns"] += hi - lo
+        db.execute("update rounds set lo=?,hi=?,window=?,elapsed=?,mixed=?,untimed=? where i=?",
+                   (lo, hi, window, sums["elapsed"], sums["mixed"], sums["untimed"], i))
+        if hi is None:
+            sums["untimed"] += 1
+        else:
+            sums["elapsed"] += hi - lo
+            sums["mixed"] += (hi - lo) * (kind != "D")
+        if kind != "D" and phase == "serve" and start <= t < end and hi is not None:
+            db.execute("insert into openings values(?,?)", (hi, i + 1))
+
+
+def _ts_clients(db, point, credits, stop, summary):
+    import json
+    if credits:
+        db.execute("attach database ? as credit", (credits.resolve(strict=True).as_uri() + "?mode=ro&immutable=1",))
+        for row in db.execute("""select phase_index,credit,request,result_request,disposition,cancelled,error,
+                                        included,content_count,partial,response_id,response_header from credit.lifecycle"""):
+            summary["counts"]["attempts"] += 1
+            if row[2] is None:
+                summary["counts"]["attempts_without_request"] += 1
+                continue
+            attempt = dict(zip(("phase_index", "credit", "request", "result_request", "disposition", "cancelled",
+                                "error", "included", "content_count", "partial", "response_id", "response_header"), row))
+            db.execute("insert into client(id,attempt) values(?,?)", (row[2], json.dumps(attempt)))
+    records = _iter_aiperf_request_records(point / "aiperf/profile_export.jsonl", work=True, timestamps=True,
+                                           gap_summary=True, attempts=True)
+    for r in records:
+        key = r["x_request_id"]
+        summary["counts"]["exports"] += 1
+        summary["counts"]["scored_exports"] += int(_export_group(r, stop) in ("sending", "drain"))
+        if not key:
+            if credits:
+                raise ValueError("missing export identity with credit database")
+            summary["unmatched_exports"][_export_group(r, stop)] += 1
+            continue
+        if credits:
+            identity = db.execute("select phase_index,credit from credit.exports where request=?", (key,)).fetchone()
+            if identity != (r["phase_index"], r["credit"]):
+                raise ValueError(f"wrong credit database for {key}")
+        db.execute("insert or ignore into client(id) values(?)", (key,))
+        if not db.execute("update client set record=? where id=? and record is null", (json.dumps(r), key)).rowcount:
+            raise ValueError(f"ambiguous exported ID {key}")
+    if credits and db.execute("select count(*) from credit.exports").fetchone()[0] != summary["counts"]["exports"]:
+        raise ValueError("credit/export counts differ")
+
+
+def _ts_admit(db, dp, e, stop):
+    import json
+    rid, key = e["rid"], _ts_wire(e["rid"])
+    matches = db.execute("select id,record,attempt from client where id in (?,?)", (rid, key)).fetchall()
+    r = attempt = None
+    bridge = "absent"
+    if matches:
+        x, record, credit = matches[0]
+        if len(matches) > 1 or db.execute(
+                "select count(*) from admissions where rid=? or wire=?", (x, x)).fetchone()[0] != 1:
+            bridge = "ambiguous"
+        else:
+            bridge = "exact" if x == rid else "gateway_uuid"
+            r = json.loads(record) if record else None
+            attempt = json.loads(credit) if credit else None
+            db.execute("update client set used=1 where id=?", (x,))
+    group = _export_group(r, stop) if r else "unexported" if attempt else "unmatched"
+    return dict(dp=dp, id=e["id"], rid=rid, phase=e["phase"], admit_ns=e["wall_ns"], prompt=e["prompt"],
+                limit=e["limit"], pending_abort=e["pending_abort"], client=r, attempt=attempt, bridge=bridge,
+                group=group, totals=collections.Counter(), exposure=collections.defaultdict(collections.Counter),
+                committed=0, verifies=0, cached=0, finish=None, inflight=0)
+
+
+def _ts_row(req, dispatch, j, result, raw, flags, step, windows, width, graph, apply_ns):
+    """Use commit deltas, never the stale context at dispatch, to classify each returned row."""
+    i, kind, lo, hi, phase = step
+    _, context, computed, cache = dispatch["rows"][j]
+    n = dispatch["input"][j]
+    prompt = j < len(dispatch["prompt"])
+    totals = req["totals"]
+    if result is None:
+        end = req["finish"]
+        if not end:
+            raise ValueError(f"index {i}: vanished admission {req['id']}")
+        retired = not end["from_verify"] or end["index"] != i
+        result = [end[k] for k in ("committed", "verifies", "cached")]
+    else:
+        if req["finish"]:
+            raise ValueError(f"index {i}: commit after finish")
+        retired = False
+    out, verifies, cached = result
+    delta, verified = out - req["committed"], verifies - req["verifies"]
+    if (min(context, computed, cache, delta, raw, flags) < 0 or delta > raw or cached < req["cached"]
+            or verified not in (0, 1) or (verified and (prompt or retired or flags & 2))
+            or (retired and delta) or (not prompt and raw > width)):
+        raise ValueError(f"index {i}: invalid output or verification counters")
+    req.update(committed=out, verifies=verifies, cached=cached)
+    totals.update(raw=raw, flagged=int(bool(flags)), context_sum=context, computed_sum=computed, prior_cache_sum=cache)
+    if prompt:
+        prefix, again, full = (dispatch[k][j] for k in ("prefix", "replay", "prompt"))
+        if min(prefix, again) < 0 or again > n or full != req["prompt"]:
+            raise ValueError(f"index {i}: invalid prompt chunk")
+        totals.update(chunks=1, prompt=n, replay=again, new=n-again)
+        req.setdefault("prefix", prefix)
+        req["last_chunk"] = i
+        category = "prompt"
+    else:
+        totals.update(rows=1, gen_tokens=n, verified=verified, padding=int(bool(flags & 2)))
+        if verified:
+            category = "verified"
+            req.setdefault("first_verify", i)
+            if i != req["first_verify"] + verifies - 1:
+                totals["noncontiguous"] += 1
+            req["last_verify"] = i
+            totals.update(raw_verified=raw, clipped=raw-delta, retained=delta, clipped_rows=int(raw > delta))
+            totals[f"draw_{raw}"] += 1
+        else:
+            category = "discarded"
+            totals["discarded"] += 1
+            req["last_discard"] = i
+    if not verified:
+        totals["unused_samples"] += raw - delta
+    bucket = req["exposure"][category + "/" + kind]
+    bucket["rows"] += 1
+    bucket[phase + "_dispatch"] += 1
+    bucket[graph] += 1
+    if apply_ns:
+        bucket["apply_overlap_ns"] += apply_ns
+    if hi is None:
+        bucket["untimed"] += 1
+        return
+    bucket["lag_ns"] += hi - lo
+    for name, start, stop in windows:
+        if lo < stop and start < hi:
+            bucket[name + "_ns"] += min(hi, stop) - max(lo, start)
+    client = req["client"]
+    if client and client["start_ns"] and client["end_ns"] and client["ttft_s"] is not None:
+        first = client["start_ns"] + round(client["ttft_s"] * 1e9)
+        bucket["after_first_ns"] += max(0, min(hi, client["end_ns"]) - max(lo, first))
+
+
+def _ts_compare(db, req, replay, summary):
+    """Test the terminal and nearest-first openings against actual, individually verified indices."""
+    r, end, totals = req["client"], req["finish"], req["totals"]
+    if not end:
+        return
+    stats = summary["model"]
+    count = req["verifies"]
+    actual = req.get("first_verify")
+    scored = req["group"] in ("sending", "drain")
+    stats["finished"] += 1
+    stats["scored"] += int(scored)
+    stats["incomplete_delivery"] += int(req["incomplete"])
+    if r:
+        for key, value in (("isl", req["prompt"]), ("osl", req["committed"]), ("cache_read", req["cached"])):
+            if r[key] is not None:
+                stats[key + "_mismatches"] += int(r[key] != value)
+    observed = collections.Counter()
+    for key, exposure in req["exposure"].items():
+        if key.startswith("verified/"):
+            observed.update(exposure)
+            if key != "verified/D":
+                observed["mixed_ns"] += exposure["lag_ns"]
+    check = req["model"] = dict(verified_ns=observed["lag_ns"], mixed_ns=observed["mixed_ns"],
+                                untimed=observed["untimed"], contiguous=not totals["noncontiguous"],
+                                prompt_delta=totals["prompt"] - (req["prompt"] - max(0, req["cached"] - replay)),
+                                replay_delta=totals["replay"] - min(req["cached"], replay))
+    if req["phase"] != "serve" or req["group"] == "warmup":
+        return
+    if scored and r["cid"]:
+        db.execute("insert or ignore into sessions values(?,?)", (r["cid"], req["dp"]))
+    finish = db.execute("select i from rounds where t>=? order by t limit 1", (end["wall_ns"],)).fetchone()
+    opening = None
+    if scored and r["start_ns"] and r["ttft_s"] is not None:
+        first = r["start_ns"] + round(r["ttft_s"] * 1e9)
+        candidates = [db.execute(f"select t,i from openings where t{op}? order by t {order} limit 1",
+                                 (first,)).fetchone() for op, order in (("<=", "desc"), (">", "asc"))]
+        nearest = min((v for v in candidates if v), key=lambda v: abs(v[0] - first), default=None)
+        opening = nearest[1] if nearest else None
+    check["trailing"] = totals["discarded"] == 1 and req.get("last_discard") == req.get("last_chunk", -1) + count + 1
+    check["prompt_adjacent"] = not count or actual == req.get("last_chunk", -1) + 1
+    cohort = "scored" if scored else "other"
+    for key in ("trailing", "prompt_adjacent", "contiguous"):
+        stats[cohort + "_" + key + "_miss"] += int(not check[key])
+    for key in ("prompt_delta", "replay_delta"):
+        stats[cohort + "_" + key + "_miss"] += int(check[key] != 0)
+    if summary["forced"] is not None:
+        low, high = math.floor(summary["forced"]), math.ceil(summary["forced"])
+        check["outside_draw_support"] = count - sum(totals[f"draw_{n}"] for n in range(low, high + 1))
+        stats[cohort + "_outside_draw_support"] += check["outside_draw_support"]
+    for name, start in (("terminal", finish[0] - 1 - count if finish else None), ("first", opening)):
+        if start is None:
+            stats[cohort + "_" + name + "_missing"] += 1
+            continue
+        test = check[name] = dict(start=start, actual=actual, count=count)
+        if count:
+            test["matches"] = actual == start and check["contiguous"]
+            stats[cohort + "_" + name + "_miss"] += int(not test["matches"])
+        pair = db.execute("""select b.elapsed-a.elapsed,b.mixed-a.mixed,b.untimed-a.untimed
+                             from rounds a join rounds b on b.i=a.i+? where a.i=?""", (count, start)).fetchone()
+        if pair and not pair[2]:
+            test.update(lag_ns=pair[0], mixed_ns=pair[1])
+            if not observed["untimed"]:
+                test.update(error_ns=pair[0]-observed["lag_ns"], mixed_error_ns=pair[1]-observed["mixed_ns"])
+                stats[cohort + "_" + name + "_absolute_ns"] += abs(test["error_ns"])
+        else:
+            stats[cohort + "_" + name + "_untimed"] += 1
+    if (scored and r["osl"] and r["osl"] > 1 and r["itl_ms"] is not None and not req["incomplete"]
+            and not observed["untimed"] and req["committed"] == r["osl"] and count and "lag_ns" in check.get("first", {})):
+        y = r["osl"] - 1
+        db.execute("insert into tail values(?,?,?,?,?)", (req["dp"], req["id"], r["itl_ms"],
+                   observed["lag_ns"] / 1e6 / y, check["first"]["lag_ns"] / 1e6 / y))
+
+
+def _ts_control(db, dp, pid, path, windows, width, replay, summary, detail):
+    import json
+    active, pending, released = {}, {}, collections.defaultdict(collections.deque)
+    stop = windows[1][2]
+    counts, committing = summary["counts"], None
+
+    def save(req, closing=False):
+        end, totals = req["finish"], req["totals"]
+        if not closing and (not end or req["inflight"] or totals["delivered"] < end["streamed"]
+                            or (end["terminal"] and not req.get("terminal_send"))):
+            return
+        if end and (req["committed"], req["verifies"], req["cached"]) != (
+                end["committed"], end["verifies"], end["cached"]):
+            raise ValueError(f"rank {dp}: finish counters differ for {req['id']}")
+        req["incomplete"] = (not end or totals["delivered"] != end["streamed"]
+                             or (end["terminal"] and not req.get("terminal_send")))
+        counts["incomplete"] += int(req["incomplete"])
+        counts["unfinished"] += int(not end)
+        counts["matched_exports"] += int(req["client"] is not None)
+        counts["ambiguous"] += int(req["bridge"] == "ambiguous")
+        _ts_compare(db, req, replay, summary)
+        group = req["group"]
+        summary["groups"][group].update(totals)
+        summary["groups"][group].update(requests=1, output=req["committed"], cached=req["cached"])
+        for kind, bucket in req["exposure"].items():
+            summary["exposure"][group + "/" + kind].update(bucket)
+        db.execute("insert into finished values(?,?,?)", (dp, req["id"], json.dumps(req)))
+        del active[req["id"]]
+
+    for e in _ts_events(path, dp, pid, True):
+        event, i = e["event"], e["index"]
+        if detail and event in ("agreement", "send", "abort", "finish"):
+            print(json.dumps(e), file=detail)
+        if event == "admit":
+            active[e["id"]] = _ts_admit(db, dp, e, stop)
+            counts["admissions"] += 1
+            counts["pending_abort"] += int(e["pending_abort"])
+        elif event == "abort":
+            if e["id"] is None:
+                counts["abort_without_id"] += 1
+            else:
+                req = active[e["id"]]
+                if e["rid"] != req["rid"]:
+                    raise ValueError("wrong abort identity")
+                req["abort"] = e
+                req["totals"]["aborts"] += 1
+        elif event == "dispatch":
+            if e["idle"]:
+                if detail:
+                    launch, = db.execute("select data from launch where dp=? and i=?", (dp, i)).fetchone()
+                    print(json.dumps(dict(dispatch=e, forward=json.loads(launch))), file=detail)
+                continue
+            ids = set()
+            for row in e["rows"]:
+                if row is not None:
+                    req = active[row[0]]
+                    if row[0] in ids or req["finish"]:
+                        raise ValueError(f"rank {dp}: repeated or retired admission in dispatch {i}")
+                    if row[1] != req["prompt"] + req["committed"] or row[3] != req["cached"]:
+                        raise ValueError(f"rank {dp} index {i}: stale context or cache for {row[0]}")
+                    ids.add(row[0])
+                    req["inflight"] += 1
+            pending[i] = e
+        elif event == "verify":
+            if (committing is not None or i not in pending or i != next(iter(pending))
+                    or not 0 < e["begin_ns"] <= e["returned_ns"] <= e["mono_ns"]):
+                raise ValueError(f"rank {dp}: out-of-order verification {i}")
+            committing = e
+        elif event == "finish":
+            if e["from_verify"] and (not committing or committing["index"] != i):
+                raise ValueError(f"rank {dp}: wrong finish index {i}")
+            if e["id"] == 0:
+                counts["rejected"] += 1
+            else:
+                req = active[e["id"]]
+                if req["finish"] or req["rid"] != e["rid"] or not 0 <= e["streamed"] <= e["committed"]:
+                    raise ValueError(f"rank {dp}: wrong terminal identity or counts")
+                req["finish"] = e
+                summary["reasons"][str(e["reason"])] += 1
+                if e["from_verify"] and not any(r and r[0] == e["id"] for r in pending[i]["rows"]):
+                    raise ValueError("terminal row outside committed batch")
+                save(req)
+            if e["terminal"] or (e["id"] and req["totals"]["delivered"] < e["streamed"]):
+                released[e["rid"]].append(e["id"])
+        elif event == "commit":
+            if not committing or committing["index"] != i:
+                raise ValueError(f"rank {dp}: missing verification {i}")
+            dispatch = pending.pop(i)
+            rows = dispatch["rows"]
+            flags = committing["flags"] if committing["flags"] is not None else [0] * len(rows)
+            if not len(rows) == len(e["rows"]) == len(committing["lengths"]) == len(flags):
+                raise ValueError(f"rank {dp}: result shape at {i}")
+            step = db.execute("select i,kind,lo,hi,window from rounds where i=?", (i,)).fetchone()
+            launch, = db.execute("select data from launch where dp=? and i=?", (dp, i)).fetchone()
+            launch = json.loads(launch)
+            graph = "decode_graph" if launch["decode"] else "prefill_graph" if launch["prefill"] else "no_graph"
+            lo, hi = step[2:4]
+            apply_ns = 0
+            if lo is not None:
+                for a, b in db.execute("select lo,hi from updates where dp=? and hi>? order by hi", (dp, lo)):
+                    if a >= hi:
+                        break
+                    apply_ns += min(hi, b) - max(lo, a)
+            for j, row in enumerate(rows):
+                raw = committing["lengths"][j]
+                if row is None:
+                    if e["rows"][j] is not None:
+                        raise ValueError("unresolved admission acquired a result")
+                    counts["unresolved_inputs"] += dispatch["input"][j]
+                    counts["unresolved_samples"] += raw
+                    continue
+                req = active[row[0]]
+                _ts_row(req, dispatch, j, e["rows"][j], raw, flags[j], step, windows, width, graph, apply_ns)
+                req["inflight"] -= 1
+                save(req)
+            if detail:
+                print(json.dumps(dict(dispatch=dispatch, forward=launch, verify=committing, commit=e,
+                                      clock=step, apply_overlap_ns=apply_ns)), file=detail)
+            committing = None
+        elif event == "send":
+            for key, rid, n, total, reason in e["rows"]:
+                if (key is None) == (rid is None):
+                    raise ValueError("ambiguous send")
+                if key is None:
+                    if not released.get(rid):
+                        raise ValueError(f"unmatched released send {rid}")
+                    # A single send can drain earlier chunks as well as the terminal output.
+                    key = released[rid][0]
+                    if key == 0 or reason is not None or (
+                            not active[key]["finish"]["terminal"] and total == active[key]["finish"]["streamed"]):
+                        released[rid].popleft()
+                        if not released[rid]:
+                            del released[rid]
+                    if key == 0:
+                        counts["rejected_send"] += 1
+                        continue
+                req = active[key]
+                if (min(n, total) < 0 or total > req["committed"] or total < req.get("sent_total", 0)
+                        or req["totals"]["delivered"] + n > total
+                        or (reason is not None and (not rid or reason != req["finish"]["reason"]
+                                                  or total != req["finish"]["committed"]))):
+                    raise ValueError(f"rank {dp}: inconsistent send for {key}")
+                req["totals"].update(delivered=n, sends=1)
+                req.update(sent_total=total, last_send_ns=e["wall_ns"], terminal_send=reason is not None)
+                req.setdefault("first_send_ns", e["wall_ns"])
+                save(req)
+        elif event in ("load", "reduce_load", "plan", "apply"):
+            if detail:
+                print(json.dumps(e), file=detail)
+            phase = next((name for name, a, b in windows if a <= e["wall_ns"] < b), "outside")
+            group = summary["updates"][phase + "/" + event]
+            group["events"] += 1
+            if event != "plan":
+                if e["begin_ns"] > e["mono_ns"]:
+                    raise ValueError("update clock")
+                group["host_ns"] += e["mono_ns"] - e["begin_ns"]
+            if event == "apply":
+                group["layers"] += len(e["layers"])
+    if pending or committing:
+        raise ValueError(f"rank {dp}: missing result at close")
+    while active:
+        save(next(iter(active.values())), closing=True)
+
+
+def _ts_tail(db, summary, output):
+    """Intersect three independently selected inclusive bands on the same complete client cohort."""
+    import json
+    n, = db.execute("select count(*) from tail").fetchone()
+    tail = summary["tail"] = dict(eligible=n, excluded=summary["counts"]["scored_exports"] - n,
+                                  band=[.89, .91], thresholds={}, counts=collections.Counter(),
+                                  exposure=collections.defaultdict(collections.Counter))
+    if n:
+        for field in ("client", "observed", "predicted"):
+            db.execute(f"create index by_{field} on tail({field})")
+            values = []
+            for q in (.89, .9, .91):
+                pos = (n - 1) * q
+                pair = db.execute(f"select {field} from tail order by {field} limit 2 offset ?", (int(pos),))
+                values.append(percentile([x for x, in pair], pos - int(pos)))
+            tail["thresholds"][field] = values
+    query = """select record,client,observed,predicted from finished left join tail using(dp,id)
+               order by finished.dp,finished.id"""
+    for record, *values in db.execute(query):
+        if values[0] is not None:
+            req = json.loads(record)
+            bands = []
+            for x, (field, (lo, _, hi)) in zip(values, tail["thresholds"].items()):
+                if lo <= x <= hi:
+                    bands.append(field)
+                    tail["counts"][field] += 1
+                    for kind, exposure in req["exposure"].items():
+                        tail["exposure"][field + "/" + kind].update(exposure)
+            tail["counts"]["all_three"] += int(len(bands) == 3)
+            req["tail"] = bands
+            record = json.dumps(req)
+        print(record, file=output)
+
+
+def tokenspeed_observer_join(point, events, ranks, width, windows, requests_out, batches_out=None,
+                             credits=None, replay=0, forced=None):
+    """Join a complete, single-host attention-DP launch. Keep only live requests and in-flight rows in memory."""
+    import contextlib, json, sqlite3, tempfile
+    from pathlib import Path
+    if requests_out.exists() or (batches_out and (batches_out.exists() or requests_out == batches_out)):
+        raise ValueError("use distinct new output paths")
+    streams = {}
+    for path in events.glob("*.jsonl"):
+        match = re.fullmatch(r"(control|forward)-(\d+)-(\d+)\.jsonl", path.name)
+        if not match:
+            raise ValueError(f"unexpected stream {path.name}")
+        role, dp, pid = match[1], int(match[2]), int(match[3])
+        if dp >= ranks or (dp, role) in streams or pid <= 0:
+            raise ValueError(f"ambiguous stream {path.name}")
+        streams[dp, role] = pid, path
+    if len(streams) != 2 * ranks:
+        raise ValueError("need one control and forward file per rank")
+    groups = ("dispatch", "exposure", "groups", "updates")
+    summary = dict(windows_ns=windows, ranks={}, counts=collections.Counter(), model=collections.Counter(), forced=forced,
+                   reasons=collections.Counter(), unmatched_exports=collections.Counter(),
+                   **{k: collections.defaultdict(collections.Counter) for k in groups})
+    with contextlib.ExitStack() as stack:
+        tmp = stack.enter_context(tempfile.TemporaryDirectory())
+        db = stack.enter_context(contextlib.closing(sqlite3.connect(Path(tmp) / "join.db", uri=True)))
+        db.executescript("""
+            pragma journal_mode=off;
+            pragma cache_size=-32768;
+            pragma temp_store=file;
+            create table launch(dp,i,data,primary key(dp,i)) without rowid;
+            create table rounds(i integer primary key,phase,vectors,t,kind,lo,hi,window,elapsed,mixed,untimed,logged);
+            create table active_batch(dp,i,t,rows,chunks,inputs,primary key(dp,i)) without rowid;
+            create table updates(dp,lo,hi);
+            create table sessions(cid,dp,primary key(cid,dp)) without rowid;
+            create index apply_clock on updates(dp,hi);
+            create index dispatch_time on rounds(t);
+            create table openings(t integer primary key,i);
+            create table admissions(dp,id,rid,wire,primary key(dp,id)) without rowid;
+            create index by_rid on admissions(rid);
+            create index by_wire on admissions(wire);
+            create table client(id text primary key,record,attempt,used default 0);
+            create table finished(dp,id,record,primary key(dp,id)) without rowid;
+            create table tail(dp,id,client,observed,predicted,primary key(dp,id)) without rowid;
+        """)
+        _ts_clients(db, point, credits, windows[1][2], summary)
+        for dp in range(ranks):
+            pid, control = streams[dp, "control"]
+            other, forward = streams[dp, "forward"]
+            if pid != other:
+                raise ValueError(f"rank {dp}: control/forward PID mismatch")
+            _ts_index(db, dp, pid, control, forward, ranks, width, summary)
+        _ts_log_clock(db, point / "server.stderr.log", ranks, width, windows, summary)
+        _ts_clock(db, windows, summary)
+        outputs = []
+        for path in (requests_out, batches_out):
+            if path:
+                directory = stack.enter_context(tempfile.TemporaryDirectory(dir=path.parent))
+                outputs.append(stack.enter_context((Path(directory) / "joined").open("x")))
+        for dp in range(ranks):
+            _ts_control(db, dp, *streams[dp, "control"], windows, width, replay, summary,
+                        outputs[1] if batches_out else None)
+        for record, attempt in db.execute("select record,attempt from client where used=0"):
+            if record:
+                summary["unmatched_exports"][_export_group(json.loads(record), windows[1][2])] += 1
+            if attempt:
+                summary["counts"]["unmatched_attempts"] += 1
+        summary["model"]["scored_multi_rank_sessions"] = db.execute(
+            "select count(*) from (select cid from sessions group by cid having count(*)>1)").fetchone()[0]
+        _ts_tail(db, summary, outputs[0])
+        for f, path in zip(outputs, (requests_out, batches_out)):
+            f.close()
+            os.link(f.name, path)
+    return summary
+
+
 def _export_group(r, stop):
     if r["cancelled"] or r["error"]:
         return "cancelled" if r["cancelled"] else r["phase"] + "_error"
@@ -13849,11 +14516,14 @@ def request_work_main(argv):
     ap.add_argument("--replay-window", type=int, default=0, help="tokens replayed per hit up to its size")
     ap.add_argument("--forced", type=float, help="model independent floor/ceil draws at this mean on capped outputs")
     ap.add_argument("--endpoint")
-    ap.add_argument("--events-dir", type=Path, help="vLLM only: join closed STEP_RECORD_EVENTS_DIR streams")
-    ap.add_argument("--requests-out", type=Path, help="with --events-dir: new JSONL, one row per add key")
+    ap.add_argument("--events-dir", type=Path, help="join closed TOKENSPEED_REQUEST_EVENTS_DIR or STEP_RECORD_EVENTS_DIR streams")
+    ap.add_argument("--credit-db", type=Path, help="TokenSpeed events: request_times.py lifecycle SQLite file")
+    ap.add_argument("--requests-out", type=Path, help="with --events-dir: new JSONL per admission or add key")
     ap.add_argument("--batches-out", type=Path, help="also stream each joined schedule, timer and result to new JSONL")
     ap.add_argument("--membership", action="store_true", help="check rank allocations and fixed-cohort scores")
     a = ap.parse_args(argv)
+    if a.credit_db and (not a.events_dir or a.engine != "tokenspeed"):
+        ap.error("--credit-db requires TokenSpeed --events-dir")
     if a.membership and (a.events_dir or a.requests_out or a.batches_out):
         ap.error("--membership cannot be combined with observer input or output")
     if a.membership and not (a.forced and 3 < a.forced < 4 and a.verify_rows == 6 and a.grace_s == 30):
@@ -13872,8 +14542,8 @@ def request_work_main(argv):
         ap.error("need a nonnegative replay window and a forced length within the verify width")
     if a.events_dir or a.requests_out or a.batches_out:
         import sqlite3
-        if not (a.engine == "vllm" and a.events_dir and a.requests_out):
-            ap.error("observer input needs --engine vllm --events-dir DIR --requests-out FILE")
+        if not (a.events_dir and a.requests_out):
+            ap.error("observer input needs --events-dir DIR --requests-out FILE")
         warm = engine_logs.read_aiperf_server_metrics(root / "server_metrics_export.json", a.endpoint, phase="warmup")
         lo, hi = (metrics["phase_ns"][k] for k in ("start_ns", "end_ns"))
         grace = min(hi, a.sent_end_ns + round(a.grace_s * 1e9))
@@ -13882,8 +14552,13 @@ def request_work_main(argv):
         if not windows[0][1] < windows[0][2] <= lo:
             ap.error("invalid warmup and profiling boundaries")
         try:
-            joined = vllm_observer_join(a.point, a.events_dir, a.ranks, a.verify_rows, windows,
-                                        a.requests_out, a.batches_out)
+            args = (a.point, a.events_dir, a.ranks, a.verify_rows, windows, a.requests_out, a.batches_out)
+            if a.engine == "tokenspeed":
+                if _profile_bounds(a.point) != (lo, a.sent_end_ns, hi):
+                    raise ValueError("profile clocks disagree")
+                joined = tokenspeed_observer_join(*args, credits=a.credit_db, replay=a.replay_window, forced=a.forced)
+            else:
+                joined = vllm_observer_join(*args)
         except (ValueError, KeyError, IndexError, TypeError, OSError, sqlite3.Error) as exc:
             ap.error(str(exc))
         print(json.dumps(joined, indent=2))
