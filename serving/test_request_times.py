@@ -513,3 +513,74 @@ def test_feedback_family_windows_clip_and_count_siblings():
     assert [x["warm_starts"] for x in w] == [1, 1, 1, 0, 0]
     assert [x["ends"] for x in w] == [0, 1, 0, 1, 2]
     assert [x["tokens"] for x in w] == [0, 13, 0, 13, 26]
+
+
+def test_agentx_bank_order_and_censoring():
+    key = ("r", 0)
+    event = dict(phase="profiling", key=key, start=20, credit=10, end=100, cancelled=False,
+                 error=False, isl=99, osl=2, itl=2, ttft=4)
+    bank = request_times._ResponseBank([dict(event, credit=15), dict(event, credit=1, error=True),
+                                        dict(event, credit=2, cancelled=True), event], {("other", 1): (60, 4)})
+    assert [bank.draw("profiling", key)[1] for _ in range(3)] == [90, 85, 90]
+    assert bank.draw("profiling", ("other", 1)) == (8, 10_000_008, 60, 4, 2, 4)
+    assert bank.misses == {"profiling": 1}
+
+
+def test_agentx_wait_and_tree_scope():
+    from types import SimpleNamespace as Obj
+    base = dict(source_trace_id="r", source_inner_idx=None, branch_ids=[], prerequisites=[], replay_predecessors=[])
+    prev = Obj(**base, source_outer_idx=0, delay_ms=None)
+    dep = Obj(conversation_id="sub", turn_index=0)
+    nxt = Obj(**dict(base, replay_predecessors=[dep]), source_outer_idx=1, delay_ms=1000)
+    graph = Obj(conversations=[Obj(conversation_id="r", turns=[prev, nxt], is_root=True, branches=[]),
+                               Obj(conversation_id="sub", turns=[prev], is_root=False, branches=[])])
+    event = dict(phase="profiling", root="a", sess="a", key=("r", 0), source=("r", 0, None),
+                 credit=0, end=1_000_000_000, cancelled=False, error=False)
+    rows = [event, dict(event, key=("sub", 0), sess="s", end=4_000_000_000),
+            dict(event, key=("r", 1), source=("r", 1, None), credit=4_001_000_000, end=5_000_000_000),
+            dict(event, root="b", sess="b", key=("r", 1), source=("r", 1, None))]
+    c = request_times._agentx_observed(rows, graph, 4_500_000_000)["counts"]
+    assert (c["blocked"], c["explained"], c["edge"], c["edge_absent"]) == (1, 1, 1, 1)
+    assert c["completed_by_stop"] == 3
+
+
+def test_agentx_virtual_recycling(tmp_path):
+    import pytest
+    pytest.importorskip("aiperf")
+    (tmp_path / "aiperf").mkdir()
+    (tmp_path / "aiperf/benchmark_command.txt").write_text(
+        "agentx profile --url http://localhost --model test --tokenizer test --concurrency 1 "
+        "--benchmark-duration 3600 --server-metrics x --output-artifact-dir x "
+        "--public-dataset semianalysis_cc_traces_weka_062126")
+    run = request_times._agentx_run(tmp_path)
+    trace = tmp_path / "traces.jsonl"
+    trace.write_text(json.dumps(dict(id="r", models=["m"], block_size=64, hash_id_scope="local",
+                                     requests=[dict(type="n", model="m", t=i, api_time=1., hash_ids=[0], out=2,
+                                                    **{"in": 64}) for i in range(2)])))
+    graph, lengths = request_times._agentx_graph(trace, run)
+    events = [dict(phase=phase, key=("r", i), credit=0, start=0, end=seconds * 10**9, isl=64, osl=2,
+                   itl=1, ttft=1, error=False, cancelled=False)
+              for phase, seconds in (("warmup", 1), ("profiling", 401)) for i in range(2)]
+    sent, lanes, primers, _ = request_times._agentx_forecast(run, graph, request_times._ResponseBank(events, lengths))
+    assert len(lanes) == primers == 1
+    assert len(sent["warmup"]) == 11
+    rows = sent["profiling"]
+    assert [r["credit"] for r in rows] == [i * 401 * 10**9 for i in range(9)]
+    assert rows[-1]["end"] == 3609 * 10**9
+    assert len({r["root"] for r in rows}) == 5
+
+
+def test_agentx_holdout_error_uses_only_measured_spread():
+    def values(x):
+        return dict.fromkeys(("n", "inputs", "outputs", "total_tput_per_gpu", "intvty_p90", "late"), x)
+
+    result = request_times._agentx_errors(values(4), values(6), values(1))
+    assert result["n"] == dict(error=-5, sd=math.sqrt(2))
+
+
+def test_agentx_missing_draw_across_wrap():
+    draws = [(0, "burst", "x"), (1, "c", "y"), (2, "b", "z")]
+    check = request_times._agentx_draws(draws, list("abc"), 1, 1, {("a", 0): (30, 7)})
+    assert check["aligned"] and check["observed"] == 2
+    assert check["gaps"] == [dict(key=("a", 0), lengths=(30, 7), before=draws[1], after=draws[2])]
+    assert not request_times._agentx_draws(draws, list("abcd"), 1, 1, {})["aligned"]

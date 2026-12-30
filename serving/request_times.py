@@ -7,6 +7,14 @@ by answer length, with the session rule (requests per second from request time a
                    [--window [LABEL=]START,END]...
                    [--feedback WEKA_JSONL [--feedback-families] [--feedback-grace SEC] [--feedback-idle SEC]]
                    [LABEL=]PROFILE_EXPORT_JSONL_OR_POINT...
+  request_times.py --agentx-replay WEKA_JSONL A=POINT B=POINT [C=POINT D=POINT ...]
+
+--agentx-replay uses agentx-harness 1.0.14 in a dedicated offline process. For each pair of standard AgentX
+points it advances the installed timing manager on a virtual clock. Only one hour supplies each simulation's
+response times. The opposite endpoint is used for evaluation. Repeated turns cycle in donor issue order.
+Unseen turns use corpus lengths and phase medians. No engine load response is modeled. Output is JSON on
+stdout. Run with PYTHONHASHSEED=0. The simulated drain suppresses replies to cancelled credits, so the
+harness logs an expected cancellation timeout on stderr.
 
 Each input is an AIPerf profile_export.jsonl (an AgentX point's aiperf/profile_export.jsonl or
 result/aiperf_artifacts/profile_export.jsonl), or a kept point's directory (its aiperf/profile_export.jsonl, else
@@ -99,12 +107,22 @@ SESSION_RULE = ("busy sessions = (sum of request times + sum of in-session gaps 
 BUCKETS = [(2, 100), (100, 300), (300, 1000), (1000, 3000), (3000, 10**9)]
 
 
-def load(path, *, warm=None, families=False):
+def load(path, *, warm=None, families=False, events=None):
     """The profiling, not-cancelled records of an AIPerf profile_export.jsonl (the explainer's load()), less the
     failed ones: a record with an error and no request_latency (an HTTP error from the server) has no times."""
     rows = []
     for line in open(path):
         r = json.loads(line); m = r["metadata"]; x = r["metrics"]
+        if events is not None:
+            events.append(dict(phase=m["benchmark_phase"], key=(m["conversation_id"], m["turn_index"]),
+                               root=m["root_correlation_id"], sess=m["x_correlation_id"],
+                               credit=m["credit_issued_ns"], start=m["request_start_ns"], end=m["request_end_ns"],
+                               cancelled=m.get("was_cancelled"), error=bool(r.get("error")),
+                               source=(m["source_trace_id"], m["source_outer_idx"], m.get("source_inner_idx")),
+                               isl=(x.get("input_sequence_length") or {}).get("value"),
+                               osl=(x.get("output_sequence_length") or {}).get("value"),
+                               itl=(x.get("inter_token_latency") or {}).get("value"),
+                               ttft=(x.get("time_to_first_token") or {}).get("value")))
         if warm is not None:
             source = (m["source_trace_id"], m["source_outer_idx"], m.get("source_inner_idx"))
             if m.get("benchmark_phase") == "warmup":
@@ -1037,6 +1055,397 @@ def feedback(points, corpus, grace_s, idle_s, *, families=False):
     return dict(points=results, warm_trees=warm_tree_check(*hours), spread=stats[0]["rows"])
 
 
+def _agentx_run(point):
+    """Resolve the timing settings of an unmodified AgentX command through the installed preset."""
+    import shlex
+    from pathlib import Path
+    from aiperf.common.scenario.validator import apply_scenario
+    from aiperf.config.flags import CLIConfig
+    from aiperf.config.flags.converter import convert_cli_to_aiperf
+    from aiperf.config.resolution.plan import BenchmarkRun
+
+    argv = shlex.split((Path(point) / "aiperf/benchmark_command.txt").read_text())
+    if argv[1] != "profile":
+        raise ValueError("expected AgentX profile")
+    parser = argparse.ArgumentParser(allow_abbrev=False)
+    for name in ("url", "model", "tokenizer", "server-metrics", "output-artifact-dir", "public-dataset"):
+        parser.add_argument("--" + name, required=True)
+    parser.add_argument("--tokenizer-trust-remote-code", action="store_true")
+    parser.add_argument("--concurrency", type=int, required=True)
+    parser.add_argument("--benchmark-duration", type=float, required=True)
+    a = parser.parse_args(argv[2:])
+    cfg = convert_cli_to_aiperf(CLIConfig(scenario="agentx", model_names=[a.model], concurrency=a.concurrency,
+                                         benchmark_duration=a.benchmark_duration, public_dataset=a.public_dataset))
+    run = BenchmarkRun(cfg=cfg.benchmark, artifact_dir=".", benchmark_id="offline", random_seed=cfg.random_seed)
+    if apply_scenario(run).violations:
+        raise ValueError("AgentX scenario violation")
+    return run
+
+
+def _agentx_graph(path, run):
+    """Build the installed harness's timing metadata without synthesizing any prompt text."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+    from aiperf.common.models import DatasetMetadata
+    from aiperf.dataset.loader.weka_trace import WekaTraceLoader
+    from aiperf.dataset.loader.weka_trace_models import WekaTrace
+
+    class NoText:
+        def __init__(self, **kwargs):
+            pass
+
+        def init_turn_0(self, **kwargs):
+            pass
+
+        advance_turn = init_turn_0
+
+        def turn_delta(self):
+            return SimpleNamespace(delta_messages=[{"role": "user", "content": "x"}], reset_context=False)
+
+    loader = WekaTraceLoader(run=run)
+    loader.prompt_generator = SimpleNamespace(_bpe_stable_terminator_tokens=[], _cache={},
+                                              _hash_id_corpus_rng=SimpleNamespace(set_trace_id=lambda _: None))
+    meta, lengths = [], {}
+    with open(path, "rb") as f, patch("aiperf.dataset.loader.weka_synth_buf.ConversationReconstructor", NoText):
+        for line in f:
+            trace = WekaTrace.model_validate_json(line)
+            for c in loader.convert_to_conversations({trace.id: [trace]}):
+                meta.append(c.to_metadata())
+                for i, t in enumerate(c.turns):
+                    req = trace.requests[t.source_outer_idx]
+                    if t.source_inner_idx is not None:
+                        req = req.requests[t.source_inner_idx]
+                    lengths[c.session_id, i] = req.input_length, t.max_tokens
+    return DatasetMetadata(conversations=meta, sampling_strategy=loader.get_preferred_sampling_strategy()), lengths
+
+
+class _ResponseBank:
+    """Measured credit-to-end intervals in issue order per phase and turn. No target rows."""
+
+    def __init__(self, events, lengths):
+        self.lengths = lengths
+        self.pool = defaultdict(list)
+        self.visits = defaultdict(int)
+        self.misses = defaultdict(int)
+        for e in sorted(events, key=lambda r: r["credit"]):
+            if not e["cancelled"] and (not e["error"] or e["phase"] == "warmup"):
+                self.pool[e["phase"], e["key"]].append(e)
+        good = [e for e in events if not e["error"] and not e["cancelled"]]
+        self.defaults = {}
+        for phase, group in _by(good, "phase").items():
+            self.defaults[phase] = (st.median(r["start"] - r["credit"] for r in group),
+                                    st.median(r["ttft"] for r in group if r["ttft"] is not None),
+                                    st.median([r["itl"] for r in group if _positive_itl(r)] or [0]))
+
+    def draw(self, phase, key):
+        pool = self.pool.get((phase, key))
+        if pool:
+            i = self.visits[phase, key]
+            self.visits[phase, key] += 1
+            r = pool[i % len(pool)]
+            return r["start"] - r["credit"], r["end"] - r["credit"], r["isl"], r["osl"], r["itl"], r["ttft"]
+        self.misses[phase] += 1
+        lag, ttft, itl = self.defaults[phase]
+        isl, osl = self.lengths[key]
+        if phase == "warmup":
+            osl = 1
+        return round(lag), round(lag + (ttft + itl * (osl - 1)) * 1e6), isl, osl, itl if osl > 1 else None, ttft
+
+
+class _OfflineRouter:
+    """In-process replies to the real timing manager, with no worker, network or GPU."""
+
+    def __init__(self, bank, loop):
+        self.bank = bank
+        self.loop = loop
+        self.pending = {}
+        self.sent = defaultdict(list)
+        self.branches = {}
+
+    def set_return_callback(self, callback):
+        self.callback = callback
+
+    def set_first_token_callback(self, callback):
+        pass  # No prefill concurrency limit.
+
+    async def wait_for_workers(self, **kwargs):
+        pass
+
+    async def publish_progress(self, *args, **kwargs):
+        pass
+
+    publish_phase_baseline_request = publish_phase_sending_complete = publish_progress
+
+    async def publish_phase_start(self, config, stats):
+        self.origin = self.loop.time()
+
+    async def publish_phase_complete(self, stats, *, branch_stats):
+        self.branches[stats.phase.value] = branch_stats.stats_dict() if branch_stats else {}
+
+    async def publish_profile_cancel(self):
+        raise RuntimeError("unexpected warmup cancellation")
+
+    async def send_credit(self, credit):
+        phase = credit.phase.value
+        key = credit.conversation_id, credit.turn_index
+        lag, duration, isl, osl, itl, ttft = self.bank.draw(phase, key)
+        now = round((self.loop.time() - self.origin) * 1e9)
+        row = dict(key=key, credit=now, start=now + lag, end=now + duration, isl=isl, osl=osl, itl=itl,
+                   ttft=ttft, root=credit.effective_root_correlation_id, sess=credit.x_correlation_id)
+        self.sent[phase].append(row)
+        self.pending[credit.id] = self.loop.call_later(duration / 1e9, self._return, credit)
+
+    def _return(self, credit):
+        from aiperf.credit.messages import CreditReturn
+        self.pending.pop(credit.id)
+        self.loop.create_task(self.callback("offline", CreditReturn(credit=credit)))
+
+    async def cancel_all_credits(self):
+        for handle in self.pending.values():
+            handle.cancel()
+        self.pending.clear()
+
+
+def _agentx_forecast(run, graph, bank):
+    """Replay the installed AgentX phases on a virtual asyncio clock in a dedicated CLI process."""
+    import asyncio
+    import selectors
+    import uuid
+    import itertools
+    import time
+    from unittest.mock import patch
+    from aiperf.common import random_generator as rng
+    from aiperf.timing.config import TimingConfig
+    from aiperf.timing.phase_orchestrator import PhaseOrchestrator
+
+    class Clock(selectors.SelectSelector):
+        now = 10000.0
+
+        def select(self, timeout=None):
+            if timeout is None or self.now > 100000:
+                raise RuntimeError("virtual clock stalled")
+            self.now += timeout
+            return []
+
+    rng.reset()
+    rng.init(run.random_seed)
+    clock = Clock()
+    loop = asyncio.SelectorEventLoop(clock)
+    loop.time = lambda: clock.now
+    router = _OfflineRouter(bank, loop)
+    errors = []
+    loop.set_exception_handler(lambda _, ctx: errors.append(ctx))
+    try:
+        ids = itertools.count(1)
+        # A deterministic order for tied callbacks, independent of the measured UUIDs.
+        with patch.object(uuid, "uuid4", lambda: uuid.UUID(int=next(ids))), patch.multiple(
+                time, monotonic=loop.time, perf_counter=loop.time,
+                time_ns=lambda: round(clock.now * 1e9), perf_counter_ns=lambda: round(clock.now * 1e9)):
+            orchestrator = PhaseOrchestrator(config=TimingConfig.from_run(run), phase_publisher=router,
+                                             credit_router=router, dataset_metadata=graph, run=run)
+            source = orchestrator.conversation_source
+            lanes = [(i, t.start_turn_index, len(t.snapshot.states),
+                      sum(not s.waiting_on_children for s in t.snapshot.states), t.conversation_id)
+                     for i, t in enumerate(source.trajectories)]
+            primers = source.warmup_credit_count
+            loop.run_until_complete(orchestrator._execute_phases())
+            if errors:
+                raise RuntimeError(errors[0])
+        return router.sent, lanes, primers, router.branches
+    finally:
+        loop.close()
+        rng.reset()
+
+
+def _agentx_draws(new, order, warm_roots, empty, lengths):
+    """Test sequential reuse after the handoff burst, allowing one missing export at a time."""
+    if not 0 <= empty <= len(new):
+        raise ValueError("invalid count of handoff roots")
+    cursor = (warm_roots + empty) % len(order)
+    gaps = []
+    for i in range(empty, len(new)):
+        if new[i][1] != order[cursor]:
+            if i == empty or new[i][1] != order[(cursor + 1) % len(order)]:
+                return dict(aligned=False, failed_at=i)
+            key = order[cursor], 0
+            gaps.append(dict(key=key, lengths=lengths[key], before=new[i - 1], after=new[i]))
+            cursor = (cursor + 1) % len(order)
+        cursor = (cursor + 1) % len(order)
+    return dict(aligned=True, burst=empty, first=new[empty:empty + 1], observed=len(new) - empty, gaps=gaps)
+
+
+def _agentx_observed(events, graph, stop, lanes=None, lengths=None):
+    """Check graph constraints within each observed tree, never across repeated visits."""
+    from bisect import bisect_left, bisect_right
+    from collections import Counter
+
+    meta = {c.conversation_id: c for c in graph.conversations}
+    branches = {b.branch_id: b for c in meta.values() for b in c.branches}
+    counts, examples = Counter(), {}
+    warm = {r["root"] for r in events if r["phase"] == "warmup"}
+    profile = [r for r in events if r["phase"] == "profiling"]
+    new, drains = [], []
+    for e in events:
+        cid, i = e["key"]
+        t = meta[cid].turns[i]
+        if e["source"] != (t.source_trace_id, t.source_outer_idx, t.source_inner_idx):
+            raise ValueError(f"source mismatch at {cid} turn {i}")
+        counts[e["phase"]] += 1
+        counts[e["phase"] + "_errors"] += int(e["error"])
+        counts["cancelled"] += int(e["cancelled"])
+    counts["warm_roots"] = len(warm)
+    for root, tree in _by(profile, "root").items():
+        seen = {e["key"]: e for e in tree}
+        if len(seen) != len(tree):
+            raise ValueError(f"repeated turn within tree {root}")
+        counts["roots"] += 1
+        counts["resumed"] += root in warm
+        last = max(tree, key=lambda e: e["end"])
+        if all((cid, len(meta[cid].turns) - 1) in seen for cid, _ in seen):
+            drains.append((last["end"], root))
+        for e in tree:
+            cid, i = e["key"]
+            turn = meta[cid].turns[i]
+            if not i and meta[cid].is_root and root not in warm:
+                new.append((e["credit"], cid, root))
+            if meta[cid].is_root and i + 1 == len(meta[cid].turns) and last["end"] > e["end"]:
+                counts["outlived"] += 1
+                examples.setdefault("outlived", [root, e["key"], e["end"], last["key"], last["end"]])
+            for b in turn.branch_ids:
+                for child in branches[b].child_conversation_ids:
+                    first = seen.get((child, 0))
+                    if first:
+                        counts["spawn"] += 1
+                        if first["credit"] < e["end"]:
+                            counts["overlap"] += 1
+                            examples.setdefault("overlap", [root, e["key"], e["credit"], e["end"], child,
+                                                            first["credit"], turn.timestamp_ms, turn.api_time_ms,
+                                                            branches[b].start_timestamp_ms, meta[child].turns[0].timestamp_ms])
+            deps = [(p.conversation_id, p.turn_index) for p in turn.replay_predecessors]
+            joins = [(child, len(meta[child].turns) - 1) for p in turn.prerequisites
+                     for child in branches[p.branch_id].child_conversation_ids]
+            for tag, keys in (("edge", deps), ("join", joins)):
+                counts[tag + "_absent"] += sum(k not in seen for k in keys)
+                for k in keys:
+                    if k in seen:
+                        counts[tag] += 1
+                        counts[tag + "_early"] += seen[k]["end"] > e["credit"]
+            prev = seen.get((cid, i - 1))
+            if prev is None:
+                continue
+            due = prev["end"] + round((turn.delay_ms or 0) * 1e6)
+            counts["pairs"] += 1
+            counts["before_end"] += e["credit"] < prev["end"]
+            counts["near"] += abs(e["credit"] - due) <= 10_000_000
+            if e["credit"] < due - 10**9:
+                counts["advanced"] += 1
+                if abs(e["credit"] - prev["end"] - 300 * 10**9) < 10_000_000:
+                    examples.setdefault("cap", [root, e["key"], prev["end"], turn.delay_ms, e["credit"]])
+            frontier = max((seen[k] for k in deps + joins if k in seen), key=lambda r: r["end"], default=None)
+            if frontier and frontier["end"] > due + 10**9:
+                counts["blocked"] += 1
+                if abs(e["credit"] - frontier["end"]) <= 10_000_000:
+                    counts["explained"] += 1
+                    tag = "join_wait" if frontier["key"] in joins else "edge_wait"
+                    examples.setdefault(tag, [root, e["key"], prev["end"], turn.delay_ms,
+                                               frontier["key"], frontier["end"], e["credit"]])
+    drains.sort()
+    ends = [d[0] for d in drains]
+    order = [c.conversation_id for c in meta.values() if c.is_root]
+    new.sort()
+    counts["new"] = len(new)
+    if lanes is not None:
+        examples["draws"] = _agentx_draws(new, order, len(warm), lanes - counts["resumed"], lengths)
+    counts["drain_candidates"] = len(drains)
+    for i, (credit, cid, root) in enumerate(new):
+        if i and order[(order.index(new[i - 1][1]) + 1) % len(order)] == cid:
+            counts["sequential"] += 1
+        a, b = bisect_left(ends, credit - 10_000_000), bisect_right(ends, credit)
+        counts["near_drains_" + ("many" if b - a > 1 else str(b - a))] += 1
+        if b - a > 1:
+            examples.setdefault("ambiguous", [credit, cid, root, drains[a:b]])
+    counts["error_followed"] = sum(r["error"] and any(u["key"][1] == r["key"][1] + 1
+                                    for u in profile if u["sess"] == r["sess"]) for r in profile)
+    counts["completed_by_stop"] = sum(e["end"] <= stop for e in profile)
+    counts["issued_after_stop"] = sum(e["credit"] > stop for e in profile)
+    return dict(counts=dict(counts), examples=examples, first_new=new[:2])
+
+
+def _agentx_hour(label, point, graph, lengths, run):
+    import re
+    from collections import Counter
+    from pathlib import Path
+
+    path, agg = point_files(point)
+    gpus = json.loads(Path(agg).read_text())["num_gpus"]
+    text = Path(path).with_name("aiperf.log").read_text()
+    marks = re.findall(r"PhaseRecordsStats\(phase=CreditPhase.PROFILING, .*?\bstart_ns=(\d+), sent_end_ns=(\d+)", text)
+    if len(marks) != 1:
+        raise ValueError("expected one profile")
+    start, stop = map(int, marks[0])
+    events = []
+    load(path, events=events)
+    observed = _agentx_observed(events, graph, stop, run.cfg.get_profiling_phases()[0].concurrency, lengths)
+    bank = _ResponseBank(events, lengths)
+    sent, lanes, primers, branches = _agentx_forecast(run, graph, bank)
+    recorded = [(int(i), int(k), int(n), int(m), cid) for i, k, n, m, cid in re.findall(
+        r"lane=(\d+)  sample_time= *\d+%  root_next= *(\d+)/.*?live=(\d+) ready=(\d+)  trace_id=(\S+)", text)]
+    if recorded != lanes:
+        raise ValueError(f"{label}: initial trajectory table differs from the installed sampler")
+    phase, = run.cfg.get_profiling_phases()
+    cutoff = round(phase.duration * 1e9)
+    deadline = cutoff + round(phase.grace_period * 1e9)
+    selected = [e for e in sent["profiling"] if e["end"] <= deadline]
+    success = [e for e in events if e["phase"] == "profiling" and not e["error"] and not e["cancelled"]]
+
+    def issued(rows, origin):
+        return [sum(origin + j * 900 * 10**9 <= r["credit"] < origin + (j + 1) * 900 * 10**9
+                    for r in rows) for j in range(4)]
+
+    out = dict(label=label, observed=observed, fallback=dict(bank.misses), defaults=bank.defaults,
+               lanes=len(lanes), primers=primers, branches=branches, conversations=len(graph.conversations),
+               turns=len(lengths),
+               first=min(e["credit"] for e in events if e["phase"] == "warmup"),
+               last=max(e["end"] for e in events if e["phase"] == "warmup"),
+               quarters=issued(success, start), predicted_quarters=issued(selected, 0),
+               timed_out=len(sent["profiling"]) - len(selected),
+               warm_sent=len(sent["warmup"]), sent=len(sent["profiling"]),
+               measured=_feedback_summary(success, stop, gpus), prediction=_feedback_summary(selected, cutoff, gpus))
+
+    def keys(rows):
+        return Counter(e["key"] for e in rows)
+
+    return out, keys(success), keys(selected), keys(e for e in events if e["phase"] == "warmup"), keys(sent["warmup"])
+
+
+def _agentx_errors(measured, target, prediction):
+    """Signed holdout errors and two-hour sample spreads, in the original units."""
+    return {k: dict(error=prediction[k] - target[k], sd=st.stdev((measured[k], target[k])))
+            for k in ("n", "inputs", "outputs", "total_tput_per_gpu", "intvty_p90", "late")}
+
+
+def _agentx_pairs(inputs, path):
+    """Evaluate only after generating both predictions, using the other hour as the held-out endpoint."""
+    graph = None
+    results = []
+    for arg in inputs:
+        label, point = parse_input(arg)
+        run = _agentx_run(point)
+        if graph is None:
+            graph, lengths = _agentx_graph(path, run)
+            dataset = run.cfg.get_default_dataset()
+            phase, = run.cfg.get_profiling_phases()
+        if run.cfg.get_default_dataset() != dataset or phase != run.cfg.get_profiling_phases()[0]:
+            raise ValueError("replay requires the same dataset and timing configuration")
+        results.append(_agentx_hour(label, point, graph, lengths, run))
+    for i, (out, donor, pred, dwarm, primer) in enumerate(results):
+        target, actual, _, warm, _ = results[i ^ 1]
+        out["comparison"] = _agentx_errors(out["measured"], target["measured"], out["prediction"])
+        out.update(donor_matched=sum((donor & pred).values()), warm_donor_matched=sum((dwarm & primer).values()),
+                   target=target["label"], matched=sum((actual & pred).values()), warm_matched=sum((warm & primer).values()))
+    return [r[0] for r in results]
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("inputs", nargs="+", metavar="[LABEL=]PROFILE_EXPORT_JSONL")
@@ -1071,7 +1480,14 @@ def main(argv=None):
                     help="also test one anchor and idle clock per family, with quarter and drain statistics")
     ap.add_argument("--feedback-grace", type=float, default=30, help="seconds to drain after sending")
     ap.add_argument("--feedback-idle", type=float, default=300, help="idle limit per stream or family in seconds")
+    ap.add_argument("--agentx-replay", metavar="WEKA_JSONL", help="offline installed AgentX scheduler on pairs of kept points (JSON stdout)")
     a = ap.parse_args(argv)
+    if a.agentx_replay:
+        if (len(a.inputs) % 2 or a.window or a.feedback or a.json or a.group or a.pair or a.effect or a.steer
+                or a.throughput_split or a.feedback_families):
+            ap.error("--agentx-replay needs pairs of whole points and writes JSON to stdout")
+        print(json.dumps(_agentx_pairs(a.inputs, a.agentx_replay), indent=2))
+        return
     if a.feedback_families and not a.feedback:
         ap.error("--feedback-families needs --feedback")
     if a.feedback and (len(a.inputs) != 2 or a.window or a.feedback_grace < 0 or a.feedback_idle < 0):
