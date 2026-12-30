@@ -436,7 +436,8 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
        batch_log.py request-work POINT --sent-end-ns NS --ranks N [--engine tokenspeed|vllm] [--verify-rows 6]
            Join AIPerf exports to server finishes, including unexported work. NS is the profiling sent_end_ns in
            aiperf.log. Use a drained warmup and a log with every dispatch and full precision acceptance averages.
-           vLLM reports indexed dispatch and endpoint totals only on the server side.
+           vLLM defaults to indexed dispatch and endpoint totals. With --events-dir DIR --requests-out FILE
+           [--batches-out FILE], join the closed step observer instead. NS defaults to the recorded sending end then.
        batch_log.py startup LOG [--engine tokenspeed|vllm] [--json]
            what a server's startup log says shapes a step, one row per finding with the log line it came from
            (STARTUP_RULES, STARTUP_RULE): TokenSpeed (read up to its first batch line): the decode-graph batch
@@ -8752,6 +8753,25 @@ def _dispatch_work(events, ranks, width, tol):
     return out
 
 
+def _timer_round(group, width):
+    ranks = len(group)
+    g = tuple(s["gen_reqs"] for s in group)
+    p = tuple(s["ctx_tokens"] for s in group)
+    if any(s["dummy"] and (s["gen_reqs"] or s["ctx_tokens"] or s["gen_tokens"] or s["ctx_reqs"])
+           for s in group):
+        raise ValueError("dummy with scheduled work")
+    t = min(s["start"] for s in group)
+    ms = sum(s["gpu_ms"] for s in group) / ranks
+    alt = (max(s["end"] for s in group) - t) * 1000
+    return _work_round(t, ms, g, p, sum(s["ctx_reqs"] for s in group),
+                       ranks - sum(s["dummy"] for s in group), 1000 * (max(s["start"] for s in group) - t),
+                       sum(s["gen_tokens"] for s in group), alt, index=group[0]["i"],
+                       end_skew=1000 * (max(s["end"] for s in group) - min(s["end"] for s in group)),
+                       read_ms=min((s["read"] - s["end"]) * 1000 for s in group),
+                       short=sum(s["gen_tokens"] != width * s["gen_reqs"] for s in group),
+                       longest=max(s["gpu_ms"] for s in group))
+
+
 def _timer_work(steps, start, end, ranks, width):
     # Validate the complete streams before slicing at the sending boundary, which can split an index.
     dp = vllm_dp_steps(steps, start, end, index_ranks=ranks)
@@ -8760,21 +8780,7 @@ def _timer_work(steps, start, end, ranks, width):
     out = []
     for j in range(0, len(ordered), ranks):
         group = ordered[j:j + ranks]
-        g = tuple(s["gen_reqs"] for s in group)
-        p = tuple(s["ctx_tokens"] for s in group)
-        if any(s["dummy"] and (s["gen_reqs"] or s["ctx_tokens"] or s["gen_tokens"] or s["ctx_reqs"])
-               for s in group):
-            raise ValueError("dummy with scheduled work")
-        t = min(s["start"] for s in group)
-        ms = sum(s["gpu_ms"] for s in group) / ranks
-        alt = (max(s["end"] for s in group) - t) * 1000
-        out.append(_work_round(t, ms, g, p, sum(s["ctx_reqs"] for s in group),
-                               ranks - sum(s["dummy"] for s in group), 1000 * (max(s["start"] for s in group) - t),
-                               sum(s["gen_tokens"] for s in group), alt, index=group[0]["i"],
-                               end_skew=1000 * (max(s["end"] for s in group) - min(s["end"] for s in group)),
-                               read_ms=min((s["read"] - s["end"]) * 1000 for s in group),
-                               short=sum(s["gen_tokens"] != width * s["gen_reqs"] for s in group),
-                               longest=max(s["gpu_ms"] for s in group)))
+        out.append(_timer_round(group, width))
     return out, audit
 
 
@@ -9004,13 +9010,19 @@ def _work_matches(hours, ref_start, ranks, width, detail):
                         print(k, kind, label, *(f"{r[k]:.2f}" for r in results))
 
 
-def joint_point(point, engine, ranks, width, tol, audit=False):
-    """Read the sending and drain boundaries and the complete dispatch or indexed event stream of one point."""
-    marks = re.findall(r"PhaseRecordsStats\(phase=CreditPhase.PROFILING, .*?\bstart_ns=(\d+), "
-                       r"sent_end_ns=(\d+), requests_end_ns=(\d+)", (point / "aiperf/aiperf.log").read_text())
+def _profile_bounds(point):
+    pattern = re.compile(r"PhaseRecordsStats\(phase=CreditPhase.PROFILING, .*?\bstart_ns=(\d+), "
+                         r"sent_end_ns=(\d+), requests_end_ns=(\d+)")
+    with (point / "aiperf/aiperf.log").open() as f:
+        marks = [m.groups() for line in f if (m := pattern.search(line))]
     if len(marks) != 1:
         raise ValueError(f"{point}: need one profiling phase with sending and drain boundaries")
-    start, stop, end = (int(x) / 1e9 for x in marks[0])
+    return tuple(map(int, marks[0]))
+
+
+def joint_point(point, engine, ranks, width, tol, audit=False):
+    """Read the sending and drain boundaries and the complete dispatch or indexed event stream of one point."""
+    start, stop, end = (ns / 1e9 for ns in _profile_bounds(point))
     holds = None
     if engine == "T":
         with (point / "server.stderr.log").open(errors="replace") as fh:
@@ -9523,8 +9535,11 @@ def aiperf_request_records(export, chunks=False, work=False):
     (input_sequence_length), "cache_read" (usage_prompt_cache_read_tokens)}, in file order; with `chunks` also "osl"
     (output_sequence_length, 0 when absent), "itl_ms" (inter_token_latency, None when absent: OSL < 2) and "icl_ms"
     (inter_chunk_latency, [] when absent), for aiperf_chunk_records. With work, read osl and cancelled only as extras."""
+    return list(_iter_aiperf_request_records(export, chunks, work))
+
+
+def _iter_aiperf_request_records(export, chunks=False, work=False, timestamps=False):
     import json
-    out = []
     with open(export) as fh:
         for line in fh:
             if not line.strip():
@@ -9533,20 +9548,22 @@ def aiperf_request_records(export, chunks=False, work=False):
             md, mt = rec.get("metadata") or {}, rec.get("metrics") or {}
             val = lambda k: (mt.get(k) or {}).get("value")  # noqa: E731
             ttft = val("time_to_first_token")
-            out.append({"x_request_id": md.get("x_request_id"), "cid": md.get("x_correlation_id"),
-                        "conversation_id": md.get("conversation_id"), "turn_index": md.get("turn_index"),
-                        "agent_depth": md.get("agent_depth", 0) or 0, "phase": md.get("benchmark_phase", "profiling"),
-                        "error": bool(rec.get("error")),
-                        "start": md["request_start_ns"] / 1e9 if md.get("request_start_ns") else None,
-                        "end": md["request_end_ns"] / 1e9 if md.get("request_end_ns") else None,
-                        "ttft_s": None if ttft is None else ttft / 1e3, "isl": val("input_sequence_length"),
-                        "cache_read": val("usage_prompt_cache_read_tokens")})
+            row = {"x_request_id": md.get("x_request_id"), "cid": md.get("x_correlation_id"),
+                   "conversation_id": md.get("conversation_id"), "turn_index": md.get("turn_index"),
+                   "agent_depth": md.get("agent_depth", 0) or 0, "phase": md.get("benchmark_phase", "profiling"),
+                   "error": bool(rec.get("error")),
+                   "start": md["request_start_ns"] / 1e9 if md.get("request_start_ns") else None,
+                   "end": md["request_end_ns"] / 1e9 if md.get("request_end_ns") else None,
+                   "ttft_s": None if ttft is None else ttft / 1e3, "isl": val("input_sequence_length"),
+                   "cache_read": val("usage_prompt_cache_read_tokens")}
             if work:
-                out[-1].update(osl=val("output_sequence_length"), cancelled=bool(md.get("was_cancelled")))
+                row.update(osl=val("output_sequence_length"), cancelled=bool(md.get("was_cancelled")))
             if chunks:
-                out[-1].update({"osl": val("output_sequence_length") or 0, "itl_ms": val("inter_token_latency"),
-                                "icl_ms": val("inter_chunk_latency") or []})
-    return out
+                row.update({"osl": val("output_sequence_length") or 0, "itl_ms": val("inter_token_latency"),
+                            "icl_ms": val("inter_chunk_latency") or []})
+            if timestamps:
+                row.update(start_ns=md.get("request_start_ns"), end_ns=md.get("request_end_ns"))
+            yield row
 
 
 def aiperf_window(path, phase="profiling"):
@@ -12723,6 +12740,469 @@ def request_work(records, requests, acceptance, start, stop, end, replay_window=
     return dict(exports=len(client), pairs=len(finished), groups=groups, totals=totals, examples=examples)
 
 
+def _observer_events(path, dp, role, counts):
+    """Read one v1 stream. A truncated stream cannot certify even a zero drop count."""
+    import json
+    pid = int(path.stem.split("-")[-1])
+    last, closed = 0, False
+    with path.open() as f:
+        for seq, line in enumerate(f, 1):
+            e = json.loads(line)
+            phase = e["phase"]
+            if (phase not in ("open", "close", "receive", "add", "schedule", "finish", "terminal", "result", "send",
+                              "dispatch", "timer", "device", "output", "consensus", "experts")
+                    or (role == "worker" and phase not in ("open", "close", "dispatch", "timer", "device",
+                                                           "output", "experts"))
+                    or closed or (seq == 1) != (phase == "open") or e["v"] != 1 or e["seq"] != seq
+                    or (e["role"], e["dp"], e["pid"]) != (role, dp, pid)
+                    or e["mono_ns"] < last or e["wall_ns"] <= 0 or e["dropped"]):
+                raise ValueError(f"{path.name}:{seq}: identity, clock, sequence or drops ({e['dropped']})")
+            last = e["mono_ns"]
+            counts[phase] += 1
+            if phase == "close":
+                closed = True
+                for field in ("live", "batches", "ready", "intake", "active", "missing_timers", "windows"):
+                    if e[field]:
+                        raise ValueError(f"{path.name}: partial close: {field}={e[field]}")
+            yield e
+    if not closed:
+        raise ValueError(f"{path.name}: missing close")
+
+
+def _observer_timers(db, path, dp, role, counts):
+    """Index a worker by the wire call ID (local executor: core batch key). Replies may arrive later."""
+    import json
+    active, index, last_start, last_rpc = None, 0, -1, -1
+    mp = role == "worker"
+    for e in _observer_events(path, dp, role, counts):
+        phase = e["phase"]
+        if phase == "dispatch":
+            if active is not None or mp != (e["rpc"] is not None):
+                raise ValueError(f"rank {dp}: overlapping dispatch or wrong executor")
+            if mp:
+                if e["rpc"] <= last_rpc or e["b"] is not None:
+                    raise ValueError(f"rank {dp}: invalid worker dispatch RPC {e['rpc']}")
+                last_rpc = e["rpc"]
+            if e["dummy"] or e["tokens"]:
+                active = e
+            elif mp:
+                db.execute("insert into empty values (?,?)", (dp, e["rpc"]))
+        elif phase == "timer":
+            if (not active or e["i"] != index or e["rpc"] != active["rpc"] or e["dummy"] != active["dummy"]
+                    or e["b"] != (active["seq"] if mp or e["dummy"] else active["b"])):
+                raise ValueError(f"rank {dp}: dispatch/timer mismatch at index {index}")
+            graph = e.get("graph")
+            work = [active["requests"], active["tokens"]]
+            if graph is not None and (len(graph) != 5 or (not e["dummy"] and graph[1:3] != work)):
+                raise ValueError(f"rank {dp} index {index}: graph input differs from dispatch")
+            sample = e.get("sample_rpc")
+            if mp and not e["dummy"]:
+                if sample is None or sample <= last_rpc:
+                    raise ValueError(f"rank {dp} index {index}: invalid sample RPC")
+                last_rpc = sample
+            elif sample is not None:
+                raise ValueError(f"rank {dp} index {index}: unexpected sample RPC")
+            db.execute("insert into timer(dp,i,wire,sample,dummy,work,graph) values(?,?,?,?,?,?,?)",
+                       (dp, index, e["rpc"] if mp else e["b"], sample, e["dummy"], json.dumps(work), json.dumps(graph)))
+            index += 1
+            active = None
+        elif phase == "device":
+            lo, hi = e["start_ns"], e["end_ns"]
+            if (hi <= lo or lo <= last_start or db.execute(
+                    "update timer set lo=?, hi=? where dp=? and i=? and lo is null",
+                    (lo, hi, dp, e["i"])).rowcount != 1):
+                raise ValueError(f"rank {dp} index {e['i']}: invalid or unmatched device interval")
+            last_start = lo
+        elif phase == "output":
+            if db.execute("update timer set reply=1 where dp=? and sample=? and reply=0", (dp, e["rpc"])).rowcount != 1:
+                raise ValueError(f"rank {dp}: unmatched output RPC {e['rpc']}")
+        elif phase == "close":
+            pending = [i for i, in db.execute("select i from timer where dp=? and lo is null order by i", (dp,))]
+            if active or pending != e["pending"] or pending != list(range(index - len(pending), index)):
+                raise ValueError(f"rank {dp}: active dispatch or unexplained missing device indices")
+    return dict(timers=index, pending=pending)
+
+
+def _observer_rounds(db, log, ranks, width, anchors, windows, summary):
+    import itertools, json
+    with log.open(errors="replace") as f:
+        while chunk := list(itertools.islice(f, 2048)):
+            steps, clocks, _ = parse_vllm_steps(chunk)
+            for a in clocks:
+                if anchors.pop(a["dp"], None) != a["pid"]:
+                    raise ValueError(f"wrong or repeated timer anchor {a}")
+            db.executemany("insert into step values(?,?,?)", ((s["i"], s["dp"], json.dumps(s)) for s in steps))
+    if anchors or db.execute("select 1 from step left join timer using(i,dp) where lo is null limit 1").fetchone():
+        raise ValueError("missing timer anchor or step without device observation")
+    cursor = db.execute("select i,dp,lo,hi,dummy,record from timer left join step using(i,dp) order by i,dp")
+    rounds = collections.defaultdict(collections.Counter)
+    for i, rows in itertools.groupby(cursor, key=lambda r: r[0]):
+        group, starts, ends = [], [], []
+        for _, dp, lo, hi, dummy, record in rows:
+            if lo is None:
+                continue
+            if not record:
+                raise ValueError(f"rank {dp} index {i}: device without stdout step")
+            s = json.loads(record)
+            # stdout rounds to microseconds and device ns come from the same floating point timestamps.
+            if (s["dummy"] != dummy or abs(round(s["start"] * 1e9) - lo) > 1000
+                    or abs(round(s["end"] * 1e9) - hi) > 1000 or abs(s["gpu_ms"] * 1e6 - (hi - lo)) > 1000):
+                raise ValueError(f"rank {dp} index {i}: timer disagrees with stdout")
+            group.append(s)
+            starts.append(lo)
+            ends.append(hi)
+        if len(group) != ranks:
+            summary["incomplete_indices"] += 1
+            continue
+        if max(starts) >= min(ends):
+            raise ValueError(f"index {i}: disjoint rank timers")
+        rd = _timer_round(group, width)
+        name = next((k for k, lo, hi in windows if lo <= min(starts) < hi), "outside")
+        kind, ms = rd["kind"], rd["ms"]
+        rounds[name + "/" + kind].update(rounds=1, rows=rd["G"], chunks=rd["chunks"], prompt=rd["P"],
+                                          gen_tokens=rd["verify"], ms=ms, row_ms=rd["G"] * ms,
+                                          short_ranks=rd["short"], partial=int(rd["active"] != ranks))
+        db.execute("insert into rounds values(?,?,?,?)", (i, kind, ms, name))
+    summary["rounds"] = rounds
+    if not rounds:
+        raise ValueError("no complete synchronized device rounds")
+
+
+def _observer_client(db, receive):
+    """Consider exact IDs and the Rust frontend's delimited chat completion ID, never a session or prefix."""
+    import json
+    candidates = {}
+    for field in ("external", "rid"):
+        value = receive[field]
+        if not value:
+            continue
+        candidates.setdefault(value, field)
+        m = re.fullmatch(r"chatcmpl-([\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12})(?:-[\w.-]+)?", value)
+        if m:
+            candidates.setdefault(m[1], "chatcmpl/" + field)
+    matches = [(key, row[0]) for key in candidates
+               if (row := db.execute("select record from client where id=?", (key,)).fetchone())]
+    if not matches:
+        return None, None
+    key, record = matches[0]
+    if len(matches) != 1 or not db.execute("update client set used=1 where id=? and used=0", (key,)).rowcount:
+        raise ValueError(f"ambiguous client route for {receive['rid']}")
+    return json.loads(record), candidates[key]
+
+
+def _observer_batch(db, dp, wire, dummy, rows, counts):
+    import json
+    row = db.execute("""select i,sample,dummy,work,graph,lo,hi,reply,record,kind,ms,phase from timer
+                        left join step using(i,dp) left join rounds using(i) where dp=? and wire=? and used=0""",
+                     (dp, wire)).fetchone()
+    if not row or row[2] != dummy:
+        raise ValueError(f"rank {dp}: unmatched dispatch {wire}")
+    i, sample, _, work, graph, lo, hi, reply, record, kind, ms, phase = row
+    db.execute("update timer set used=1 where dp=? and i=?", (dp, i))
+    prefill = [r[2] for r in rows if r[3]]
+    decode = [r[2] for r in rows if not r[3]]
+    observed = [len(prefill), sum(prefill), len(decode), sum(decode)]
+    if json.loads(work) != [len(rows), sum(prefill) + sum(decode)]:
+        raise ValueError(f"rank {dp} index {i}: schedule differs from dispatch")
+    if record:
+        s = json.loads(record)
+        if observed != [s[k] for k in ("ctx_reqs", "ctx_tokens", "gen_reqs", "gen_tokens")]:
+            raise ValueError(f"rank {dp} index {i}: schedule differs from step")
+    counts["joined_timers"] += 1
+    counts["missing_output_rpc"] += int(sample is not None and not reply)
+    counts["missing_graph"] += int(not dummy and graph == "null")
+    return dict(i=i, wire=wire, sample=sample, output_seen=bool(reply) if sample is not None else None,
+                graph=json.loads(graph), lo=lo, hi=hi, kind=kind, ms=ms, phase=phase)
+
+
+def _observer_row(req, step, row, result, windows):
+    key, ctx, n, prefill, spec, placeholders = row
+    _, drafted, verified, raw, after, emitted, reason, cache = result
+    totals = req["totals"]
+    if (not isinstance(prefill, bool) or min(ctx, spec, placeholders) < 0 or n <= 0 or spec > n
+            or any(x is not None and x < 0 for x in (drafted, verified, raw, after, emitted))
+            or (raw is None) != (after is None) or (raw is not None and after > raw)
+            or (req["reason"] and (reason or emitted is not None))):
+        raise ValueError(f"invalid schedule or output for key {key}")
+    kind = step["kind"] or "untimed"
+    bucket = req["exposure"][kind]
+    bucket["chunks" if prefill else "rows"] += 1
+    bucket["prompt" if prefill else "gen_tokens"] += n
+    if step["kind"]:
+        ms = step["ms"]
+        bucket["chunk_ms" if prefill else "row_ms"] += ms
+        lo, hi = step["lo"], step["hi"]
+        bucket["device_ns"] += hi - lo
+        for name, start, end in windows:
+            if start < hi and lo < end:
+                bucket[name + "_ns"] += min(hi, end) - max(lo, start)
+        client = req["client"]
+        if client and client["start_ns"] and client["end_ns"]:
+            a, b = max(lo, client["start_ns"]), min(hi, client["end_ns"])
+            if a < b:
+                bucket["client_ns"] += b - a
+                if client["ttft_s"] is not None:
+                    first = client["start_ns"] + round(client["ttft_s"] * 1e9)
+                    bucket["after_first_ns"] += max(0, b - max(a, first))
+    totals["scheduled"] += n
+    totals["prompt" if prefill else "gen_tokens"] += n
+    totals["chunks" if prefill else "rows"] += 1
+    totals["context_sum"] += ctx
+    totals["spec_slots"] += spec
+    totals["placeholders"] += placeholders
+    if prefill and req["cache"] is not None:
+        totals["scheduled_cached_prefix"] += min(n, max(0, sum(req["cache"][:2]) - ctx))
+    if step["graph"]:
+        req["graphs"][step["graph"][0]] += 1
+    for field, value in zip(("drafted", "verified", "raw", "after", "emitted"), result[1:6]):
+        if value is None:
+            totals["missing_" + field] += 1
+        else:
+            totals[field] += value
+    if raw is not None:
+        totals["clipped"] += raw - after
+    if cache is not None:
+        if req["cache"] is not None and req["cache"] != cache:
+            raise ValueError(f"conflicting cache counts for key {key}")
+        req["cache"] = cache
+
+
+def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail):
+    import json
+    intake, requests, live, batches = {}, {}, {}, {}
+    last_rpc = -1
+
+    def complete(key):
+        req = requests[key]
+        if not req["reason"] or req["pending"]:
+            return
+        del requests[key], req["pending"]
+        totals = req["totals"]
+        if req["cache"] is not None:
+            local, external, computed = req["cache"]
+            if min(req["cache"]) < 0 or local + external + computed != req["prompt"]:
+                raise ValueError(f"rank {dp} key {key}: cache breakdown differs from prompt")
+            totals.update(local=local, external=external, computed=computed)
+        else:
+            totals["missing_cache"] += 1
+        r = req["client"]
+        if r:
+            for field, value in (("isl", req["prompt"]), ("osl", totals.get("emitted")),
+                                 ("cache_read", sum(req["cache"][:2]) if req["cache"] else None)):
+                if r[field] is not None and value is not None and r[field] != value:
+                    totals[field + "_mismatch"] += 1
+        group = summary["groups"][req["group"]]
+        group.update(totals)
+        group.update(requests=1, input_tokens=req["prompt"])
+        for kind, bucket in req["exposure"].items():
+            summary["exposure"][req["group"] + "/" + kind].update(bucket)
+        summary["reasons"][req["reason"]] += 1
+        db.execute("insert into finished values(?,?,?)", (dp, key, json.dumps(req, separators=(",", ":"))))
+
+    def finish(key, rid, reason):
+        if live.pop(rid, None) != key or key not in requests:
+            raise ValueError(f"rank {dp}: unknown finish {key}, {rid}")
+        requests[key]["reason"] = reason
+        complete(key)
+
+    for e in _observer_events(path, dp, "core", counts):
+        phase, seq = e["phase"], e["seq"]
+        if mp and (phase in ("dispatch", "device", "timer", "output") or (phase == "close" and e["pending"])):
+            raise ValueError(f"rank {dp}: worker state on a multiprocessing core")
+        if phase == "receive":
+            intake[seq] = e
+        elif phase == "add":
+            rid = e["rid"]
+            received = intake.pop(e["receive"], None)
+            if (not received or (rid, e["client"]) != (received["rid"], received["client"])
+                    or rid in live or e["previous"] is not None):
+                raise ValueError(f"rank {dp}: ambiguous receive/add {seq}, {rid}")
+            client, bridge = _observer_client(db, received)
+            summary["bridges"][bridge or "unmatched"] += 1
+            group = _export_group(client, stop) if client else "unmatched"
+            live[rid] = seq
+            requests[seq] = dict(dp=dp, key=seq, rid=rid, receive=e["receive"], external=received["external"],
+                                 client_index=e["client"],
+                                 receive_ns=received["wall_ns"], add_ns=e["wall_ns"], prompt=e["prompt"],
+                                 client=client, group=group, bridge=bridge, pending=0, reason=None, cache=None,
+                                 totals=collections.Counter(), graphs=collections.Counter(),
+                                 exposure=collections.defaultdict(collections.Counter))
+        elif phase == "finish":
+            for key, rid in e["rows"]:
+                finish(key, rid, e["reason"])
+        elif phase == "terminal":
+            # No add key: a terminal notification can follow reuse, or precede any add.
+            counts["terminal_rids"] += len(e["rids"])
+        elif phase == "schedule":
+            for key in e["preempted"]:
+                requests[key]["totals"]["preemptions"] += 1
+            if not e["rows"]:
+                counts["empty_schedules"] += 1
+                continue
+            members = {r[0]: r for r in e["rows"]}
+            if len(members) != len(e["rows"]):
+                raise ValueError(f"rank {dp}: repeated key in batch {seq}")
+            for key in members:
+                if key not in requests or requests[key]["reason"]:
+                    raise ValueError(f"rank {dp}: unknown or retired key {key}")
+                requests[key]["pending"] += 1
+            for key, preemptions, replay_start, cache in e["admitted"]:
+                if not members[key][3]:
+                    raise ValueError(f"rank {dp}: admission is not prefill")
+                req = requests[key]
+                req["totals"]["admissions"] += 1
+                if not preemptions and cache is not None:
+                    if req["cache"] is not None or members[key][1] > sum(cache[:2]):
+                        raise ValueError(f"rank {dp}: inconsistent cache admission for key {key}")
+                    req["cache"] = cache
+                    req["replay_start"] = replay_start
+                    req["totals"]["replay_budget"] += sum(cache[:2]) - members[key][1]
+            batches[seq] = dict(schedule=e, members=members)
+        elif phase == "dispatch" and not mp:
+            if e["dummy"]:
+                _observer_batch(db, dp, seq, True, [], counts)
+            elif e["tokens"]:
+                batch = batches[e["b"]]
+                batch["step"] = _observer_batch(db, dp, e["b"], False, batch["schedule"]["rows"], counts)
+        elif phase == "send":
+            rpc, method, b = e["rpc"], e["method"], e["b"]
+            if not mp or rpc is None or rpc <= last_rpc:
+                raise ValueError(f"rank {dp}: unexpected send RPC {rpc}")
+            last_rpc = rpc
+            if method == "execute_dummy_batch" and b is None:
+                _observer_batch(db, dp, rpc, True, [], counts)
+            elif method == "execute_model" and b is None:
+                if not db.execute("delete from empty where dp=? and wire=?", (dp, rpc)).rowcount:
+                    raise ValueError(f"rank {dp}: unmatched empty dispatch {rpc}")
+            elif method == "execute_model" and b in batches and "step" not in batches[b]:
+                batch = batches[b]
+                batch["step"] = _observer_batch(db, dp, rpc, False, batch["schedule"]["rows"], counts)
+            elif (method == "sample_tokens" and b in batches and "sample" not in batches[b]
+                  and batches[b].get("step", {}).get("sample") == rpc):
+                batches[b]["sample"] = rpc
+            else:
+                raise ValueError(f"rank {dp}: unmatched {method} RPC {rpc} for batch {b}")
+        elif phase == "result":
+            b = e["b"]
+            if b is not None:
+                batch = batches.pop(b, {})
+                if "step" not in batch or (mp and "sample" not in batch):
+                    raise ValueError(f"rank {dp}: missing execution or sample for batch {b}")
+                members, step = batch["members"], batch["step"]
+                outputs = {r[0]: r for r in e["rows"]}
+                if len(outputs) != len(e["rows"]) or outputs.keys() != members.keys():
+                    raise ValueError(f"rank {dp}: result membership differs for batch {b}")
+                counts["missing_get"] += int(e["get_ns"] is None)
+                if detail:
+                    print(json.dumps(dict(dp=dp, schedule=batch["schedule"], timer=step, result=e),
+                                     separators=(",", ":")), file=detail)
+                for key, row in members.items():
+                    req, result = requests[key], outputs[key]
+                    _observer_row(req, step, row, result, windows)
+                    req["pending"] -= 1
+                    if result[6] is not None:
+                        finish(key, req["rid"], result[6])
+                    else:
+                        complete(key)
+            elif e["rows"]:
+                raise ValueError(f"rank {dp}: result without a batch")
+            for key, rid, emitted, reason in e["extra"]:
+                if key is None or live.get(rid) != key:
+                    counts["unattributed_extra"] += 1
+                    counts["unattributed_tokens"] += emitted
+                else:
+                    requests[key]["totals"]["extra_emitted"] += emitted
+                    if reason:
+                        finish(key, rid, reason)
+    if intake or requests or batches:
+        raise ValueError(f"rank {dp}: outstanding receives={len(intake)}, requests={len(requests)}, batches={len(batches)}")
+
+
+def vllm_observer_join(point, events, ranks, width, windows, requests_out, batches_out=None):
+    """Join a closed TP1/PP1 capture by rank, add key, batch, RPC and index. Return coverage and grouped work."""
+    import contextlib, json, sqlite3, tempfile
+    from pathlib import Path
+    if requests_out.exists() or (batches_out and (batches_out.exists() or batches_out == requests_out)):
+        raise ValueError("use distinct new output paths")
+    streams, anchors = {}, {}
+    for path in events.glob("events-*.jsonl"):
+        with path.open() as f:
+            first = json.loads(f.readline())
+        dp, role, pid = first["dp"], first["role"], first["pid"]
+        if (role not in ("core", "worker") or not 0 <= dp < ranks or (dp, role) in streams
+                or path.name != f"events-{dp}-{pid}.jsonl"):
+            raise ValueError(f"unexpected or ambiguous observer stream {path.name}")
+        streams[dp, role] = path
+    if any((dp, "core") not in streams for dp in range(ranks)) or len(streams) not in (ranks, ranks * 2):
+        raise ValueError("need exactly one core per rank and either one worker each or local execution")
+    mp = len(streams) == ranks * 2
+    stop = next(hi for name, lo, hi in windows if name == "sending")
+    counts = collections.Counter()
+    summary = dict(windows_ns=windows, counts=counts, ranks={}, bridges=collections.Counter(), reasons=collections.Counter(),
+                   groups=collections.defaultdict(collections.Counter), exposure=collections.defaultdict(collections.Counter),
+                   incomplete_indices=0, unmatched_exports=collections.Counter())
+    with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
+        db = stack.enter_context(contextlib.closing(sqlite3.connect(Path(tmp) / "join.db")))
+        db.executescript("""
+            pragma journal_mode=off;
+            pragma cache_size=-32768;
+            create table client(id text primary key, record text, used integer default 0);
+            create table step(i integer, dp integer, record text, primary key(i,dp)) without rowid;
+            create table timer(i integer, dp integer, wire integer not null, sample integer, dummy integer,
+                               work text, graph text, lo integer, hi integer, reply integer default 0,
+                               used integer default 0, primary key(i,dp), unique(dp,wire), unique(dp,sample)) without rowid;
+            create table empty(dp integer, wire integer, primary key(dp,wire));
+            create table rounds(i integer primary key, kind text, ms real, phase text);
+            create table finished(dp integer, key integer, record text, primary key(dp,key)) without rowid;
+        """)
+        for r in _iter_aiperf_request_records(point / "aiperf/profile_export.jsonl", work=True, timestamps=True):
+            if not r["x_request_id"]:
+                counts["missing_export_id"] += 1
+                summary["unmatched_exports"][_export_group(r, stop)] += 1
+            elif not db.execute("insert or ignore into client(id,record) values(?,?)",
+                                (r["x_request_id"], json.dumps(r))).rowcount:
+                raise ValueError(f"ambiguous exported ID {r['x_request_id']}")
+            counts["exports"] += 1
+        role = "worker" if mp else "core"
+        for dp in range(ranks):
+            path = streams[dp, role]
+            anchors[dp] = int(path.stem.split("-")[-1])
+            summary["ranks"][dp] = _observer_timers(db, path, dp, role, counts if mp else collections.Counter())
+        counts["pending"] = sum(len(r["pending"]) for r in summary["ranks"].values())
+        if len({r["timers"] for r in summary["ranks"].values()}) != 1:
+            raise ValueError("unequal rank timer counts at shutdown")
+        _observer_rounds(db, point / "server.stdout.log", ranks, width, anchors, windows, summary)
+        detail = None
+        if batches_out:
+            directory = stack.enter_context(tempfile.TemporaryDirectory(dir=batches_out.parent))
+            detail = stack.enter_context((Path(directory) / "batches").open("x"))
+        for dp in range(ranks):
+            _observer_core(db, streams[dp, "core"], dp, mp, counts, summary, windows, stop, detail)
+        if db.execute("select 1 from timer where used=0 limit 1").fetchone() or db.execute("select 1 from empty").fetchone():
+            raise ValueError("dispatch without matching core operation")
+        for record, in db.execute("select record from client where used=0"):
+            summary["unmatched_exports"][_export_group(json.loads(record), stop)] += 1
+        if detail:
+            detail.close()
+            os.link(detail.name, batches_out)
+        with requests_out.open("x") as f:
+            for record, in db.execute("select record from finished order by dp,key"):
+                print(record, file=f)
+        counts["matched_exports"] = counts["exports"] - sum(summary["unmatched_exports"].values())
+        counts["unmatched_adds"] = counts["add"] - counts["matched_exports"]
+        return summary
+
+
+def _export_group(r, stop):
+    if r["cancelled"] or r["error"]:
+        return "cancelled" if r["cancelled"] else r["phase"] + "_error"
+    if r["phase"] != "profiling":
+        return r["phase"]
+    if r["end"] is None:
+        return "missing_end"
+    return "sending" if r.get("end_ns", r["end"]) <= stop else "drain"
+
+
 def request_work_main(argv):
     import argparse, json, engine_logs
     from pathlib import Path
@@ -12731,20 +13211,45 @@ def request_work_main(argv):
     ap.add_argument("--engine", choices=("tokenspeed", "vllm"), default="tokenspeed")
     ap.add_argument("--ranks", type=int, required=True)
     ap.add_argument("--verify-rows", type=int, default=6)
-    ap.add_argument("--sent-end-ns", type=int, required=True)
+    ap.add_argument("--sent-end-ns", type=int, help="required unless --events-dir reads it from aiperf.log")
     ap.add_argument("--grace-s", type=float, default=30.)
     ap.add_argument("--replay-window", type=int, default=0, help="tokens replayed per hit up to its size")
     ap.add_argument("--forced", type=float, help="model independent floor/ceil draws at this mean on capped outputs")
     ap.add_argument("--endpoint")
+    ap.add_argument("--events-dir", type=Path, help="vLLM only: join closed STEP_RECORD_EVENTS_DIR streams")
+    ap.add_argument("--requests-out", type=Path, help="with --events-dir: new JSONL, one row per add key")
+    ap.add_argument("--batches-out", type=Path, help="also stream each joined schedule, timer and result to new JSONL")
     a = ap.parse_args(argv)
     root = a.point / "aiperf"
     metrics = engine_logs.read_aiperf_server_metrics(root / "server_metrics_export.json", a.endpoint)
     start, end = (metrics["phase_ns"][k] / 1e9 for k in ("start_ns", "end_ns"))
+    if a.sent_end_ns is None:
+        if not a.events_dir:
+            ap.error("--sent-end-ns is required without --events-dir")
+        _, a.sent_end_ns, _ = _profile_bounds(a.point)
     stop = a.sent_end_ns / 1e9
     if not start < stop <= end or min(a.ranks, a.verify_rows) < 1 or a.grace_s < 0:
         ap.error("need a sending boundary within the profile, positive ranks and width, nonnegative grace")
     if a.replay_window < 0 or (a.forced is not None and not 1 <= a.forced <= a.verify_rows):
         ap.error("need a nonnegative replay window and a forced length within the verify width")
+    if a.events_dir or a.requests_out or a.batches_out:
+        import sqlite3
+        if not (a.engine == "vllm" and a.events_dir and a.requests_out):
+            ap.error("observer input needs --engine vllm --events-dir DIR --requests-out FILE")
+        warm = engine_logs.read_aiperf_server_metrics(root / "server_metrics_export.json", a.endpoint, phase="warmup")
+        lo, hi = (metrics["phase_ns"][k] for k in ("start_ns", "end_ns"))
+        grace = min(hi, a.sent_end_ns + round(a.grace_s * 1e9))
+        windows = [("warmup", warm["phase_ns"]["start_ns"], warm["phase_ns"]["end_ns"]),
+                   ("sending", lo, a.sent_end_ns), ("grace", a.sent_end_ns, grace), ("cancel_wait", grace, hi)]
+        if not windows[0][1] < windows[0][2] <= lo:
+            ap.error("invalid warmup and profiling boundaries")
+        try:
+            joined = vllm_observer_join(a.point, a.events_dir, a.ranks, a.verify_rows, windows,
+                                        a.requests_out, a.batches_out)
+        except (ValueError, KeyError, IndexError, TypeError, OSError, sqlite3.Error) as exc:
+            ap.error(str(exc))
+        print(json.dumps(joined, indent=2))
+        return 0
     counters = collections.Counter()
     by_rank = {}
     for name, m in metrics["metrics"].items():
@@ -12759,9 +13264,7 @@ def request_work_main(argv):
     records = aiperf_request_records(root / "profile_export.jsonl", work=True)
     clients = collections.defaultdict(collections.Counter)
     for r in records:
-        group = ("cancelled" if r["cancelled"] else r["phase"] + "_error" if r["error"] else
-                 r["phase"] if r["phase"] != "profiling"
-                 else "sending" if r["end"] <= stop else "drain")
+        group = _export_group(r, stop)
         clients[group].update(n=1, prompt=r["isl"] or 0, output=r["osl"] or 0, cached=r["cache_read"] or 0,
                               missing_cache=int(r["cache_read"] is None))
     dispatch = collections.defaultdict(collections.Counter)

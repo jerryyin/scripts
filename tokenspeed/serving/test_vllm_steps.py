@@ -712,3 +712,254 @@ class PhaseMarksTest(unittest.TestCase):
         self.assertEqual(r["steps"], len(steps) - 1)
         text = batch_log.render_vllm_phase_marks("adm", r)
         self.assertIn("inside - outside +2.000 ms", text)
+
+
+def test_observer_local_delayed_results_and_reuse(tmp_path):
+    # Run the producer's own local-executor example. Its ordinary stand-in has no DP group.
+    spec = importlib.util.spec_from_file_location("producer", HOOK.parents[2] / "test_vllm_step_record.py")
+    producer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(producer)
+    files = producer.EVENT_FAKE.copy()
+    files["vllm/distributed/parallel_state.py"] += "\n        def get_dp_group(): return type('Group', (), {'rank_in_group': 0})\n"
+    run = producer.StepRecordHookTest().run_driver(tmp_path, "1", files, producer.EVENT_DRIVER, events=True)
+    assert run.returncode == 0, run.stderr
+    (tmp_path / "server.stdout.log").write_text(run.stdout)
+    (tmp_path / "aiperf").mkdir()
+    (tmp_path / "aiperf/profile_export.jsonl").write_text(json.dumps(dict(metadata=dict(
+        x_request_id="first", request_start_ns=1, request_end_ns=2, benchmark_phase="warmup"))))
+    out = tmp_path / "requests"
+    summary = batch_log.vllm_observer_join(tmp_path, tmp_path, 1, 6, [("sending", 3, 10**19)], out)
+    a, b, replacement = [json.loads(l) for l in out.read_text().splitlines()]
+    assert a["client"]["x_request_id"] == "first" and a["group"] == "warmup"
+    assert a["cache"] == [5, 0, 3]
+    assert a["exposure"]["M"]["rows"] == 1 and a["exposure"]["P"]["prompt"] == 3
+    assert a["totals"]["emitted"] == 3 and a["totals"]["clipped"] == 2
+    assert a["totals"]["drafted"] == 5 and a["totals"]["verified"] == 4
+    assert b["key"] != replacement["key"] and b["rid"] == replacement["rid"] == "b"
+    assert b["totals"]["missing_emitted"] == 2 and "emitted" not in b["totals"]
+    assert b["totals"]["prompt"] == 4 and not replacement["exposure"]
+    assert summary["counts"]["joined_timers"] == 3 and summary["counts"]["terminal_rids"] == 1
+
+
+def _observer_point(point):
+    """Four synchronized indices. One warmup, a cached prompt, mixed on a peer, decode across the cutoff."""
+    h = hook()
+    root = point / "aiperf"
+    root.mkdir()
+    (root / "aiperf.log").write_text("PhaseRecordsStats(phase=CreditPhase.PROFILING, start_ns=1000000000000, "
+                                     "sent_end_ns=1003004000000, requests_end_ns=1004000000000)\n")
+    windows = dict(warmup=dict(start_ns=998_000_000_000, end_ns=999_900_000_000),
+                   profiling=dict(start_ns=1000_000_000_000, end_ns=1004_000_000_000))
+    metrics = dict(counter=dict(type="counter", series=[dict(endpoint_url="engine", stats=dict(total=0))]))
+    (root / "server_metrics_export.json").write_text(json.dumps(dict(
+        summary=dict(phase_time_ranges=windows), metrics=metrics, warmup_metrics=metrics)))
+    xid = "12345678-1234-4321-8901-123456789abc"
+    exports = [dict(metadata=dict(x_request_id=xid, request_start_ns=1000_000_000_000,
+                                  request_end_ns=1003_007_000_000),
+                    metrics=dict(input_sequence_length=dict(value=8), usage_prompt_cache_read_tokens=dict(value=5),
+                                 output_sequence_length=dict(value=6), time_to_first_token=dict(value=1005))),
+               dict(metadata=dict(x_request_id="warm", benchmark_phase="warmup",
+                                  request_start_ns=998_000_000_000, request_end_ns=999_500_000_000)),
+               dict(metadata=dict(x_request_id="error"), error="HTTP 500")]
+    (root / "profile_export.jsonl").write_text("".join(json.dumps(e) + "\n" for e in exports))
+    lines, streams = [], {}
+    for dp in range(8):
+        def emit(role, phase, **kw):
+            stream = streams.setdefault((dp, role), [])
+            seq = len(stream) + 1
+            stream.append(dict(v=1, role=role, pid=10 * dp + (1 if role == "core" else 2), dp=dp, seq=seq,
+                               mono_ns=seq, wall_ns=seq, phase=phase, dropped=0, **kw))
+            return seq
+
+        emit("core", "open")
+        emit("worker", "open")
+        lines.append(h.ANCHOR_LINE.format(dp=dp, wall=998., sync_us=20, pid=10 * dp + 2))
+        rid = "chatcmpl-" + xid + "-0" if dp == 0 else f"server-{dp}"
+        if dp < 3:
+            receive = emit("core", "receive", rid=rid, external="warm" if dp == 2 else None, client=0)
+            key = emit("core", "add", rid=rid, client=0, previous=None, receive=receive, prompt=8 if not dp else 3)
+        replies, devices = [], []
+        for i, t in enumerate((999, 1001, 1002, 1003)):
+            rpc = 71 + 10 * i
+            real = i in {0: (1, 2, 3), 1: (2,), 2: (0,)}.get(dp, ())
+            prefill = real and (dp != 0 or i == 1)
+            n = 3 if prefill else 6 if real else 0
+            b = None
+            if real:
+                ctx = (5, 8, 11)[i - 1] if dp == 0 else 0
+                cache = [ctx, 0, 3] if prefill else None
+                b = emit("core", "schedule", rows=[[key, ctx, n, prefill, 0 if prefill else 5, 0]],
+                         admitted=[[key, 0, 0, cache]] if prefill else [], preempted=[])
+            emit("core", "send", method="execute_model" if real else "execute_dummy_batch", rpc=rpc, b=b)
+            dispatch = emit("worker", "dispatch", dummy=not real, b=None, rpc=rpc, requests=int(real), tokens=n)
+            if real:
+                emit("core", "send", method="sample_tokens", b=b, rpc=rpc + 4)
+                replies.append(rpc + 4)
+                raw, after = (1, 1) if prefill else (3, 3) if i == 2 else (4, 2)
+                reason = "STOP" if dp or i == 3 else None
+                emit("core", "result", b=b, get_ns=[1, 2], extra=[],
+                     rows=[[key, None if prefill else 5, None if prefill else 4, raw, after, after, reason, cache]])
+            emit("worker", "timer", i=i, rpc=rpc, sample_rpc=rpc + 4 if real else None, b=dispatch, dummy=not real,
+                 graph=["FULL", 1, n, 2, 12] if real else None)
+            lo = t * 10**9 + dp * 100_000
+            ms = 10 if dp == 0 else 18
+            devices.append(dict(i=i, start_ns=lo, end_ns=lo + ms * 10**6))
+            lines.append(h.STEP_LINE.format(dp=dp, i=i, start=lo / 1e9, end=lo / 1e9 + ms / 1000, gpu_ms=ms,
+                                            ctx_reqs=int(prefill), ctx_tokens=n if prefill else 0,
+                                            gen_reqs=int(real and not prefill), gen_tokens=0 if prefill else n,
+                                            dummy=int(not real), read=1004.))
+        for rpc in reversed(replies):
+            emit("worker", "output", rpc=rpc)
+        for device in devices:
+            emit("worker", "device", **device)
+        for role in ("worker", "core"):
+            emit(role, "close", pending=[], active=False, live=0, intake=0, batches=0, windows=0, ready=0,
+                 missing_timers=0)
+    (point / "server.stdout.log").write_text("\n".join(lines))
+    return streams
+
+
+def _write_observer_streams(point, streams):
+    for (dp, role), rows in streams.items():
+        path = point / f"events-{dp}-{rows[0]['pid']}.jsonl"
+        path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+
+
+def _join_events(point, streams):
+    _write_observer_streams(point, streams)
+    return batch_log.request_work_main([str(point), "--engine", "vllm", "--ranks", "8",
+                                        "--events-dir", str(point), "--requests-out",
+                                        str(point / "requests"), "--batches-out", str(point / "batches")])
+
+
+def test_observer_indexed_exposure(tmp_path, capsys):
+    streams = _observer_point(tmp_path)
+    assert _join_events(tmp_path, streams) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["rounds"]["warmup/P"]["prompt"] == 3
+    assert got["rounds"]["sending/M"]["rows"] == 1 and got["rounds"]["sending/M"]["prompt"] == 3
+    assert got["counts"]["joined_timers"] == 32 and got["counts"]["output"] == 5
+    assert got["unmatched_exports"] == {"profiling_error": 1}
+    assert got["groups"]["unmatched"]["prompt"] == 3 and got["groups"]["warmup"]["requests"] == 1
+    a, other, warm = [json.loads(l) for l in (tmp_path / "requests").read_text().splitlines()]
+    assert a["bridge"] == "chatcmpl/rid" and a["group"] == "drain"
+    assert a["graphs"] == {"FULL": 3} and a["totals"]["context_sum"] == 24
+    assert a["totals"]["clipped"] == 2 and a["totals"]["emitted"] == 6
+    assert a["totals"]["computed"] == 3 and a["totals"]["local"] == 5
+    assert a["exposure"]["P"]["chunk_ms"] == 17 and a["exposure"]["P"]["after_first_ns"] == 5_000_000
+    assert a["exposure"]["M"]["row_ms"] == 17 and a["exposure"]["D"]["row_ms"] == 17
+    assert a["exposure"]["D"]["sending_ns"] == 4_000_000 and a["exposure"]["D"]["grace_ns"] == 6_000_000
+    assert a["exposure"]["D"]["client_ns"] == 7_000_000
+    detail = [json.loads(l) for l in (tmp_path / "batches").read_text().splitlines()]
+    assert [(r["timer"]["wire"], r["timer"]["sample"], r["timer"]["i"]) for r in detail[:3]] == [
+        (81, 85, 1), (91, 95, 2), (101, 105, 3)]
+    assert detail[1]["timer"]["graph"] == ["FULL", 1, 6, 2, 12]
+
+
+def test_observer_unread_tail(tmp_path, capsys):
+    streams = _observer_point(tmp_path)
+    worker = streams[7, "worker"]
+    del worker[-2]
+    worker[-1]["seq"] -= 1
+    worker[-1]["pending"] = [3]
+    log = tmp_path / "server.stdout.log"
+    log.write_text("\n".join(log.read_text().splitlines()[:-1]))
+    assert _join_events(tmp_path, streams) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["incomplete_indices"] == got["counts"]["pending"] == 1
+    assert got["exposure"]["drain/untimed"] == {"rows": 1, "gen_tokens": 6}
+    assert "sending/D" not in got["rounds"]
+
+
+def test_observer_rejects_loss_and_ambiguity(tmp_path, capsys):
+    import pytest
+    for j, (dp, role, phase, changes, message) in enumerate([
+        (0, "core", "close", dict(dropped=1), "drops"),
+        (3, "worker", "close", None, "missing close"),
+        (0, "core", "close", dict(live=1), "partial close"),
+        (1, "worker", "open", dict(v=2), "identity"),
+        (2, "worker", "timer", dict(seq=99), "sequence"),
+        (0, "worker", "timer", dict(i=None), "dispatch/timer"),
+        (1, "worker", "timer", dict(i=1), "dispatch/timer"),
+        (0, "worker", "timer", dict(rpc=77), "dispatch/timer"),
+        (2, "worker", "timer", dict(b=1), "dispatch/timer"),
+        (2, "worker", "timer", dict(sample_rpc=77), "unmatched output"),
+        (0, "worker", "device", dict(start_ns=999_001_000_000), "disagrees with stdout"),
+        (0, "core", "send", dict(rpc=70), "unmatched dispatch"),
+        (0, "worker", "output", dict(rpc=91), "unmatched output"),
+        (0, "core", "result", dict(rows=[]), "result membership"),
+        (0, "core", "schedule", dict(rows=[[3, 5, 4, True, 0, 0]]), "differs from dispatch"),
+        (2, "worker", "timer", dict(graph=["FULL", 2, 6, 2, 12]), "graph input"),
+        (0, "core", "add", dict(receive=4), "ambiguous receive"),
+        (0, "core", "receive", dict(external="warm"), "ambiguous client route"),
+        (1, "core", "receive", dict(external="warm"), "ambiguous client route"),
+    ]):
+        point = tmp_path / str(j)
+        point.mkdir()
+        streams = _observer_point(point)
+        rows = streams[dp, role]
+        row = next(r for r in rows if r["phase"] == phase)
+        if changes is None:
+            rows.remove(row)
+        else:
+            row.update(changes)
+        with pytest.raises(SystemExit):
+            _join_events(point, streams)
+        assert message in capsys.readouterr().err, j
+        assert not (point / "requests").exists() and not (point / "batches").exists()
+
+
+def test_observer_missing_fields_and_export_collision(tmp_path, capsys):
+    import pytest
+    streams = _observer_point(tmp_path)
+    worker = streams[0, "worker"]
+    worker.remove(next(r for r in worker if r["phase"] == "output"))
+    for seq, row in enumerate(worker, 1):
+        row["seq"] = seq
+        if row["phase"] == "timer" and row["i"] == 2:
+            del row["graph"]
+    profile = tmp_path / "aiperf/profile_export.jsonl"
+    first = profile.read_text().splitlines()[0]
+    with profile.open("a") as f:
+        print(first, file=f)
+    with pytest.raises(SystemExit):
+        _join_events(tmp_path, streams)
+    assert "ambiguous exported ID" in capsys.readouterr().err
+    records = [json.loads(line) for line in profile.read_text().splitlines()[:-1]]
+    records[0]["metadata"]["was_cancelled"] = True
+    profile.write_text("".join(json.dumps(r) + "\n" for r in records))
+    assert _join_events(tmp_path, streams) == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["counts"]["missing_output_rpc"] == got["counts"]["missing_graph"] == 1
+    assert got["groups"]["cancelled"]["scheduled"] == 15
+    assert "drain" not in got["groups"]
+
+
+def test_observer_disabled_ignores_streams(tmp_path, capsys):
+    args = [*_request_work_point(tmp_path), "--engine", "vllm"]
+    assert batch_log.request_work_main(args) == 0
+    expected = capsys.readouterr().out
+    (tmp_path / "events-0-1.jsonl").write_text("not JSON")
+    assert batch_log.request_work_main(args) == 0
+    assert capsys.readouterr().out == expected
+
+
+def test_observer_replay_and_equal_size_wrong_kind(tmp_path, capsys):
+    import pytest
+    streams = _observer_point(tmp_path)
+    prompt = next(r for r in streams[0, "core"] if r["phase"] == "schedule")
+    prompt["admitted"][0][2:] = [5, [6, 0, 2]]
+    result = next(r for r in streams[0, "core"] if r["phase"] == "result")
+    result["rows"][0][-1] = [6, 0, 2]
+    log = tmp_path / "server.stdout.log"
+    original = log.read_text()
+    log.write_text(original.replace("ctx_reqs=1 ctx_tokens=3 gen_reqs=0 gen_tokens=0",
+                                    "ctx_reqs=0 ctx_tokens=0 gen_reqs=1 gen_tokens=3"))
+    with pytest.raises(SystemExit):
+        _join_events(tmp_path, streams)
+    assert "schedule differs from step" in capsys.readouterr().err
+    log.write_text(original)
+    assert _join_events(tmp_path, streams) == 0
+    totals = json.loads(capsys.readouterr().out)["groups"]["drain"]
+    assert totals["replay_budget"] == totals["scheduled_cached_prefix"] == 1
+    assert totals["computed"] == 2 and totals["cache_read_mismatch"] == 1
