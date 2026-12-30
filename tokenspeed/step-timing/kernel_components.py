@@ -1203,13 +1203,19 @@ def aiperf_window_tokens(path, lo_s, hi_s):
 ROUND_FIELDS = ("kind", "ts", "dp_rank", "new_token", "cached_token", "running", "new_seq", "avg_accept_len", "gen_tput")
 
 
+@functools.lru_cache(maxsize=1)
+def _batch_log():
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
+    import batch_log
+    return batch_log
+
+
 @functools.lru_cache(maxsize=4)
 def _round_lines(key):
     """A TokenSpeed server log's Prefill / Mix / Decode lines with a time stamp (key: _file_key; batch_log.py's
     parser, the fields rounds_in_window reads), parsed once for every window of a --trace: (stamps, lines) sorted by
     stamp, the log's order kept among equal stamps."""
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
-    import batch_log as bl
+    bl = _batch_log()
     out = []
     with open(key[0], errors="replace") as f:
         for line in f:
@@ -1625,8 +1631,7 @@ def _skew_layer_group(layer, occ, positional):
 
 def _skew_log_lines(log, chunk=None):
     """TokenSpeed's Prefill/Mix/Decode lines per DP rank (batch_log.py's parser), sorted by time: {rank: [event]}."""
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
-    import batch_log as bl
+    bl = _batch_log()
     out = defaultdict(list)
     with open(log, errors="replace") as f:
         for line in f:
@@ -7081,8 +7086,7 @@ STEP_BINS_MAX_EDGES = (0, 4096, 8192, 12288, 16384, 20480, 24576, 28672, 32768, 
 def _bins_log_rounds(log, verify_rows=6, tol_s=0.02):
     """--bins-log: the server log's rounds with a Prefill or Mix line ([(ts, {dp_rank: tokens}, {dp_rank: decode
     rows}, log ms)]; batch_log.py dp_rounds and line_prompt_tokens, the one pairing and token rule of the log)."""
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
-    import batch_log as bl
+    bl = _batch_log()
     _, lines = _round_lines(_file_key(log))
     out = []
     for r in bl.dp_rounds(lines, tol_s, bl.ROUND_LAG):
@@ -7151,8 +7155,7 @@ VLLM_BINS_RULE = (
 
 def _vllm_timers(path, records, windows, slack):
     """Return the trace agent to rank map and complete indexed timers per capture, retaining whole edge indices."""
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
-    import batch_log as bl
+    bl = _batch_log()
     with open(path, errors="replace") as f:
         steps, anchors, _ = bl.parse_vllm_steps(f)
     ranks = set(range(8))
@@ -7183,8 +7186,8 @@ def _vllm_timers(path, records, windows, slack):
             continue
         first, last = min(indices), max(indices)
         selected = [s for s in steps if first <= s["i"] <= last]
-        by_dp, _, _, _ = bl._vllm_dp_rows(selected, -math.inf, math.inf, index_ranks=8)
-        timers[wi] = list(zip(*(by_dp[d] for d in range(8))))
+        groups, _ = bl.indexed_vllm_groups(selected, -math.inf, math.inf, 8)
+        timers[wi] = list(groups)
     return amap, timers
 
 
@@ -7636,13 +7639,8 @@ def _capture_join(engine, point, records, rows, slack_ms):
 
 
 def _capture_cells(samples, key):
-    tables = []
-    for sample in samples:
-        table = defaultdict(list)
-        for row in sample:
-            table[key(row)].append(row)
-        tables.append(table)
-    common = sorted(set.intersection(*(set(t) for t in tables)))
+    tables, common = _batch_log().work_cells(samples, key)
+    common = sorted(common)
     return [[t[k] for k in common] for t in tables]
 
 
@@ -7792,8 +7790,7 @@ def _capture_compare(kind, samples, bl, collectives):
 def capture_work(captures, controls, slack_ms):
     """Compare DEP8 step records to their own point and two untraced controls per engine at verify width six."""
     from pathlib import Path
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "serving"))
-    import batch_log as bl
+    bl = _batch_log()
     samples, collectives = {}, {}
     for eng, (point, trace, steps, parts), keys in zip("TV", captures, ("ab", "cd")):
         collectives[eng] = re.compile(read_parts(parts)["collective_kernel"])
