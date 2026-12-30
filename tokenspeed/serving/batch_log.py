@@ -8441,6 +8441,92 @@ def vllm_dp_steps(steps, start, end, fit_max_ms=1000.0, small_tokens=64, short_m
     return out
 
 
+def dispatch_exposure(window, ranks, episodes, moves, *, rounds=None, steps=None, stall_s=1.0, decode_s=0.1):
+    """Cross complete dispatch intervals with eviction and rebalance windows, in epoch seconds.
+
+    Pass dp_rounds including the next dispatch or raw vLLM steps. The latter must align by index.
+    A TokenSpeed gap is classified by the preceding plan (overlap lag one), never by the plan
+    dispatched at its end. Uncertain boundaries and incomplete plans stay out of the controls. Compare stalls with the
+    same spans five seconds earlier and later where all three fall inside the window.
+    """
+    start, end = window
+    if (rounds is None) == (steps is None) or ranks < 1 or end <= start:
+        raise ValueError("need one stream, positive rank count and nonempty window")
+    times = []
+    skew = []
+    coverage = collections.Counter()
+    if rounds is not None:
+        expected = set(range(ranks))
+        for i, r in enumerate(rounds):
+            t = r["ts"]
+            if not start <= t < end:
+                continue
+            complete = set(r["lines"]) == expected
+            coverage.update(lines=len(r["lines"]), clusters=1, complete=int(complete))
+            if complete:
+                skew.append(1000 * (max(e["ts"] for e in r["lines"].values()) - t))
+            u = rounds[i + 1]["ts"] if i + 1 < len(rounds) else end
+            if not i or i + 1 == len(rounds) or u > end or any(
+                    set(x["lines"]) != expected for x in rounds[i - 1:i + 2]):
+                coverage.update(excluded=1, excluded_s=min(end, u) - t)
+                continue
+            kind = "decode_only" if all(e["kind"] == "Decode" for e in rounds[i - 1]["lines"].values()) else "prompt"
+            times.append((t, u, kind))
+    else:
+        _, _, rows, audit = _vllm_dp_rows(steps, start, end, ranks)
+        coverage.update(complete=len(rows), first=audit["first"], last=audit["last"])
+        for r in rows:
+            t, u = r["first_start"], r["last_end"]
+            if u <= end:
+                times.append((t, u, r["kind"]))
+            else:
+                coverage.update(excluded=1, excluded_s=end - t)
+    cells = collections.defaultdict(collections.Counter)
+    stalls = []
+    for t, u, kind in times:
+        ev, move = (any(a < u and b > t for a, b in spans) for spans in (episodes, moves))
+        long = u - t >= stall_s
+        slow = kind == "decode_only" and u - t >= decode_s
+        cells[kind, ev, move].update(n=1, seconds=u - t, long=int(long), slow=int(slow))
+        if long or slow:
+            stalls.append(dict(t0=t, t1=u, ranks=set(range(ranks)), kind=kind, eviction=ev, move=move))
+    controls = collections.defaultdict(collections.Counter)
+    for s in stalls:
+        t, u = s["t0"], s["t1"]
+        if t - 5 >= start and u + 5 <= end:
+            for offset in (-5, 0, 5):
+                counts = controls[s["kind"], offset]
+                counts.update(n=1, eviction=int(any(a < u + offset and b > t + offset for a, b in episodes)),
+                              move=int(any(a < u + offset and b > t + offset for a, b in moves)))
+    return dict(coverage=coverage, skew_ms=_dist4(skew), cells=dict(cells), stalls=stalls, controls=dict(controls))
+
+
+def expert_windows(lines, window, year=None, offset_s=None):
+    """TokenSpeed target host applies or vLLM async target envelopes including one second of stamp uncertainty."""
+    spans = []
+    for line in lines:
+        if year is None:
+            if "Expert rebalance" not in line or "target chunk" not in line:
+                continue
+            e = parse_rebalance_cost_line(line)
+            if not e or e["event"] != "chunk_cost":
+                continue
+            a = e["ts"]
+            b = a + e["host_ms"] / 1000
+        else:
+            if "Async EPLB rearranged" not in line or "(draft)" in line:
+                continue
+            m = re.search(r"(\d\d-\d\d \d\d:\d\d:\d\d).*Async EPLB rearranged .* in ([\d.]+) s", line)
+            if not m:
+                raise ValueError("unrecognized EPLB line")
+            stamp = dt.datetime.strptime(f"{year}-{m[1]}", "%Y-%m-%d %H:%M:%S")
+            t = stamp.replace(tzinfo=dt.timezone.utc).timestamp() - offset_s
+            a, b = t - float(m[2]) - 0.005, t + 1
+        if a < window[1] and b > window[0]:
+            spans.append((a, b))
+    return spans
+
+
 def render_vllm_dp_steps(dp):
     f = lambda x, d=1: "-" if x is None else f"{x:,.{d}f}"  # noqa: E731
     q = lambda v, d=1: " / ".join(f(v[k], d) for k in ("mean", "p50", "p90", "p99"))  # noqa: E731
