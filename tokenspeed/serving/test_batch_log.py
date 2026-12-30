@@ -23,6 +23,18 @@ import log_fixtures  # noqa: E402
 T = 1_800_000_000.0  # 2027-01-15T08:00:00Z, a whole second
 
 
+def test_joint_point_reports_profile_bounds_and_excludes_warmup(tmp_path):
+    (tmp_path / "aiperf").mkdir()
+    (tmp_path / "aiperf/aiperf.log").write_text(
+        "PhaseRecordsStats(phase=CreditPhase.PROFILING, phase_index=0, start_ns=1800000000000000000, "
+        "sent_end_ns=1800000001000000000, requests_end_ns=1800000002000000000)\n")
+    (tmp_path / "server.stderr.log").write_text("".join(
+        batch(T + i, "Decode", 0, running_req=1) for i in (-1, 0, 1, 2)))
+    marks, rows, _, _ = batch_log.joint_point(tmp_path, "T", 1, 6, .02)
+    assert tuple(map(int, marks)) == (1800000000000000000, 1800000001000000000, 1800000002000000000)
+    assert [r["t"] for r in rows] == [T, T + 1]
+
+
 def test_dispatch_exposure_lag_and_partial():
     def row(t, kind="Decode", n=2):
         return dict(ts=t, lines={i: dict(kind=kind, ts=t) for i in range(n)})
@@ -596,6 +608,19 @@ def test_request_lines_reads_accepted_and_finished_lines_with_their_rank_when_na
                     "max_new_tokens": 16},
                    {"ts": T + 1, "kind": "finished", "rid": "a-1", "dp_rank": 3, "finish_reason": "abort",
                     "prompt_tokens": 900, "completion_tokens": 16, "cached_tokens": 512}]
+
+
+def test_vllm_observer_rejects_unterminated_close(tmp_path):
+    import collections
+    import pytest
+    path = tmp_path / "events-0-9.jsonl"
+    fields = dict(v=1, role="worker", pid=9, dp=0, dropped=0, wall_ns=10**18)
+    opened = dict(fields, phase="open", seq=1, mono_ns=10)
+    closed = dict(fields, phase="close", seq=2, mono_ns=11, live=0, batches=0, ready=0, intake=0,
+                  active=False, missing_timers=0, windows=0, pending=[])
+    path.write_text(json.dumps(opened) + "\n" + json.dumps(closed))
+    with pytest.raises(ValueError, match="partial line"):
+        list(batch_log._observer_events(path, 0, "worker", collections.Counter()))
 
 
 def test_request_work_counts_unexported_length_and_abort() -> None:
