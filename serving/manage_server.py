@@ -4593,9 +4593,8 @@ def gsm8k_dataset_pin_command(revision: str, dataset: str, config: str, output: 
     return {**record, "fetched": fetched, "check_before": before.stderr.strip() if fetched else None}
 
 
-# What the acceptance record's counts are when AIPerf scraped more than one endpoint (dsv41-mi355-dep8-first-principles
-# r2-ref-replay: the reference's hours recorded 185990166 accepted drafts in 74098946 verifications, twice the
-# engine's own 92995083 in 37049473, because vllm-router's /metrics repeats the engine's).
+# AIPerf can scrape the same counters twice when vllm-router exposes the engine's metrics.
+# Keep InferenceX's totals for the whole export and count each distinct reading once for the engine.
 ACCEPTANCE_ENDPOINT_RULE = (
     "accepted_draft_tokens and verifications are InferenceX's reader over every series of the export, so over every "
     "endpoint AIPerf scraped: a router whose /metrics repeats the engine's counters (vllm-router beside the engine "
