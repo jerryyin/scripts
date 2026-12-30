@@ -403,6 +403,56 @@ class TokenSpeedRecipePortTest(unittest.TestCase):
                 assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", env, says)
 
 
+class LaunchSettingsTest(unittest.TestCase):
+    recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+    env = {"GPU_IDS": "0,1,2,3,4,5,6,7", "RECIPE_MAX_NUM_SEQS": "64", "RECIPE_CUDAGRAPH_MAX_BS": "8"}
+
+    def test_launch_settings_reach_server_and_record(self) -> None:
+        env = {**self.env, "RECIPE_CUDAGRAPH_SIZES": "1,3,6,8", "RECIPE_SEED": "0",
+               "RECIPE_TRUST_REMOTE_CODE": "off", "RECIPE_ENGINE_STARTUP_TIMEOUT": "3600",
+               "RECIPE_WORKER_STARTUP_TIMEOUT_SECS": "3600", "RECIPE_MAX_CONCURRENT_REQUESTS": "32768",
+               "RECIPE_RATE_LIMIT_TOKENS_PER_SECOND": "30000"}
+        start = start_argv(self.recipe, env)
+        self.assertEqual(start.returncode, 0, start.stderr)
+        printed = record(print_argv(self.recipe, env))
+        argv = printed["argv"]
+        self.assertEqual(start.stdout.splitlines(), argv)
+        self.assertEqual(json.loads(start.stderr.split("recipe-resolved ", 1)[1]), printed)
+        self.assertNotIn("--trust-remote-code", argv)
+        at = argv.index("--cudagraph-capture-sizes")
+        self.assertEqual(argv[at + 1:at + 5], ["1", "3", "6", "8"])
+        self.assertTrue(argv[at + 5].startswith("--"))
+        for key, val in (("seed", "0"), ("engine_startup_timeout", "3600"), ("worker_startup_timeout_secs", "3600"),
+                         ("max_concurrent_requests", "32768"), ("rate_limit_tokens_per_second", "30000"),
+                         ("trust_remote_code", "off"), ("cudagraph_sizes", "1-3-6-8")):
+            self.assertEqual(printed["variant"][key], val)
+            self.assertIn(f",{key}={val}", printed["variant_id"])
+            if key not in ("trust_remote_code", "cudagraph_sizes"):
+                flag = "--" + key.replace("_", "-")
+                self.assertEqual(argv.count(flag), 1)
+                self.assertEqual(argv[argv.index(flag) + 1], val)
+
+    def test_launch_defaults(self) -> None:
+        default = record(print_argv(self.recipe, self.env))
+        self.assertEqual(default, record(print_argv(self.recipe, {
+            **self.env, "RECIPE_SEED": "default", "RECIPE_TRUST_REMOTE_CODE": "on", "RECIPE_CUDAGRAPH_SIZES": "default",
+            "RECIPE_ENGINE_STARTUP_TIMEOUT": "default", "RECIPE_WORKER_STARTUP_TIMEOUT_SECS": "default",
+            "RECIPE_MAX_CONCURRENT_REQUESTS": "default", "RECIPE_RATE_LIMIT_TOKENS_PER_SECOND": "default"})))
+        self.assertIn("--trust-remote-code", default["argv"])
+        self.assertNotIn("--seed", default["argv"])
+        self.assertNotIn("--max-concurrent-requests", default["argv"])
+
+    def test_invalid_launch_settings(self) -> None:
+        for key, value in (("SEED", "-1"), ("SEED", "4294967296"), ("TRUST_REMOTE_CODE", "maybe"),
+                           ("ENGINE_STARTUP_TIMEOUT", "0"), ("WORKER_STARTUP_TIMEOUT_SECS", "-1"),
+                           ("MAX_CONCURRENT_REQUESTS", "xyz"), ("RATE_LIMIT_TOKENS_PER_SECOND", "1.5"),
+                           ("CUDAGRAPH_SIZES", "1,2,"), ("CUDAGRAPH_SIZES", "1,3,3"), ("CUDAGRAPH_SIZES", "1,9")):
+            name = "RECIPE_" + key
+            assert_refused(self, self.recipe, {**self.env, name: value}, name)
+        assert_refused(self, self.recipe, {**self.env, "RECIPE_CUDAGRAPH_SIZES": "1,4,8",
+                                           "RECIPE_CUDAGRAPH_DENSE_BS": "max"}, "RECIPE_CUDAGRAPH_DENSE_BS")
+
+
 class RetractionSnapshotVariantTest(unittest.TestCase):
     recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
     env = {"GPU_IDS": "0,1,2,3,4,5,6,7", "RECIPE_ENGRAM_HOST_TABLE": "off", "RECIPE_ENGRAM_IRIS_SHARDS": "on"}
