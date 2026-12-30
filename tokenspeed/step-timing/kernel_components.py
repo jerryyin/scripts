@@ -7787,15 +7787,20 @@ def _capture_compare(kind, samples, bl, collectives):
             _capture_parts(kind + str(peak) + engine, [[r]], collectives[engine])
 
 
-def capture_work(captures, controls, slack_ms):
-    """Compare DEP8 step records to their own point and two untraced controls per engine at verify width six."""
+CAPTURE_VERIFY_ROWS = 6
+
+
+def capture_work(captures, controls, slack_ms, verify_rows):
+    """Compare DEP8 step records to their own point and two untraced controls per engine."""
     from pathlib import Path
+    if verify_rows != CAPTURE_VERIFY_ROWS:
+        raise ValueError(f"DEP8 capture comparison requires {CAPTURE_VERIFY_ROWS} verification rows")
     bl = _batch_log()
     samples, collectives = {}, {}
     for eng, (point, trace, steps, parts), keys in zip("TV", captures, ("ab", "cd")):
         collectives[eng] = re.compile(read_parts(parts)["collective_kernel"])
         for key, path in zip(eng + keys, (point, *controls["TV".index(eng)])):
-            marks, rows, _, audit = bl.joint_point(Path(path), eng, 8, 6, 0.02)
+            marks, rows, _, audit = bl.joint_point(Path(path), eng, 8, verify_rows, 0.02)
             bl._work_demand(rows, bl.aiperf_request_records(Path(path) / "aiperf/profile_export.jsonl"))
             print("point", key, *marks, *audit)
             start, stop, end = (int(x) / 1e9 for x in marks)
@@ -8221,7 +8226,8 @@ def main():
                     help="--step-bins: only these windows of the side")
     ap.add_argument("--bins-tol-us", type=float, default=5000.0, help="--step-bins: a pass's ranks start within this")
     ap.add_argument("--bins-ranks", type=int, help="--step-bins: ranks a pass needs (default: the side's agents)")
-    ap.add_argument("--bins-verify-rows", type=int, default=6, help="--step-bins --bins-log: tokens a decode row feeds")
+    ap.add_argument("--bins-verify-rows", type=int, help="draft proposals plus one target position "
+                    f"(--step-bins --bins-log: default 6, --capture-work: must specify {CAPTURE_VERIFY_ROWS})")
     ap.add_argument("--bins-slack-ms", type=float, default=50.0,
                     help="--bins-log: the round's line at most this after the pass's start. --bins-vllm-log: "
                          "maximum absolute difference at either end of each rank interval")
@@ -8277,7 +8283,7 @@ def main():
                          "directory (repeatable; analyze_trace.py LDS_RULE): the parts table's and CSV's lds_bytes")
     ap.add_argument("--top", type=int, default=30, help="launch shapes listed in the --parts table")
     ap.add_argument("--capture-work", nargs=4, action="append", metavar=("POINT", "TRACE_JSON", "STEPS", "PARTS"),
-                    help="DEP8 width six: compare captures at joint work and audit lag, closure and untraced support. "
+                    help="DEP8: compare captures at joint work and audit lag, closure and untraced support. "
                          "Give TokenSpeed then vLLM, with all --step-records types, PID and clock. Uses --bins-slack-ms")
     ap.add_argument("--controls", nargs=2, action="append", metavar=("H1", "H2"),
                     help="--capture-work untraced points, once per engine in the same order")
@@ -8285,7 +8291,9 @@ def main():
     if a.capture_work or a.controls:
         if len(a.capture_work or []) != 2 or len(a.controls or []) != 2:
             ap.error("need --capture-work and --controls twice each")
-        return capture_work(a.capture_work, a.controls, a.bins_slack_ms)
+        if a.bins_verify_rows != CAPTURE_VERIFY_ROWS:
+            ap.error(f"--capture-work requires --bins-verify-rows {CAPTURE_VERIFY_ROWS}")
+        return capture_work(a.capture_work, a.controls, a.bins_slack_ms, a.bins_verify_rows)
     if a.step_records_pids and not (a.trace and a.step_records):
         ap.error("--step-records-pids needs --trace and --step-records")
     if a.bins_vllm_log and not a.step_bins:
@@ -8323,10 +8331,11 @@ def main():
         wins = {x.split("=", 1)[0]: window_set(x.split("=", 1)[1]) for x in a.bins_windows}
         kv = lambda text, conv: {k: conv(v) for k, v in (x.split("=", 1) for x in text.split(","))} if text else None
         sides = []
+        verify_rows = 6 if a.bins_verify_rows is None else a.bins_verify_rows
         for x in a.step_bins:
             lab, path = x.split("=", 1)
             recs = json.load(open(path))
-            rounds = _bins_log_rounds(logs[lab], a.bins_verify_rows) if lab in logs else None
+            rounds = _bins_log_rounds(logs[lab], verify_rows) if lab in logs else None
             rb = []
             for y in a.rebook:
                 m = re.fullmatch(r"(.+?):(.+)=([^=]+)", y)
