@@ -8774,16 +8774,16 @@ def _timer_round(group, width):
                        longest=max(s["gpu_ms"] for s in group))
 
 
+def indexed_vllm_groups(steps, start, end, ranks):
+    """Return complete timer groups in index order (one step per rank) and the nearest-start audit."""
+    by_dp, dps, _, audit = _vllm_dp_rows(steps, start, end, index_ranks=ranks)
+    return zip(*(by_dp[d] for d in dps)), audit
+
+
 def _timer_work(steps, start, end, ranks, width):
-    # Validate the complete streams before slicing at the sending boundary, which can split an index.
-    dp = vllm_dp_steps(steps, start, end, index_ranks=ranks)
-    audit = dp["index_audit"]
-    ordered = sorted((s for s in steps if start <= s["start"] < end), key=lambda s: (s["i"], s["dp"]))
-    out = []
-    for j in range(0, len(ordered), ranks):
-        group = ordered[j:j + ranks]
-        out.append(_timer_round(group, width))
-    return out, audit
+    # A sending boundary can split an index. Validate the full streams before slicing.
+    groups, audit = indexed_vllm_groups(steps, start, end, ranks)
+    return [_timer_round(group, width) for group in groups], audit
 
 
 def _work_demand(rounds, records):
@@ -8951,15 +8951,22 @@ def _joint_key(r, mode, scale):
     return base
 
 
-def joint_support(samples, ref_start, mode, scale=1, minimum=1, detail=False):
-    """Compare row-weighted durations on cells present in every sample. Reference samples start at ref_start."""
+def work_cells(samples, key, minimum=1):
+    """Index each sample by work and return the keys with at least minimum rounds in every sample."""
     tables = []
     for sample in samples:
         table = collections.defaultdict(list)
-        for r in sample:
-            table[_joint_key(r, mode, scale)].append(r)
+        for row in sample:
+            table[key(row)].append(row)
         tables.append(table)
-    common = sorted(set.intersection(*({k for k, v in t.items() if len(v) >= minimum} for t in tables)), key=str)
+    common = set.intersection(*({k for k, v in t.items() if len(v) >= minimum} for t in tables))
+    return tables, common
+
+
+def joint_support(samples, ref_start, mode, scale=1, minimum=1, detail=False):
+    """Compare row-weighted durations on cells present in every sample. Reference samples start at ref_start."""
+    tables, common = work_cells(samples, lambda r: _joint_key(r, mode, scale), minimum)
+    common = sorted(common, key=str)
     mass = [[sum(r["G"] for r in t[k]) for k in common] for t in tables]
     weights = [list(map(sum, zip(*side))) for side in (mass[ref_start:], mass[:ref_start])]
     out = []
@@ -14682,18 +14689,19 @@ def request_work_main(argv):
                                          exported=len(set(dropped).intersection(r["x_request_id"] for r in records)))
         with (a.point / "server.stdout.log").open() as fh:
             steps, _, _ = parse_vllm_steps(fh)
-        dp = vllm_dp_steps(steps, start, end, index_ranks=a.ranks)
-        audit = dp["index_audit"]
+        _, _, rows, audit = _vllm_dp_rows(steps, start, end, index_ranks=a.ranks)
         result["indices"] = [audit["first"], audit["last"]]
-        first = {}
+        # Preserve phase order from the log even when timers arrive out of index order.
+        phases = {}
+        for s in steps:
+            if start <= s["start"] < end and s["i"] not in phases:
+                row = rows[s["i"] - audit["first"]]
+                phases[s["i"]] = phase(row["first_start"])
+        for name in phases.values():
+            dispatch[name]["complete"] += 1
         for s in steps:
             if start <= s["start"] < end:
-                first[s["i"]] = min(first.get(s["i"], s["start"]), s["start"])
-        for t in first.values():
-            dispatch[phase(t)]["complete"] += 1
-        for s in steps:
-            if start <= s["start"] < end:
-                group = phase(first[s["i"]])
+                group = phases[s["i"]]
                 dispatch[group].update(lines=1, rows=s["gen_reqs"], prompt=s["ctx_tokens"],
                                        gen_tokens=s["gen_tokens"], crossed=int(phase(s["start"]) != group))
     result["all_dispatch"] = sum(dispatch.values(), collections.Counter())
