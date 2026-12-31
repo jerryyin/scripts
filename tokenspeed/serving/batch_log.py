@@ -14422,7 +14422,138 @@ def _membership_scores(t, ms, prompt, first, start, n, y, actual, numerator, ori
     )
 
 
-def _membership(data, counters, forced, stop, replay, width, first_index=0):
+
+def _observed_vllm(path, success, first_index, rank, t, g, p, c, dropped):
+    """Check every profile row against stdout before using a qualified observer export as a holdout."""
+    import json
+    import numpy as np
+
+    clients = {r["x_request_id"]: j for j, r in enumerate(success)}
+    seen, keys, unscored = set(), set(), set()
+    opens, passes, scheduled, result, final = np.zeros((5, len(success)), dtype=np.int64)
+    chunks, prompt = np.zeros_like(c), np.zeros_like(p)
+    occupancy = np.zeros((len(t) + 1, g.shape[1]), dtype=int)
+    groups = collections.defaultdict(collections.Counter)
+    by_rank = [collections.Counter() for _ in range(g.shape[1])]
+    examples = {}
+    with path.open() as f:
+        for line in f:
+            req = json.loads(line)
+            dp, key = req["dp"], req["key"]
+            if (dp, key) in keys or not 0 <= dp < len(by_rank):
+                raise ValueError("duplicate or invalid observer key")
+            keys.add((dp, key))
+            seq = req.get("chunks", [])
+            spans = req.get("spans", [])
+            if not seq:
+                raise ValueError(f"unscheduled observer request {dp}/{key}")
+            if seq[0][0] < first_index:
+                if req["last_index"] >= first_index or req["group"] not in ("unmatched", "warmup"):
+                    raise ValueError("observer request crosses profile start")
+                continue
+            if req["last_index"] >= first_index + len(t):
+                raise ValueError("observer outside profile")
+            client = req["client"]
+            name = "success" if client else "unscored"
+            x = groups[name]
+            a = by_rank[dp]
+            a[name] += 1
+            x[req["reason"]] += 1
+            start = seq[-1][0] + 1
+            raw, kept, sent = (req.get(k, []) for k in ("draws", "kept", "handed"))
+            rows = len(raw)
+            if spans != ([[start, start + rows]] if rows else []) or rows != len(sent) or rows != len(kept):
+                raise ValueError(f"noncontiguous or incomplete decode for {dp}/{key}")
+            if req["last_index"] != start + rows - 1 or any(b[0] <= a[0] for a, b in zip(seq, seq[1:])):
+                raise ValueError("invalid prompt or final index")
+            for i, ctx, n, *_ in seq:
+                chunks[i - first_index, dp] += 1
+                prompt[i - first_index, dp] += n
+            for lo, hi in spans:
+                occupancy[lo - first_index, dp] += 1
+                occupancy[hi - first_index, dp] -= 1
+            count = rows - sent.count(None)
+            if any(v is None for v in sent[:count]) or any(v is not None for v in sent[count:]):
+                raise ValueError("nonterminal output hole")
+            stats = req["totals"]
+            x.update(stats)
+            x["prompt_input"] += req["prompt"]
+            x["committed"] += count
+            x["one_chunk"] += int(len(seq) == 1)
+            x["multi_chunk"] += int(len(seq) > 1)
+            x["chunk_gaps"] += seq[-1][0] - seq[0][0] + 1 - len(seq)
+            x["trailing_" + str(rows - count)] += 1
+            x["decode_three"] += raw.count(3)
+            x["decode_four"] += raw.count(4)
+            x["commit_three"] += raw[:count].count(3)
+            x["commit_four"] += raw[:count].count(4)
+            if None in raw or None in kept:
+                raise ValueError(f"missing decode draw or stop result for {dp}/{key}")
+            x["commit_raw"] += sum(raw[:count])
+            x["commit_after"] += sum(kept[:count])
+            x["commit_output"] += sum(sent[:count])
+            x["commit_handoff_mismatch"] += int(kept[:count] != sent[:count])
+            x["clip_mismatch"] += int(sum(raw) - sum(kept) != stats["clipped"])
+            x["out_mismatch"] += int(sum(sent[:count]) + stats["prompt_emitted"] != stats["emitted"])
+            x["trailing_raw"] += sum(raw[count:])
+            x["prompt_discontinuities"] += sum(l[1] + l[2] != r[1] for l, r in zip(seq, seq[1:]))
+            x["prompt_ends_short_or_over"] += int(seq[-1][1] + seq[-1][2] != req["prompt"])
+            x["replay_error"] += int(stats["prompt"] != stats["computed"] + stats.get("scheduled_cached_prefix", 0))
+            if count:
+                x["last_cut_" + str(raw[count - 1] - kept[count - 1])] += 1
+                x["nonterminal_clip"] += sum(raw[:count - 1]) - sum(kept[:count - 1])
+            a.update(rows=rows, chunks=len(seq), committed=count, prompt=stats["prompt"], local=stats["local"],
+                     computed=stats["computed"], output=stats["emitted"], clipped=stats["clipped"],
+                     accepted=sum(raw[:count]) - count, context=stats.get("decode_context", 0))
+            if not client:
+                match = re.fullmatch(r"chatcmpl-([a-f0-9-]{36})", req["external"] or "")
+                if not match or match[1] in unscored:
+                    raise ValueError("unrecognized or reused unscored ID")
+                unscored.add(match[1])
+                a.update(unscored_passes=count, unscored_output=stats["emitted"], unscored_rows=rows)
+                examples.setdefault(req["reason"], [match[1], dp, key, start, rows, count, stats["emitted"]])
+                continue
+            xid = client["x_request_id"]
+            if xid not in clients or xid in seen:
+                raise ValueError(f"ambiguous observer ID {xid}")
+            seen.add(xid)
+            j = clients[xid]
+            if (dp != rank[j] or success[j]["start"] != client["start"] or success[j]["end"] != client["end"]
+                    or success[j]["osl"] != stats["emitted"] or stats["prompt_emitted"] != 1):
+                raise ValueError(f"observer/request mismatch {xid}")
+            opens[j], passes[j], scheduled[j] = start - first_index, count, rows
+            result[j], final[j] = req["first_result_ns"], req["last_result_ns"]
+            if count and rows > count and "trailing" not in examples:
+                examples["trailing"] = [xid, dp, key, seq[-1], start, rows, raw[-3:], kept[-3:], sent[-3:]]
+    if len(seen) != len(success) or len(set(dropped)) != len(dropped) or unscored != set(dropped):
+        raise ValueError("observer ID sets disagree with exports or dropped streams")
+    for label, x, y in (("chunks", chunks, c), ("prompt", prompt, p), ("decode", occupancy[:-1].cumsum(0), g)):
+        if not np.array_equal(x, y):
+            raise ValueError(f"observer differs from {label} at {np.argwhere(x != y)[0]}")
+    return dict(groups=groups, ranks=by_rank, examples=examples), opens, passes, scheduled, result, final
+
+
+def _allocation_check(assigned, n, opens, passes, rank, y, ms, actual, near, success, first_index):
+    """Compare intervals by identity, including the measured percentile neighborhood."""
+    import numpy as np
+
+    use = y > 0
+    lo, hi = (percentile(actual[use].tolist(), q) for q in (.89, .91))
+    band = use & (lo <= actual) & (actual <= hi)
+    mismatch = (assigned != opens) | (n != passes)
+    overlap = np.maximum(0, np.minimum(assigned + n, opens + passes) - np.maximum(assigned, opens))
+    prefix = np.r_[0., ms.cumsum()]
+    elapsed = prefix[assigned + n] - prefix[assigned]
+    example_ids = list(near) + list(np.flatnonzero(mismatch & band)[:1])
+    return dict(wrong_by_rank=np.bincount(rank[mismatch], minlength=int(rank.max()) + 1),
+                short=(n < passes).sum(), long=(n > passes).sum(), wrong=mismatch.sum(),
+                missing=(passes - overlap).sum(), extra=(n - overlap).sum(),
+                band_wrong=(mismatch & band).sum(), band=band.sum(),
+                examples=[[success[j]["x_request_id"], rank[j], assigned[j] + first_index, opens[j] + first_index,
+                           n[j], passes[j], elapsed[j] / y[j], actual[j]] for j in example_ids])
+
+
+def _membership(data, counters, forced, stop, replay, width, first_index=0, observed=None, dropped=()):
     import numpy as np
 
     rows, t, ms, g, p, c, cache, routes, context, missing = data
@@ -14584,6 +14715,52 @@ def _membership(data, counters, forced, stop, replay, width, first_index=0):
         drafts = counter("vllm:spec_decode_num_drafts")
         cuts = drafts + counter("vllm:spec_decode_num_accepted_tokens") + nreq - gen
         assigned = _nearest_opening(t, c, first, rank, 0)
+        if observed:
+            evidence, opens, committed, scheduled, result_ns, final_ns = _observed_vllm(
+                observed, success, first_index, rank, t, g, p, c, dropped)
+            out["observed"] = evidence
+            predicted = np.zeros_like(c)
+            np.add.at(predicted, (assigned - 1, rank), 1)
+            excess = np.maximum(0, predicted - c)
+            first_bad = np.argwhere(excess > 0)[:1]
+            wrong = np.flatnonzero(assigned != opens)
+            residual = (first - t[opens]) * 1000
+            evidence.update(
+                prompt_overflow=excess.sum(0), overflow_cells=(excess > 0).sum(),
+                overflow_example=[[i + first_index, d, predicted[i, d], c[i, d]] for i, d in first_bad],
+                opening_errors=group(rank, assigned != opens),
+                opening_examples=[[success[j]["x_request_id"], rank[j], first[j], assigned[j] + first_index,
+                                   opens[j] + first_index, t[assigned[j]], t[opens[j]], result_ns[j]] for j in wrong[:3]],
+                first_offset_ms=_q_stats(residual.tolist()), first_range_ms=[residual.min(), residual.max()],
+                content_after_core_ms=_q_stats(((first - result_ns / 1e9) * 1000).tolist()),
+                end_after_core_ms=_q_stats(((arr("end") - final_ns / 1e9) * 1000).tolist()),
+                committed=group(rank, committed), scheduled=group(rank, scheduled),
+                counter_verify_delta=[r["committed"] for r in evidence["ranks"]] - drafts,
+                counter_output_delta=[r["output"] for r in evidence["ranks"]] - gen,
+                counter_accepted_delta=[r["accepted"] for r in evidence["ranks"]] -
+                                       counter("vllm:spec_decode_num_accepted_tokens"),
+                counter_clip_delta=[r["clipped"] for r in evidence["ranks"]] - cuts,
+                counter_prompt_delta=[r["computed"] + r["local"] for r in evidence["ranks"]] -
+                                     counter("vllm:prompt_tokens"),
+            )
+            # Hold the true prompt opening fixed in both removal tests. Never certify an infeasible clock.
+            evidence["conditional_on_observed_openings"] = True
+            evidence["clock_allocation"] = _allocation_check(
+                assigned, committed, opens, committed, rank, y, ms, actual, near, success, first_index
+            ) if (assigned + committed <= len(t)).all() else None
+            evidence["counter_accepted"] = counter("vllm:spec_decode_num_accepted_tokens")
+            evidence["counter_prompt"] = counter("vllm:prompt_tokens")
+            evidence["unscored_rows"] = g.sum(0) - group(rank, scheduled)
+            evidence["unscored_verify"] = [r["unscored_passes"] for r in evidence["ranks"]]
+            evidence["unscored_generation"] = [r["unscored_output"] for r in evidence["ranks"]]
+            scheduled_success = _occupancy(opens, scheduled, rank, g)
+            for label, starts, counts in (("clock", assigned, committed), ("clock_content", assigned, gap),
+                                          ("committed", opens, committed), ("scheduled", opens, scheduled)):
+                if (starts + counts > len(t)).any():
+                    evidence[label + "_overrun"] = (starts + counts > len(t)).sum()
+                else:
+                    check(label, starts, counts)
+            assigned = opens
         tail = np.zeros_like(c)
         np.add.at(tail, (assigned - 1, rank), 1)
         if (tail > c).any():
@@ -14650,6 +14827,30 @@ def _membership(data, counters, forced, stop, replay, width, first_index=0):
             tests[label]["different"] = int(np.sum(fitted != n))
             tests[label]["clip_min"] = group(rank, np.maximum(0, 3 * n - y))
             tests[label]["clip_max"] = group(rank, np.minimum(3, 4 * n - y))
+            if observed:
+                tests[label]["allocation"] = _allocation_check(
+                    assigned, n, opens, committed, rank, y, ms, actual, near, success, first_index)
+                tests[label]["correct_removals"] = group(rank, (n < fitted) & (n == committed))
+                tests[label]["removed"] = group(rank, n < fitted)
+                conflict = _occupancy(assigned, n, rank, g) - scheduled_success
+                tests[label]["overflow_with_unscored"] = np.maximum(conflict, 0).sum(0)
+                if label == "short":
+                    short = n
+                else:
+                    evidence["short_long_disagree"] = group(rank, short != n)
+                    evidence["neither_right"] = group(rank, (short != committed) & (n != committed))
+                    evidence["different_examples"] = [
+                        [success[j]["x_request_id"], rank[j], opens[j] + first_index, gap[j], fitted[j],
+                         ms[opens[j] + fitted[j] - 1], short[j], n[j], committed[j], scheduled[j]]
+                        for j in np.flatnonzero(short != n)[:3]
+                    ]
+        if observed:
+            for label, counts in (("content", gap), ("trim", fitted), ("scheduled", scheduled)):
+                tests[label]["allocation"] = _allocation_check(
+                    assigned, counts, opens, committed, rank, y, ms, actual, near, success, first_index)
+            evidence["needed_removals"] = group(rank, fitted > committed)
+            evidence["needed_additions"] = group(rank, fitted < committed)
+            evidence["target_delta"] = target - [r["unscored_passes"] for r in evidence["ranks"]]
         mandatory = _occupancy(assigned, low, rank, g)
         bound = np.minimum(high, len(g) - assigned)
         for d in range(ranks):
@@ -14709,10 +14910,14 @@ def request_work_main(argv):
     ap.add_argument("--credit-db", type=Path, help="TokenSpeed events: request_times.py lifecycle SQLite file")
     ap.add_argument("--requests-out", type=Path, help="with --events-dir: new JSONL per admission or add key")
     ap.add_argument("--batches-out", type=Path, help="also stream each joined schedule, timer and result to new JSONL")
+    ap.add_argument("--observed-requests", type=Path,
+                    help="vLLM --membership: audit the first-content clock and condition allocations on observed openings")
     ap.add_argument("--qualified-prefix", action="store_true",
                     help="vLLM only: accept a drained core prefix ending in post-profile empty abort, export indices")
     ap.add_argument("--membership", action="store_true", help="check rank allocations and fixed-cohort scores")
     a = ap.parse_args(argv)
+    if a.observed_requests and (not a.membership or a.engine != "vllm"):
+        ap.error("--observed-requests requires vLLM --membership")
     if a.qualified_prefix and (not a.events_dir or a.engine != "vllm"):
         ap.error("--qualified-prefix requires vLLM --events-dir")
     if a.credit_db and (not a.events_dir or a.engine != "tokenspeed"):
@@ -14842,7 +15047,8 @@ def request_work_main(argv):
                   else dict(steps=steps))
         data = _membership_load(a.point, start, end, records, a.ranks, a.verify_rows, **inputs)
         result["membership"] = _membership(data, series, a.forced, stop, a.replay_window, a.verify_rows,
-                                           result.get("indices", [0])[0])
+                                           result.get("indices", [0])[0], a.observed_requests,
+                                           dropped if a.engine == "vllm" else ())
     print(json.dumps(result, indent=2, default=lambda x: x.tolist()))
     return 0
 
