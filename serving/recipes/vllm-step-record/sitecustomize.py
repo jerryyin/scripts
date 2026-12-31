@@ -25,6 +25,10 @@ finish reason, [local cache, external cache, computed] or null]. Null is unavail
 Clock spans are host monotonic ns. Only device.start_ns/end_ns are anchored GPU wall estimates. Capture throughout
 warmup and drain and intersect with client windows offline. A missing device event can be an unread final timing.
 
+With both options above, STEP_RECORD_DEVICE=<40 lowercase hex toolkit revision> opts into the separate admission
+and device streams described in README.md. In this mode the first anchor is asynchronous, sync_us is its host
+uncertainty interval, and the core closes at the end of request processing before resource teardown.
+
 Lines (STEP_LINE and DELAYER_LINE below; one write per batch of lines, at most every FLUSH_S seconds):
   vllm-step dp=D i=I start=S end=E gpu_ms=G ctx_reqs=A ctx_tokens=B gen_reqs=C gen_tokens=T dummy=0|1 read=R
     D the data-parallel rank, I the worker timer's iteration index (real and dummy steps; a gap is a dropped timing),
@@ -34,7 +38,8 @@ Lines (STEP_LINE and DELAYER_LINE below; one write per batch of lines, at most e
     sample_tokens), A..T vLLM's IterationDetails (context = requests with prompt tokens this step), R the host time
     the record was read (after its end event completed; R - E is the reporting lag, which bounds clock drift).
   vllm-step-anchor dp=D wall=W sync_us=U pid=P
-    the anchor: W the Unix time of the anchor event, taken between two device synchronizations U microseconds apart.
+    the anchor: W the estimated Unix time of the anchor event, taken between two device synchronizations U
+    microseconds apart in legacy mode, or from the wider host bracket described above in device mode.
   vllm-delayer dp=D t=T step=K reason=R fire=0|1 prev=Q run=N prefillable=P pending=X decodes=Y queue_hot=H partial=Z
     each decision of vLLM's PrefillDelayer (vllm/v1/core/sched/prefill_delayer.py decide) whose reason differs from
     the previous one, and every FIRE with prefillable ranks (a release); K counts this engine's decisions, N is how
@@ -124,6 +129,12 @@ def patch_iteration_timing(mod, torch=None, wall=time.time, dp_rank=_dp_rank):
     read0 = mod._TimedIteration.read
 
     def start(self, details, is_dummy=False):
+        if DEVICE is not None:
+            before = DEVICE.anchor() if not state else None
+            result = start0(self, details, is_dummy)
+            if before and details is not None and self._started and self._started[2] is not None:
+                state.update(anchor=self._started[2], before=before, dp=dp_rank())
+            return result
         if details is not None and "anchor" not in state:
             torch.cuda.synchronize()
             t0 = wall()
@@ -135,9 +146,19 @@ def patch_iteration_timing(mod, torch=None, wall=time.time, dp_rank=_dp_rank):
             OUT.put(ANCHOR_LINE.format(dp=state["dp"], wall=state["wall"], sync_us=(t1 - t0) * 1e6, pid=os.getpid()))
         return start0(self, details, is_dummy)
 
-    def read(self):
-        rec = read0(self)
-        since = state["anchor"].elapsed_time(self.start)
+    def publish(self, rec):
+        if DEVICE is not None:
+            if not state:
+                return rec
+            if "wall" not in state:
+                after = DEVICE.anchor()
+                before = state["before"]
+                state["wall"] = (before[1] + after[1]) / 2e9
+                OUT.put(ANCHOR_LINE.format(dp=state["dp"], wall=state["wall"],
+                                           sync_us=(after[3] - before[0]) / 1e3, pid=os.getpid()))
+                if EVENTS is not None:
+                    EVENTS.detail("write", "clock", before=before, after=after)
+        since = 0.0 if state["anchor"] is self.start else state["anchor"].elapsed_time(self.start)
         s = state["wall"] + since / 1000.0
         if since >= REANCHOR_MS:  # chain the anchor (see the header): this start event, at its wall time
             state["anchor"], state["wall"] = self.start, s
@@ -148,6 +169,17 @@ def patch_iteration_timing(mod, torch=None, wall=time.time, dp_rank=_dp_rank):
         if EVENTS is not None:
             EVENTS.observe(_Events.device, rec, s)
         return rec
+
+    def read(self):
+        rec = read0(self)
+        if DEVICE is None:
+            return publish(self, rec)
+        try:
+            return publish(self, rec)
+        except Exception as exc:
+            if EVENTS is not None:
+                EVENTS.detail("lost", f"clock:{type(exc).__name__}")
+            return rec
 
     mod.IterationTimer.start = start
     mod._TimedIteration.read = read
@@ -233,7 +265,7 @@ PATCHES = {
 }
 
 
-EVENTS = None
+EVENTS = DEVICE = None
 
 
 class _Events:
@@ -242,6 +274,7 @@ class _Events:
     def __init__(self, directory, dp, role="core"):
         import threading
         self.pid, self.dp, self.role = os.getpid(), dp, role
+        self.recorder = None
         self.rpc = self.last_rpc = None
         self.reply = threading.local()
         self.lock = threading.Lock()
@@ -283,11 +316,23 @@ class _Events:
                 if self.dropped == 1:
                     print(f"step observer lost data: {type(exc).__name__}", file=sys.stderr)
 
-    def close(self):
+    def detail(self, method, *args, **kwargs):
+        if self.recorder is not None:
+            try:
+                return getattr(self.recorder, method)(*args, **kwargs)
+            except Exception as exc:
+                self.recorder.lost(type(exc).__name__)
+
+    def close(self, reason="exit"):
         global EVENTS
         if self.pid != os.getpid() or self.file.closed:
             return
         EVENTS = None
+        if self.recorder is not None:
+            if reason == "exit" or (self.role == "core" and reason != "drained"):
+                self.dropped += 1
+            self.observe(lambda e: OUT.flush())
+            self.detail("close", reason, self)
         self.observe(_Events.emit, "close", pending=sorted(self.pending), live=len(self.live),
                      batches=len(self.batches), active=self.active is not None, ready=len(self.ready),
                      missing_timers=self.missing_timers, windows=len(self.windows), intake=len(self.intake))
@@ -297,8 +342,9 @@ class _Events:
             print(f"step observer close failed: {type(exc).__name__}", file=sys.stderr)
 
     def received(self, core, request):
-        return self.emit("receive", rid=request.request_id, external=request.external_req_id,
-                         client=request.client_index)
+        seq = self.emit("receive", rid=request.request_id, external=request.external_req_id, client=request.client_index)
+        self.detail("arrival", seq, request)
+        return seq
 
     def prepared(self, start, seq, result, core, request):
         self.intake[id(result[0])] = seq
@@ -309,6 +355,7 @@ class _Events:
                         client=request.client_index, previous=self.live.get(rid))
         if scheduler.requests.get(rid) is request:
             self.live[rid] = key
+        self.detail("admitted", key, scheduler, request, start)
 
     def finished(self, start, _, requests, scheduler, request_ids, finished_status):
         self.emit("finish", reason=finished_status.name,
@@ -320,6 +367,7 @@ class _Events:
     def scheduling(self, scheduler, throttle_prefills=False):
         self.schedule_start = time.monotonic_ns()
         self.throttled = throttle_prefills
+        self.detail("scheduling", scheduler, self.live)
 
     def schedule(self, scheduler, scheduler_output):
         so = scheduler_output
@@ -336,6 +384,7 @@ class _Events:
             admitted.append([members[row.req_id], req.num_preemptions, req.replay_start, self.cache(req.prefill_stats)])
         b = self.emit("schedule", start_ns=self.schedule_start, throttle=self.throttled, rows=rows, admitted=admitted,
                       preempted=[self.live.get(r) for r in so.preempted_req_ids or ()])
+        self.detail("scheduled", b, scheduler)
         if members:
             self.batches[id(so)] = b, members
 
@@ -381,6 +430,10 @@ class _Events:
 
     def sent(self, start, _, result, queue, obj, timeout=None):
         # MultiprocExecutor sends this exact tuple. Reading _next_rpc_id after return can race another call.
+        if self.recorder and self.role == "worker" and isinstance(obj, tuple) and len(obj) == 3:
+            rpc, status, _ = obj
+            if isinstance(rpc, int) and hasattr(status, "name"):
+                self.detail("write", "response", rpc=rpc, status=status.name, start_ns=start)
         if self.role != "core" or not isinstance(obj, tuple) or len(obj) != 5:
             return
         rpc, method, args, _, _ = obj
@@ -395,6 +448,7 @@ class _Events:
 
     def receiving(self, proc, rpc_request):
         self.rpc = rpc_request[0]
+        self.detail("receiving", rpc_request)
 
     def replying(self, proc, output, call_id=0):
         self.reply.rpc = call_id
@@ -407,15 +461,18 @@ class _Events:
                         requests=0 if dummy else len(scheduler_output.num_scheduled_tokens))
         self.last_batch = seq if dummy or self.role == "worker" else b
         self.active = dict(b=self.last_batch, rpc=self.rpc, dummy=dummy, reductions=[])
+        self.detail("begin", seq, self.rpc, scheduler_output)
 
     def graph(self, start, _, result, cudagraph_manager, num_reqs, num_tokens, *args, **kwargs):
         if self.active is not None:
+            self.detail("descriptor", "target", result, num_reqs, num_tokens)
             desc = result[0]
             self.active.update(graph=[desc.cg_mode.name, num_reqs, num_tokens, desc.num_reqs, desc.num_tokens],
                                graph_ns=[start, time.monotonic_ns()])
 
     def reduction(self, start, _, result, group, tensor):
         if self.active is not None:
+            self.detail("agreement", tensor)
             self.active["reductions"].append([start, time.monotonic_ns()])
 
     def forward(self, collector):
@@ -428,6 +485,7 @@ class _Events:
             self.active = None
 
     def sample(self, worker, grammar_output):
+        self.detail("sampling", self.rpc)
         self.active.update(sample_ns=time.monotonic_ns(), sample_rpc=self.rpc)
 
     def timing(self, start, previous, result, timer):
@@ -438,6 +496,7 @@ class _Events:
             self.pending.add(index)
         else:
             self.missing_timers += 1
+        self.detail("index", index)
         self.emit("timer", i=index, finish_ns=start, **active)
 
     def device(self, rec, start):
@@ -512,12 +571,16 @@ def _process_stream(cls, entry, role):
             dp = self.dp_rank if role == "core" else vllm_config.parallel_config.data_parallel_rank
             EVENTS = _Events(os.environ["STEP_RECORD_EVENTS_DIR"], dp, role)
             atexit.register(EVENTS.close)
+            if DEVICE is not None:
+                EVENTS.observe(DEVICE.connect, self, vllm_config, _watch)
         except (OSError, ValueError) as exc:
             print(f"step observer unavailable: {type(exc).__name__}", file=sys.stderr)
         return result
 
     @wraps(shutdown)
     def stop(self):
+        if DEVICE is not None and EVENTS is not None:
+            EVENTS.close("shutdown")
         try:
             return shutdown(self)
         finally:
@@ -629,5 +692,12 @@ if os.environ.get("VLLM_STEP_RECORD") == "1":
     import atexit
     if os.environ.get("STEP_RECORD_EVENTS_DIR"):
         PATCHES.update(_event_patches())
+        if os.environ.get("STEP_RECORD_DEVICE"):
+            import re
+            if re.fullmatch("[0-9a-f]{40}", os.environ["STEP_RECORD_DEVICE"]):
+                import step_device as DEVICE
+                DEVICE.install(sys.modules[__name__])
+            else:
+                print("step device observer refused: expected full toolkit revision", file=sys.stderr)
     sys.meta_path.insert(0, _Finder())
     atexit.register(OUT.flush)
