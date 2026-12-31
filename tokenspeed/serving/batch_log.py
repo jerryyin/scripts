@@ -13002,9 +13002,8 @@ def _observer_rounds(db, log, ranks, width, anchors, windows, summary):
         raise ValueError("no complete synchronized device rounds")
 
 
-def _observer_client(db, receive):
+def _observer_candidates(receive):
     """Consider exact IDs and the Rust frontend's delimited chat completion ID, never a session or prefix."""
-    import json
     candidates = {}
     for field in ("external", "rid"):
         value = receive[field]
@@ -13014,6 +13013,12 @@ def _observer_client(db, receive):
         m = re.fullmatch(r"chatcmpl-([\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12})(?:-[\w.-]+)?", value)
         if m:
             candidates.setdefault(m[1], "chatcmpl/" + field)
+    return candidates
+
+
+def _observer_client(db, receive):
+    import json
+    candidates = _observer_candidates(receive)
     matches = [(key, row[0]) for key in candidates
                if (row := db.execute("select record from client where id=?", (key,)).fetchone())]
     if not matches:
@@ -13610,12 +13615,13 @@ def _credit_export_key(db, r, native_phase):
     phase = native_phase(r["phase"], r["phase_index"]) if native_phase else r["phase_index"]
     row = db.execute("""select x.phase_index,x.credit,a.request,a.result_request from credit.exports x
                         join credit.attempts a using(phase_index,credit) where x.request=?""", (key,)).fetchone()
-    if not row or row[:2] != (phase, r["credit"]) or (row[3] or row[2]) != key:
+    if (not row or type(r["credit"]) is not int or type(phase) is not int or row[:2] != (phase, r["credit"])
+            or (row[3] or row[2]) != key):
         raise ValueError(f"wrong credit database for {key}")
     return row[2]
 
 
-def _ts_clients(db, point, credits, stop, summary):
+def _observer_clients(db, point, credits, stop, summary):
     import json
     if credits:
         db.execute("attach database ? as credit", (credits.resolve(strict=True).as_uri() + "?mode=ro&immutable=1",))
@@ -14063,7 +14069,7 @@ def tokenspeed_observer_join(point, events, ranks, width, windows, requests_out,
             create table finished(dp,id,record,primary key(dp,id)) without rowid;
             create table tail(dp,id,client,observed,predicted,primary key(dp,id)) without rowid;
         """)
-        _ts_clients(db, point, credits, windows[1][2], summary)
+        _observer_clients(db, point, credits, windows[1][2], summary)
         for dp in range(ranks):
             pid, control = streams[dp, "control"]
             other, forward = streams[dp, "forward"]
@@ -14919,6 +14925,224 @@ def _membership(data, counters, forced, stop, replay, width, first_index=0, obse
     return out
 
 
+def _link_work(req, engine, width):
+    """Normalize work units. Only vLLM exposes samples before stopping."""
+    t = collections.Counter(req["totals"])
+    rows = t["rows"]
+    if t["gen_tokens"] != rows * width:
+        raise ValueError("wrong decode width")
+    if engine == "vllm":
+        if (t["decode_missing_verified"] or t["decode_verified"] != rows * (width - 1)
+                or t["decode_handoff_diff"] or t["missing_cache"] or len(req.get("handed", [])) != rows
+                or t["raw"] != t["after"] + t["clipped"]
+                or t["after"] != t["emitted"] + t["decode_no_handoff_after"]):
+            raise ValueError("incomplete vLLM verification or output accounting")
+        work = dict(verified=rows, advancing=rows-t["decode_missing_emitted"], pre_stop=t["raw"],
+                    post_stop=t["after"], lost=t["decode_no_handoff_after"], committed=t["emitted"],
+                    handed=t["emitted"], cached=t["local"]+t["external"], replay=t["scheduled_cached_prefix"])
+        times = dict(admit=req["add_ns"], intake=req["receive_ns"], first=req.get("first_result_ns"),
+                     last=req.get("last_result_ns"), finish=req["finish_ns"])
+        reason = req["reason"]
+    else:
+        if (req["incomplete"] or rows != t["verified"] + t["discarded"] or t["verified"] != req["verifies"]
+                or t["returned_verified"] != t["retained"] + t["clipped"]
+                or req["committed"] != t["raw"] - t["unused_samples"] - t["clipped"]):
+            raise ValueError("incomplete TokenSpeed verification or output accounting")
+        work = dict(verified=t["verified"], advancing=t["verified"], discarded=t["discarded"],
+                    post_stop=t["raw"], returned=t["returned_verified"], unused=t["unused_samples"],
+                    committed=req["committed"], handed=t["delivered"], cached=req["cached"], replay=t["replay"])
+        for field in ("short_terminal", "short_interior", "long_return"):
+            if req["verifies"]:
+                work[field] = req["model"][field]
+        times = dict(admit=req["admit_ns"], first=req.get("first_send_ns"), last=req.get("last_send_ns"),
+                     finish=req["finish"]["wall_ns"], abort=req.get("abort", {}).get("wall_ns"))
+        reason = req["finish"]["reason"]
+    if req["prompt"] - work["cached"] + work["replay"] != t["prompt"]:
+        raise ValueError("prompt conservation")
+    work.update(requests=1, prompt=req["prompt"], scheduled=t["prompt"], chunks=t["chunks"], rows=rows,
+                decode_context=t["decode_context"], clipped=t["clipped"], aborts=int(reason in ("abort", "FINISHED_ABORTED")))
+    work.update({k: v for k, v in t.items() if k.startswith("decode_rows_")})
+    return work, times, reason
+
+
+def _link_delivery(req, work, times, attempt, client, clocks, windows):
+    """Check identity across an export, an attempt and a server row and intersect their observed clocks."""
+    embedded = req["client"]
+    if bool(embedded) != bool(client) or (embedded and any(client[k] != v for k, v in embedded.items())):
+        raise ValueError("different server export")
+    if attempt is None:
+        if client or _observer_window(windows, times["admit"]) != "outside":
+            raise ValueError("unidentified in-window service request")
+        return "outside"
+    if req.get("attempt") and req["attempt"] != attempt:
+        raise ValueError("different server credit")
+    if attempt["response_id"] and attempt["response_id"] not in (req["rid"], req.get("external")):
+        raise ValueError("response ID differs from service ID")
+    c = clocks["clocks"]
+    offset = clocks["start_ns"] - c["start"]
+    delays = clocks["delays_ns"]
+    delays["send_to_admit"] = times["admit"] - clocks["start_ns"]
+    if times["first"] is not None:
+        delays["admit_to_first"] = times["first"] - times["admit"]
+    for name in ("first", "last"):
+        if c[name] is not None and times[name] is not None:
+            delays["service_to_" + name] = c[name] + offset - times[name]
+    if times.get("abort") and "cancel_receive" in c:
+        delays["cancel_to_abort"] = times["abort"] - offset - c["cancel_receive"]
+    delays["finish_to_receive"] = c["receive"] + offset - times["finish"]
+    usage = clocks["usage"]
+    work.update(attempts=1, received=1, exported=int(bool(client)), cancelled=attempt["cancelled"],
+                partial=attempt["partial"], content=attempt["content_count"], empty=int(c["first"] is None),
+                chunks_http=clocks["chunks"], messages=clocks["messages"], first_chunk=int(c["first_chunk"] is not None),
+                counted=int(attempt["disposition"] == "counted"), first_callback=int("first_release" in c),
+                response_ids=int(bool(attempt["response_id"])), known_usage=int(usage is not None),
+                usage=usage or 0, synthetic=int(bool(client and attempt["request"] != attempt["result_request"])),
+                pushed_after_receive=int(c.get("result_pushed", 0) > c["receive"]))
+    if "join_release" in clocks["gates"]:
+        cause = max((k for k in ("deadline", "satisfied", "rollback", "deadline_expired") if k in clocks["gates"]),
+                    key=clocks["gates"].get, default="unknown")
+        work["join_" + cause] = 1
+    work["receive_" + clocks["received_during"]] = 1
+    work["admit_" + _observer_window(windows, times["admit"])] = 1
+    work["finish_" + _observer_window(windows, times["finish"])] = 1
+    if usage is not None and usage != work["handed"]:
+        raise ValueError("usage differs from service handoff")
+    if not client:
+        if attempt["included"] is not None:
+            raise ValueError("missing export")
+        return "unexported"
+    if (client["phase"], client["phase_index"], client["credit"], client["x_request_id"]) != (
+            clocks["phase"], clocks["raw_phase_index"], clocks["credit"], attempt["result_request"]):
+        raise ValueError("wrong raw phase, credit or export result")
+    if not work["synthetic"] and client["start_ns"] != clocks["start_ns"]:
+        raise ValueError("wrong start clock")
+    if client["ttft_s"] is not None and c["first"] is not None:
+        delays["first_to_export_first"] = client["start_ns"] + round(client["ttft_s"]*1e9) - offset - c["first"]
+    if c["last"] is not None:
+        delays["last_to_export_end"] = client["end_ns"] - offset - c["last"]
+    delays["end_to_receive"] = c["receive"] + offset - client["end_ns"]
+    work.update(known_output=int(client["osl"] is not None), output=client["osl"] or 0)
+    if client["osl"] is not None and client["osl"] != usage:
+        raise ValueError("export differs from usage")
+    group = _export_group(client, windows[1][2])
+    if group in ("sending", "drain"):
+        if not attempt["included"] or client["isl"] != work["prompt"] or client["osl"] is None:
+            raise ValueError("scored input mismatch")
+        diff = attempt["content_count"] - 1 - work["advancing"]
+        work["fewer" if diff < 0 else "more" if diff > 0 else "equal"] = 1
+        work["gap_count_mismatch"] = int(attempt["content_count"] - 1 != client["gaps"])
+    return group
+
+
+def _check_prior(req, prior):
+    """Compare the same admission before and after adding native credits and labeling post-stop counts."""
+    if not prior:
+        raise ValueError("missing prior admission")
+    for k in ("dp", "id", "rid", "client", "prompt", "limit", "finish", "committed", "verifies", "cached",
+              "exposure", "first_send_ns", "last_send_ns", "first_verify", "last_verify", "last_discard"):
+        if req.get(k) != prior.get(k):
+            raise ValueError("prior admission differs: " + k)
+    for key, value in prior["totals"].items():
+        field = key.replace("draw_", "returned_").replace("raw_verified", "returned_verified")
+        if req["totals"].get(field) != value:
+            raise ValueError("prior work differs: " + key)
+
+
+def link_requests(point, engine, ranks, width, windows, credits, requests, output, prior=None):
+    """Join native HTTP credits to keyed observer rows from this point and summarize their observed intervals."""
+    import contextlib, json, sqlite3, tempfile
+    from pathlib import Path
+
+    _check_observer_outputs(output, None)
+    rt = _load_request_times_module()
+    summary = dict(windows_ns=windows, counts=collections.Counter(), unmatched_exports=collections.Counter())
+    groups = summary["groups"] = collections.defaultdict(collections.Counter)
+    samples = collections.defaultdict(list)
+    with tempfile.TemporaryDirectory(dir=output.parent) as tmp, contextlib.ExitStack() as stack:
+        db = stack.enter_context(contextlib.closing(sqlite3.connect(Path(tmp)/"index", uri=True)))
+        db.executescript("""
+            pragma journal_mode=off;
+            create table client(id text primary key,record,attempt,used default 0);
+            create table seen(dp,id,rid unique,primary key(dp,id)) without rowid;
+        """)
+        _observer_clients(db, point, credits, windows[1][2], summary)
+        summary["prefixes"] = db.execute("select * from credit.worker_prefixes").fetchall()
+        summary["reused_numbers"] = db.execute("""select count(*) from credit.attempts a join credit.attempts b
+              on a.phase_index=0 and b.phase_index=1 and a.credit=b.credit and a.issued_ns<>b.issued_ns""").fetchone()[0]
+        if summary["counts"]["attempts_without_request"] or summary["unmatched_exports"]:
+            raise ValueError("need an HTTP origin for every credit and export")
+        values = [v for v, in db.execute("""select json_extract(record,'$.itl_ms') from client
+                  where json_extract(record,'$.phase')='profiling' and not json_extract(record,'$.error')
+                  and not json_extract(record,'$.cancelled')""") if v and v > 0]
+        band = [percentile(values, q) for q in (.89, .9, .91)]
+        values.sort()
+        lo = int(.9 * (len(values)-1))
+        summary.update(itl_count=len(values), itl_ms=band, p90_pair=values[lo:lo+2])
+        linked = Path(tmp)/"linked"
+        stream = stack.enter_context(linked.open("x"))
+        old = stack.enter_context(prior.open()) if prior else None
+        with requests.open() as source:
+            for line in source:
+                req = json.loads(line)
+                if old:
+                    _check_prior(req, json.loads(next(old, "null")))
+                dp, key = req["dp"], req["key" if engine == "vllm" else "id"]
+                if not 0 <= dp < ranks:
+                    raise ValueError("wrong rank")
+                db.execute("insert into seen values(?,?,?)", (dp, key, req["rid"]))
+                candidates = _observer_candidates(req) if engine == "vllm" else {req["rid"], _ts_wire(req["rid"])}
+                hits = [row for x in candidates if (row := db.execute(
+                    "select id,record,attempt from client where id=?", (x,)).fetchone())]
+                attempt = client = clocks = None
+                if hits:
+                    x, record, data = hits[0]
+                    if len(hits) != 1 or not db.execute("update client set used=1 where id=? and used=0", (x,)).rowcount:
+                        raise ValueError("ambiguous or reused HTTP origin")
+                    attempt = json.loads(data)
+                    client = json.loads(record) if record else None
+                    clocks = rt.credit_clocks(db, attempt)
+                work, times, reason = _link_work(req, engine, width)
+                group = _link_delivery(req, work, times, attempt, client, clocks, windows)
+                labels = [group]
+                if work["aborts"]:
+                    labels.append("abort")
+                if clocks and clocks["phase"] == "profiling":
+                    labels.append("profile")
+                    if client and group in ("sending", "drain"):
+                        labels.append("scored")
+                        if client["itl_ms"] and band[0] <= client["itl_ms"] <= band[2]:
+                            labels.append("band")
+                    bucket = "scored" if "scored" in labels else group
+                    for name, delta in clocks["delays_ns"].items():
+                        samples[bucket + "/" + name].append(delta)
+                        if name in ("service_to_first", "end_to_receive"):
+                            samples[f"{bucket}/{dp}/{name}"].append(delta)
+                    for timer in clocks["timers"]:
+                        if timer["late_ns"] is not None:
+                            samples[bucket + "/timer_late"].append(timer["late_ns"])
+                        else:
+                            work["no_when"] = work.get("no_when", 0) + 1
+                    if client and client["itl_ms"]:
+                        samples[f"{bucket}/{dp}/itl_ms"].append(client["itl_ms"])
+                for label in labels:
+                    groups[label].update(work)
+                    groups[f"{label}/{dp}"].update(work)
+                row = dict(dp=dp, key=key, rid=req["rid"], labels=labels, reason=reason, work=work,
+                           service_ns=times, attempt=attempt, client=client, observation=clocks)
+                print(json.dumps(row, separators=(",", ":")), file=stream)
+        if summary["counts"]["attempts"] != sum(groups[k]["attempts"] for k in ("warmup", "warmup_error", "profile")):
+            raise ValueError("attempts do not partition across phases")
+        if old and old.readline():
+            raise ValueError("extra prior admission")
+        if db.execute("select count(*) from client where used=0").fetchone()[0]:
+            raise ValueError("unmatched HTTP origin")
+        summary["samples"] = {k: [len(v), min(v), percentile(v, .5), percentile(v, .9), max(v), sum(v)]
+                              for k, v in samples.items()}
+        stream.close()
+        os.link(linked, output)
+    return summary
+
+
 def request_work_main(argv):
     import argparse, json, engine_logs
     from pathlib import Path
@@ -14933,7 +15157,9 @@ def request_work_main(argv):
     ap.add_argument("--forced", type=float, help="model independent floor/ceil draws at this mean on capped outputs")
     ap.add_argument("--endpoint")
     ap.add_argument("--events-dir", type=Path, help="join closed TOKENSPEED_REQUEST_EVENTS_DIR or STEP_RECORD_EVENTS_DIR streams")
-    ap.add_argument("--credit-db", type=Path, help="TokenSpeed events: request_times.py lifecycle SQLite file")
+    ap.add_argument("--credit-db", type=Path, help="request_times.py lifecycle SQLite file")
+    ap.add_argument("--link-requests", type=Path, help="join keyed observer JSONL to native credits")
+    ap.add_argument("--prior-requests", type=Path, help="check previous TokenSpeed observer output row by row")
     ap.add_argument("--requests-out", type=Path, help="with --events-dir: new JSONL per admission or add key")
     ap.add_argument("--batches-out", type=Path, help="also stream each joined schedule, timer and result to new JSONL")
     ap.add_argument("--observed-requests", type=Path,
@@ -14946,7 +15172,11 @@ def request_work_main(argv):
         ap.error("--observed-requests requires vLLM --membership")
     if a.qualified_prefix and (not a.events_dir or a.engine != "vllm"):
         ap.error("--qualified-prefix requires vLLM --events-dir")
-    if a.credit_db and (not a.events_dir or a.engine != "tokenspeed"):
+    if a.prior_requests and not (a.link_requests and a.engine == "tokenspeed"):
+        ap.error("--prior-requests requires TokenSpeed --link-requests")
+    if a.link_requests and (not a.credit_db or not a.requests_out or a.events_dir or a.membership or a.batches_out):
+        ap.error("--link-requests needs --credit-db and --requests-out alone")
+    if a.credit_db and not a.link_requests and (not a.events_dir or a.engine != "tokenspeed"):
         ap.error("--credit-db requires TokenSpeed --events-dir")
     if a.membership and (a.events_dir or a.requests_out or a.batches_out):
         ap.error("--membership cannot be combined with observer input or output")
@@ -14957,7 +15187,7 @@ def request_work_main(argv):
     start, end = (metrics["phase_ns"][k] / 1e9 for k in ("start_ns", "end_ns"))
     bounds = None
     if a.sent_end_ns is None:
-        if not a.events_dir:
+        if not a.events_dir and not a.link_requests:
             ap.error("--sent-end-ns is required without --events-dir")
         bounds = _profile_bounds(a.point)
         a.sent_end_ns = bounds[1]
@@ -14968,7 +15198,7 @@ def request_work_main(argv):
         ap.error("need a nonnegative replay window and a forced length within the verify width")
     if a.events_dir or a.requests_out or a.batches_out:
         import sqlite3
-        if not (a.events_dir and a.requests_out):
+        if not ((a.events_dir or a.link_requests) and a.requests_out):
             ap.error("observer input needs --events-dir DIR --requests-out FILE")
         warm = engine_logs.read_aiperf_server_metrics(root / "server_metrics_export.json", a.endpoint, phase="warmup")
         lo, hi = (metrics["phase_ns"][k] for k in ("start_ns", "end_ns"))
@@ -14979,7 +15209,12 @@ def request_work_main(argv):
             ap.error("invalid warmup and profiling boundaries")
         try:
             args = (a.point, a.events_dir, a.ranks, a.verify_rows, windows, a.requests_out, a.batches_out)
-            if a.engine == "tokenspeed":
+            if a.link_requests:
+                if (bounds or _profile_bounds(a.point)) != (lo, a.sent_end_ns, hi):
+                    raise ValueError("profile clocks disagree")
+                joined = link_requests(a.point, a.engine, a.ranks, a.verify_rows, windows, a.credit_db,
+                                       a.link_requests, a.requests_out, a.prior_requests)
+            elif a.engine == "tokenspeed":
                 if (bounds or _profile_bounds(a.point)) != (lo, a.sent_end_ns, hi):
                     raise ValueError("profile clocks disagree")
                 joined = tokenspeed_observer_join(*args, credits=a.credit_db, replay=a.replay_window, forced=a.forced)

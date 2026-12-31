@@ -2153,6 +2153,77 @@ def _credit_attempt(db, p, key, records):
     db.execute("INSERT INTO attempts VALUES(" + ",".join("?" for _ in values) + ")", values)
 
 
+def credit_clocks(db, attempt):
+    """Read a native HTTP attempt from an attached credit database. Return clocks in ns and observed gate delays."""
+    i, credit = attempt["phase_index"], attempt["credit"]
+    events = {}
+    for data, in db.execute("select data from credit.events where phase_index=? and credit is not null and credit=?",
+                            (i, credit)):
+        r = json.loads(data)
+        if r["event"] == "spawn_child":
+            continue
+        _require(r["event"] not in events, "duplicate credit edge")
+        events[r["event"]] = r
+    issue, send, http, content = (events[k] for k in ("issue", "send", "http_end", "content"))
+    _require(_credit_phase(issue["phase"], issue["raw_phase_index"]) == i and issue["credit"] == credit
+             and send["header"] == attempt["request"] == http["header"], "wrong HTTP origin or raw phase")
+    result = events.get("result_pushed")
+    if result:
+        _require(result["origin_request"] == attempt["request"] and result["request"] == attempt["result_request"],
+                 "wrong result origin")
+    receive = events["receive"]
+    returned = events["return"] if "return" in events else events["retry_return"]
+    _require(receive["output_tokens"] == returned["output_tokens"], "worker/manager output mismatch")
+    start = send["start_perf_ns"]
+    arrivals = content["arrivals_perf_ns"]
+    _require(len(arrivals) == attempt["content_count"] and content["partial"] == bool(attempt["partial"]),
+             "content prefix mismatch")
+    gates = {}
+    timers = []
+    for data, arm in db.execute("""select data,arm_seq from credit.events
+            where phase_index=? and credit is null and corr=? and turn=? and seq<? order by rowid""",
+                                (i, issue["corr"], issue["turn"], issue["seq"])):
+        r = json.loads(data)
+        name = r["event"]
+        gates[name] = r["mono_ns"]
+        if name == "fire":
+            late = None if r["when_s"] is None else round((r["loop_s"] - r["when_s"]) * 1e9)
+            timers.append(dict(arm=arm, fire=r["seq"], action=r["action"], late_ns=late, mono_ns=r["mono_ns"]))
+    stamps = {name: r["mono_ns"] for name, r in events.items()}
+    stamps.update(start=start, http=http["end_perf_ns"], returning=returned["mono_ns"],
+                  first_chunk=http["first_chunk_perf_ns"], last_chunk=http["last_chunk_perf_ns"],
+                  ack=http["ack_perf_ns"], first=arrivals[0] if arrivals else None,
+                  last=arrivals[-1] if arrivals else None)
+    delays = {}
+    for before, after in (("issue", "drop"), ("drop", "start"), ("start", "ack"), ("first_chunk", "first"),
+                          ("last", "http"), ("http", "returning"), ("returning", "receive"),
+                          ("receive", "counted"), ("receive", "result_pushed"), ("cancel_send", "cancel_receive"),
+                          ("cancel_receive", "receive")):
+        if stamps.get(before) is not None and stamps.get(after) is not None:
+            delays[before + "_to_" + after] = stamps[after] - stamps[before]
+    for before, after in (("ready", "issue"), ("deferred", "released"), ("released", "ready"),
+                          ("join_wait", "join_release"), ("join_release", "submit"), ("fire", "submit"),
+                          ("continuation", "submit"), ("arm", "fire")):
+        if before in gates and (after in gates or after == "issue"):
+            delays[before + "_to_" + after] = gates.get(after, issue["mono_ns"]) - gates[before]
+    if "continuation" in gates:
+        prev = db.execute("""select receive_mono_ns from credit.attempts
+                             where phase_index=? and corr=? and turn=?""", (i, issue["corr"], issue["turn"]-1)).fetchone()
+        if prev:
+            delays["receive_to_continuation"] = gates["continuation"] - prev[0]
+    if "join_release" in gates:
+        for name in ("deadline", "satisfied", "rollback"):
+            if name in gates:
+                delays[name + "_to_join"] = gates["join_release"] - gates[name]
+    received_during, line = db.execute("select received_during,export_line from credit.lifecycle "
+                                       "where phase_index=? and credit=?", (i, credit)).fetchone()
+    return dict(received_during=received_during, export_line=line, phase=issue["phase"], raw_phase_index=issue["raw_phase_index"], credit=credit,
+                issued_ns=issue["issued_ns"], root=issue["root"], corr=issue["corr"], turn=issue["turn"],
+                worker=receive["worker"], start_ns=send["timestamp_ns"], clocks=stamps, gates=gates,
+                timers=timers, delays_ns=delays, chunks=http["chunks"], messages=http["messages"],
+                usage=receive["output_tokens"], status=http["status"])
+
+
 def credit_lifecycle(directory, path, output, log=None, *, native=False):
     """Verify one v1 AgentX launch and build a new SQLite file. Return coverage by phase."""
     import sqlite3

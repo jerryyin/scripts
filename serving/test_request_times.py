@@ -1029,3 +1029,21 @@ def test_native_replacement_and_kill(tmp_path):
             with pytest.raises(ValueError, match=case):
                 request_times.credit_lifecycle(*args, native=True)
             assert not args[2].exists()
+
+
+def test_native_clocks_preserve_partial_and_reused_credit(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    streams, exports = _credit_fixture(tmp_path, native=True)
+    args = _write_credit_fixture(tmp_path, streams, exports)
+    request_times.credit_lifecycle(*args, native=True)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("attach database ? as credit", (str(args[2]),))
+        db.row_factory = sqlite3.Row
+        rows = [request_times.credit_clocks(db, row) for row in db.execute(
+            "select * from credit.attempts where request in ('warm','one','partial') order by phase_index,credit")]
+        assert [(r["raw_phase_index"], r["credit"]) for r in rows] == [(None, 0), (0, 0), (0, 3)]
+        assert rows[2]["usage"] is None and rows[2]["export_line"] is None
+        assert rows[2]["clocks"]["first"] - rows[2]["clocks"]["first_chunk"] == 5
+        assert rows[2]["delays_ns"]["cancel_send_to_cancel_receive"] > 0
