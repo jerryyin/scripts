@@ -1774,6 +1774,48 @@ def test_rank_calendar_residents_return_in_submission_order():
     assert newer["placed"] == [(1, 84), (2, 8192), (3, 6808)]
 
 
+def test_rank_calendar_complete_profile():
+    import sqlite3
+    import pytest
+    from contextlib import closing
+
+    model = load("e2e_decompose.py")
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("create table groups(i integer primary key, window, complete)")
+        db.executemany("insert into groups values (?,?,1)", enumerate(
+            ["warmup", "sending", "grace", "cancel_wait", "drain"], 1))
+        assert list(model._ts_profile_indices(db)) == [2, 3, 4]
+        db.execute("update groups set complete=0 where i=3")
+        with pytest.raises(ValueError, match="complete"):
+            model._ts_profile_indices(db)
+        db.execute("delete from groups where i=3")
+        with pytest.raises(ValueError, match="contiguous"):
+            model._ts_profile_indices(db)
+
+
+def test_rank_calendar_order_and_inversions():
+    model = load("e2e_decompose.py")
+    # Two capped partials, a completion that rotates ahead of them, and
+    # a cold request that can start in the last 26 positions.
+    chunks = [[[2, 8192], [3, 808]], [[2, 8192], [3, 808]], [[2, 8192]],
+              [[2, 8166]], [[3, 300]], [[2, 26], [3, 274]]]
+    order = [[2, 3, 8192], [2, 4, 8166], [2, 1, 8192], [2, 2, 8192], [2, 6, 26],
+             [3, 1, 808], [3, 2, 808], [3, 6, 274], [3, 5, 300]]
+    requests = [dict(k=k, ready=0, scheduled=sum(n for _, n in parts), n=0, tail=0, replay=128 if k == 5 else 0,
+                     release=parts[-1][0], chunks=parts, first=parts[0][0], cancel=True)
+                for k, parts in enumerate(chunks, 1)]
+    rank = dict(rounds=[[1, 1, None, 0, 0, 0], [2, 2, 3, 0, 32768, 5], [3, 3, 4, 0, 2190, 4]],
+                requests=requests, prompt_order=order)
+    data = dict(engine="T", ranks=[rank])
+    audit = model.rank_check(data)[0]["audit"]
+    assert audit["same_order"] == 9 and audit["order_exact"] == 1
+    assert audit["same"] == 3 and audit["same_release"] == 6
+    assert audit["inversions"] == audit["predicted_inversions"] == audit["same_inverted_first"] == 1
+    order[2], order[3] = order[3], order[2]
+    audit = model.rank_check(data)[0]["audit"]
+    assert audit["same_order"] == 7 and audit["order_exact"] == 0 and audit["same_chunks"] == 6
+
+
 def test_rank_rounds_no_client_exports(tmp_path):
     model = load("e2e_decompose.py")
     (tmp_path/"aiperf").mkdir()

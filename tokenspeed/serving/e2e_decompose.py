@@ -2012,6 +2012,15 @@ def rank_rounds(point, engine, ranks, width, horizon=3640):
     return dict(engine=engine, streams=streams)
 
 
+def _ts_profile_indices(db):
+    first, last, count, complete = db.execute(
+        "select min(i),max(i),count(*),sum(complete) from groups "
+        "where window in ('sending','grace','cancel_wait')").fetchone()
+    if not count or complete != count or last-first+1 != count:
+        raise ValueError("need contiguous complete TokenSpeed profile groups")
+    return range(first, last+1)
+
+
 def rank_observations(engine, database, links, credits, path):
     """Reduce authenticated request-work joins to profile admissions and local calendars. Keep sparse indices."""
     import sqlite3
@@ -2060,12 +2069,20 @@ def rank_observations(engine, database, links, credits, path):
         if admissions or returns:
             raise ValueError("missing profile requests")
         # Later probes can reuse the same ranks after the profiling client closes.
-        last_profile, = db.execute("select max(i) from groups where dispatch_wall_ns < ?",
-                                   (summary["profile_ns"][-1],)).fetchone()
+        if ts:
+            indices = _ts_profile_indices(db)
+            last_profile = indices[-1]
+        else:
+            last_profile, = db.execute("select max(i) from groups where dispatch_wall_ns < ?",
+                                       (summary["profile_ns"][-1],)).fetchone()
         # Process only actual launches. Neither absent worker results nor marker timestamps are synthesized.
         for d, rank in enumerate(ranks):
             req = rank["requests"]
-            first = min(r["first"] for r in req.values())
+            if ts:
+                first = indices[0]
+                rank["prompt_order"] = []
+            else:
+                first = min(r["first"] for r in req.values())
             cancel = min(r["receipt"] for r in req.values() if r["cancel"])
             for i, live, tokens, chunks, host, rows in db.execute(
                     "select i,live,tokens,chunks,host,rows from launch where dp=? and i between ? and ? order by dispatch",
@@ -2088,10 +2105,20 @@ def rank_observations(engine, database, links, credits, path):
                             if not r["chunks"] and (r["first"] != i or r["pos"] != pos or gate < r["ready"]):
                                 raise ValueError(f"invalid first use at {d}/{i}/{k}")
                             r["chunks"].append([i, n])
+                            if ts:
+                                rank["prompt_order"].append([i, k, n])
                         if r["cancel"] and gate > r["receipt"]:
                             counts["after_return_tokens" if category == "prompt" else "after_return_rows"] += (
                                 n if category == "prompt" else 1)
             rank["requests"] = list(req.values())
+            if ts:
+                if [r[0] for r in rank["rounds"]] != list(indices):
+                    raise ValueError(f"incomplete profile calendar on rank {d}")
+                if len(rank["prompt_order"]) != sum(r[-1] for r in rank["rounds"]):
+                    raise ValueError(f"prompt row count mismatch on rank {d}")
+                rank["requests"].sort(key=lambda r: r["k"])
+                if any(a["ready"] > b["ready"] for a, b in zip(rank["requests"], rank["requests"][1:])):
+                    raise ValueError(f"registration disagrees with submission order on rank {d}")
             last = 0
             for r in rank["requests"]:
                 if sum(v for _, v in r["chunks"]) != r["scheduled"] or len(r["chunks"]) != r["expected_chunks"]:
@@ -2137,7 +2164,7 @@ class RankCalendar:
         heapq.heappush(self.waiting, (row["ready"], row["k"], row))
         self.requests.append(row)
 
-    def open(self, t, i):
+    def open(self, t, i, *, order=None):
         """Return the requests whose last prompt chunk fits at this observed local opening."""
         import heapq
         while self.ends and self.ends[0] < i:
@@ -2191,6 +2218,12 @@ class RankCalendar:
             complete.append(row)
         for item in deferred:
             heapq.heappush(self.waiting, item)
+        if order is not None:
+            # Native execution rotates completed prompts ahead of the
+            # incomplete suffix, preserving selection order within each.
+            for row in complete + pending:
+                if row["placed"][-1][0] == i:
+                    order.append([i, row["k"], row["placed"][-1][1]])
         pending.extend(self.partial)
         if self.engine == "T":
             pending.sort(key=lambda r: (r["ready"], r["k"]))
@@ -2243,8 +2276,24 @@ def rank_check(data, *, window=128):
         clock = RankCalendar(rank["rounds"], data["engine"], window=window)
         for r in rank["requests"]:
             clock.add(r)
+        order = [] if "prompt_order" in rank else None
         for t, i in clock.openings:
-            clock.open(t, i)
+            clock.open(t, i, order=order)
+        if order is not None:
+            expected = rank["prompt_order"]
+            clock.counts.update(ordered_chunks=len(expected),
+                                same_order=sum(a == b for a, b in zip(order, expected)),
+                                order_exact=int(order == expected))
+            actual_last = predicted_last = 0
+            for r in clock.requests:
+                actual = r["first"]
+                predicted = r["placed"][0][0] if r["placed"] else 0
+                inverted = actual < actual_last
+                earlier = 0 < predicted < predicted_last
+                clock.counts.update(inversions=int(inverted), predicted_inversions=int(earlier),
+                                    same_inverted_first=int(inverted and earlier and actual == predicted))
+                actual_last = max(actual_last, actual)
+                predicted_last = max(predicted_last, predicted)
         first = next((r for r in clock.requests if r["placed"] and r["placed"][0][0] != r["first"]), None)
         out.append(dict(audit=clock.audit(), mismatch=first))
     return out
