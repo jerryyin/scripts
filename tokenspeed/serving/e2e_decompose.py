@@ -3911,3 +3911,40 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+def journal_permissions(cache, data, *, limits):
+    """Align the final local permission bits with the fixed profile calendar. Keep empty plans unindexed."""
+    if len(cache) != limits.ranks or data["engine"] != "T":
+        raise ValueError("wrong cache layout")
+    modes = [{} for _ in cache]
+    groups = collections.Counter()
+    local = [collections.Counter() for _ in cache]
+    calendar = [{i: c for i, _, _, _, _, c in r["rounds"]} for r in data["ranks"]]
+    previous = None
+    for peers in zip(*(rank["plans"] for rank in cache), strict=True):
+        index = max(row[3] for row in peers)
+        opened = any(row[0] for row in peers)
+        demand = any(row[1] for row in peers)
+        extends = any(row[4] for row in peers)
+        if not index:
+            groups.update(unindexed=1, unindexed_open=int(opened), unindexed_pending=int(demand))
+            previous = "idle"
+            continue
+        if index in calendar[0]:
+            groups.update(indexed=1, proven=int(opened), extended=int(extends), unknown=int(not opened),
+                          unknown_pending=int(not opened and demand), after_idle=int(previous == "idle"),
+                          after_extend=int(previous == "extend"))
+            for d, (allow, pending, slots, dispatch, chunks) in enumerate(peers):
+                if dispatch not in (0, index) or calendar[d][index] != chunks or (chunks and not allow):
+                    raise ValueError("calendar differs from final plan")
+                modes[d][index] = "group" if allow else "unknown"
+                local[d].update(allowed=allow, allowed_empty=int(allow and not chunks),
+                                local_veto=int(opened and not allow),
+                                veto_demand=int(opened and not allow and pending > 0),
+                                unknown_demand=int(not opened and pending > 0),
+                                no_slots=int(slots == 0), pending=int(pending > 0))
+        previous = "extend" if extends else "decode"
+    if any(mode.keys() != rows.keys() for mode, rows in zip(modes, calendar, strict=True)):
+        raise ValueError("missing indexed plans")
+    return modes, dict(groups=groups, ranks=local, total=sum(local, collections.Counter()))

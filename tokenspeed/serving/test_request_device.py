@@ -1058,3 +1058,23 @@ def test_ordered_cache(tmp_path):
     for invalid in (raw[:-1], raw.replace("refs 1 1", "refs 1 3"), raw.replace("hit 256", "hit 0"),
                     raw.replace("missing 256 256 2", "missing 256 256 0"), raw.replace("page 256 1 2", "page 256 1 3")):
         assert run(invalid).returncode == 2
+
+
+def test_cache_dispatch_and_final_bit():
+    import e2e_decompose as ed
+
+    control = [dict(event="admit", id=1, prompt=257), dict(event="dispatch", idle=True, index=1),
+               dict(event="dispatch", idle=False, index=2, rows=[[1]], input=[129], prompt=[257],
+                    prefix=[128], replay=[128])]
+    rows = (b"s 1 257\np 0 1 160\np 0 1 160\np 1 1 160\na 1 1 0 256 0 256 256 256 256 256 0\n"
+            b"b 1 1\nr 1 129 128 128\nc close 1\nc row 1\nc plan 3\nz 80\n")
+    rank = reader._cache_rank(control, iter(rows.splitlines(True)))
+    assert rank["claims"][1]["first"] == 2
+    with pytest.raises(ValueError, match="cache row"):
+        reader._cache_rank(control, iter(rows.replace(b"128 128", b"129 127").splitlines(True)))
+    peer = dict(plans=[[0, 0, 160, 0, 0], [0, 0, 160, 1, 0], [0, 0, 160, 2, 0]])
+    data = dict(engine="T", ranks=[dict(rounds=[[1, 1, 1, 0, 0, 0], [2, 2, 2, 0, 0, c]]) for c in (1, 0)])
+    from types import SimpleNamespace
+    modes, audit = ed.journal_permissions([rank, peer], data, limits=SimpleNamespace(ranks=2))
+    assert modes == [{1: "unknown", 2: "group"}, {1: "unknown", 2: "unknown"}]
+    assert audit["groups"]["unindexed"] == audit["groups"]["unknown_pending"] == audit["total"]["local_veto"] == 1
