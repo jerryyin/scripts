@@ -825,3 +825,48 @@ def test_population_release_and_reselection():
             ("add", 1, 0), ("add", 2, 0), ("select", 1, 1), ("first", 1, 1), ("preempt", 2, 0),
             ("select", 1, 1), ("later", 1, 1), ("release", 0, 1), ("release", 0, 0),
         ]
+
+
+@pytest.mark.parametrize("damage", [None, "conversion", "successor", "pending", "gap_count"])
+def test_paired_gap_support(tmp_path, damage):
+    from collections import Counter
+    from types import SimpleNamespace
+
+    opts = SimpleNamespace(engine="vllm", served_revision=REV, qualified_device_segments=True)
+    with closing(sqlite3.connect(":memory:")) as db:
+        r = reader.Reader(batch_log, db, opts, [])
+        r.dp, r.absent, r.lost_calls = 0, {}, {}
+        r.holes = [[99, 1000, 1200, 26 if damage == "gap_count" else 25]]
+        pending = {}
+        for i in range(4):
+            d, rpc = 4 * i + 1, 20 + 2 * i
+            dispatch = dict(seq=d, rpc=rpc, dummy=False, mono_ns=800 + 100 * i)
+            timer = dict(i=i, sample_rpc=rpc + 1, mono_ns=810 + 100 * i)
+            if i < 2:
+                submit = dict(i=i, seq=i + 60, rpc=rpc, sample_rpc=rpc + 1, dispatch=d)
+                pending[d] = submit, timer, dispatch, None
+            else:
+                db.execute("insert into dispatch values(?,?,?)", (d, json.dumps(dispatch), json.dumps(timer)))
+            r.stage("timer", i, [10, 20])
+        for rpc in (23, 25):
+            r.stage("output", rpc, dict(start_ns=999 if damage == "conversion" else 1010, end_ns=1100, mono_ns=1101))
+        if damage == "pending":
+            pending.pop(1)
+        e = dict(_break=("response", 22), event="submit", rpc=26, sample_rpc=27, dispatch=13,
+                 method="execute_model", empty=False, i=4 if damage == "successor" else 3)
+
+        def check():
+            d = r.paired_gap(e, pending, Counter(), 23)
+            r.check_holes()
+            return d
+
+        if damage:
+            with pytest.raises(ValueError):
+                check()
+            return
+        assert check() == 9
+        assert r.excluded == {0, 1, 2, 3} and not pending
+        assert db.execute("select i,submit from unsupported order by i").fetchall() == [(0, 60), (1, 61), (2, None)]
+        assert db.execute("select count(*) from missing").fetchone() == (25,)
+        assert db.execute("select count(*) from launch").fetchone() == (0,)
+        assert r.lost_calls[27] == {"rpc"}
