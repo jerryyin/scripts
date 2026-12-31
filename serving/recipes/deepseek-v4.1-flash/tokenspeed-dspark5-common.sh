@@ -198,6 +198,10 @@
 #                          ServerArgs.prefill_hold_setting). Its flag follows the gate's flags and
 #                          --prefill-chunk-balance; named prefill_hold_ms=VALUE after the gate's items and
 #                          prefill_chunk_balance
+#   RECIPE_PREFILL_COST_HOLD off (default) | on -> --prefill-cost-hold (EXPERIMENT, needs a TokenSpeed build
+#                          with synchronized learned release). DP8 EP8 Petit only. Both attempt intervals enable
+#                          the gate but the policy chooses when to release. Use mixed batches, FIFO, no fixed
+#                          hold, single round or chunk balance. Named prefill_cost_hold=on after the gate's items.
 #   RECIPE_SHORT_PREFILL_FIRST off (default) | on -> --enable-short-prefill-first (store_true,
 #                          default False): new prompts with less uncached work first, with
 #                          oldest-request starvation protection
@@ -1144,6 +1148,27 @@ recipe_apply_scheduler_variant() {
       RECIPE_VARIANT_SCHED+=("prefill_hold_ms=${hold}")
     fi
   fi
+  local cost="${RECIPE_PREFILL_COST_HOLD-off}"
+  case "${cost}" in
+    off) ;;
+    on)
+      ((gate)) ||
+        recipe_die "RECIPE_PREFILL_COST_HOLD=on: needs RECIPE_PREFILL_ATTEMPT_INTERVAL and RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL"
+      [[ "${hold}" == default && "${single}" == off && "${balance}" == default ]] ||
+        recipe_die "RECIPE_PREFILL_COST_HOLD=on: replaces RECIPE_PREFILL_HOLD_MS, RECIPE_PREFILL_SINGLE_ROUND and RECIPE_PREFILL_CHUNK_BALANCE"
+      # EP8 coordinates the eight attention ranks, one worker each.
+      [[ "${RECIPE_LAYOUT}" == ep8-petit && "$(recipe_dp_size)" == 8 && "$(recipe_get --ep-size)" == 8 &&
+         "$(recipe_get --attn-tp-size)" == 1 && "$(recipe_get --pipeline-parallel-size || echo 1)" == 1 &&
+         "$(recipe_get --query-context-parallel-size || echo 1)" == 1 ]] ||
+        recipe_die "RECIPE_PREFILL_COST_HOLD=on: needs DP8 EP8 Petit with attention TP1 and no pipeline or query split"
+      [[ "${mixed}" == on && "${short}" == off && "$(recipe_get --disaggregation-mode || echo null)" == null &&
+         "$(recipe_get --prefill-scheduling-policy || echo fifo)" == fifo ]] ||
+        recipe_die "RECIPE_PREFILL_COST_HOLD=on: needs fused FIFO mixed batches (RECIPE_MIXED_BATCH=on, RECIPE_SHORT_PREFILL_FIRST=off)"
+      flags+=(--prefill-cost-hold)
+      RECIPE_VARIANT_SCHED+=("prefill_cost_hold=on")
+      ;;
+    *) recipe_die "RECIPE_PREFILL_COST_HOLD=${cost}: expected off or on" ;;
+  esac
   if [[ "${short}" == on ]]; then
     flags+=(--enable-short-prefill-first)
     RECIPE_VARIANT_SCHED+=("short_prefill_first=on")

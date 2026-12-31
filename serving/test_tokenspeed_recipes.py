@@ -41,6 +41,8 @@ no server, no TokenSpeed import.
 - RECIPE_PREFILL_HOLD_MS=MS[@FLOOR] (with the prefill gate) adds --prefill-hold-ms VALUE right after the gate's flags
   and --prefill-chunk-balance and prefill_hold_ms=VALUE right after their items; unset or default, every layout's record
   is byte for byte the same; without the gate, without attention DP, with disaggregation and a bad value are refused.
+- RECIPE_PREFILL_COST_HOLD=on replaces fixed timing on the mixed DP8 EP8 Petit gate. A stub checks both the
+  server arguments and the recorded identity. Off preserves the historical records.
 - RECIPE_SHORT_PREFILL_AGING (with RECIPE_SHORT_PREFILL_FIRST=on) and RECIPE_PREFILL_INTERVAL_MIN_DECODING (with
   RECIPE_MAX_CONSECUTIVE_PREFILL_ROUNDS) add their flag and item right after their prerequisite's; unset or default,
   every layout's record is byte for byte the same; without the prerequisite, bypass and a bad value are refused.
@@ -1855,6 +1857,94 @@ class PrefillHoldVariantTest(unittest.TestCase):
                     got = record(print_argv(recipe, env))
                     self.assertIn("--prefill-hold-ms", got["argv"])
                     self.assertEqual(got["argv"][got["argv"].index("--disaggregation-mode") + 1], "null")
+
+
+class PrefillCostHoldVariantTest(unittest.TestCase):
+    recipe = PORT / "tokenspeed-dspark5-dp8ep8-petit.sh"
+    gate = {"RECIPE_PREFILL_ATTEMPT_INTERVAL": "1", "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "1",
+            "RECIPE_MIXED_BATCH": "on"}
+    fixed = {"RECIPE_PREFILL_SINGLE_ROUND": "on", "RECIPE_PREFILL_HOLD_MS": "1069@1"}
+    learned = {"RECIPE_PREFILL_COST_HOLD": "on", "RECIPE_PREFILL_SINGLE_ROUND": "off",
+               "RECIPE_PREFILL_HOLD_MS": "default"}
+
+    def test_off_preserves_existing_records(self) -> None:
+        for layout in LAYOUTS:
+            recipe = PORT / f"tokenspeed-dspark5-{layout}.sh"
+            for env in ({}, {**self.gate, **self.fixed}):
+                with self.subTest(layout=layout, env=env):
+                    base = print_argv(recipe, env)
+                    off = print_argv(recipe, {**env, "RECIPE_PREFILL_COST_HOLD": "off"})
+                    self.assertEqual((off.returncode, off.stdout, off.stderr),
+                                     (base.returncode, base.stdout, base.stderr))
+
+    def test_only_release_changes_at_start_and_in_record(self) -> None:
+        env = {**self.gate, "GPU_IDS": "0,1,2,3,4,5,6,7", "RECIPE_ENGRAM_HOST_TABLE": "off",
+               "RECIPE_RETRACTION_SNAPSHOT_RATIO": "0", "RECIPE_EPLB": "on", "RECIPE_EPLB_INTERVAL": "1000",
+               "RECIPE_PETIT_CHUNK_BOUND": "32768", "RECIPE_PREFILL_CHUNK": "32768",
+               "RECIPE_LONG_PREFILL_TOKEN_THRESHOLD": "8192"}
+        control = record(print_argv(self.recipe, {**env, **self.fixed}))
+        argv = control["argv"]
+        at = argv.index("--prefill-single-round")
+        self.assertEqual(argv[at - 4:at + 3], ["--prefill-attempt-interval", "1", "--prefill-any-attempt-interval",
+                                             "1", "--prefill-single-round", "--prefill-hold-ms", "1069@1"])
+        expected = {**control, "argv": argv[:at] + ["--prefill-cost-hold"] + argv[at + 3:],
+                    "variant": {**control["variant"], "prefill_cost_hold": "on"},
+                    "variant_id": control["variant_id"].replace("prefill_single_round=on,prefill_hold_ms=1069@1",
+                                                                "prefill_cost_hold=on")}
+        del expected["variant"]["prefill_single_round"], expected["variant"]["prefill_hold_ms"]
+        self.assertIn(",prefill_cost_hold=on,", expected["variant_id"])
+        for settings, want in ((self.fixed, control), ({**self.fixed, "RECIPE_PREFILL_COST_HOLD": "off"}, control),
+                               (self.learned, expected)):
+            with self.subTest(settings=settings):
+                got = record(print_argv(self.recipe, {**env, **settings}))
+                self.assertEqual(got, want)
+                start = start_argv(self.recipe, {**env, **settings})
+                self.assertEqual(start.returncode, 0, start.stderr)
+                self.assertEqual(start.stdout.splitlines(), want["argv"])
+                self.assertEqual(json.loads(start.stderr.split("recipe-resolved ", 1)[1]), want)
+
+    def test_incompatible_settings_are_refused_before_start(self) -> None:
+        env = {**self.gate, **self.learned}
+        for changes, reason in (
+            ({"RECIPE_PREFILL_COST_HOLD": "yes"}, "expected off or on"),
+            ({"RECIPE_PREFILL_COST_HOLD": ""}, "expected off or on"),
+            ({"RECIPE_PREFILL_ATTEMPT_INTERVAL": "default", "RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "default"},
+             "needs RECIPE_PREFILL_ATTEMPT_INTERVAL"),
+            ({"RECIPE_PREFILL_ANY_ATTEMPT_INTERVAL": "default"}, "set both"),
+            ({"RECIPE_PREFILL_ATTEMPT_INTERVAL": "2"}, "the server needs any >= attempt"),
+            ({"RECIPE_PREFILL_DECODE_INTERVAL": "1"}, "cannot be combined"),
+            ({"RECIPE_MIXED_BATCH": "off"}, "fused FIFO mixed batches"),
+            ({"RECIPE_SHORT_PREFILL_FIRST": "on"}, "fused FIFO mixed batches"),
+            ({"RECIPE_PREFILL_SINGLE_ROUND": "on"}, "replaces"),
+            ({"RECIPE_PREFILL_HOLD_MS": "0"}, "replaces"),
+            (self.fixed, "replaces"),
+            ({"RECIPE_PREFILL_CHUNK_BALANCE": "1.3"}, "replaces"),
+        ):
+            bad = {**env, **changes}
+            assert_refused(self, self.recipe, bad, reason)
+            start = start_argv(self.recipe, bad)
+            self.assertEqual((start.returncode, start.stdout), (2, ""))
+            self.assertIn(reason, start.stderr)
+        assert_refused(self, PORT / "tokenspeed-dspark5-tp2ep1.sh", env, "no --data-parallel-size > 1")
+        for layout in ("dp2tp2", "dp4ep4-petit"):
+            assert_refused(self, PORT / f"tokenspeed-dspark5-{layout}.sh", env, "needs DP8 EP8 Petit")
+
+    def test_layout_prerequisites(self) -> None:
+        # Exercise layout flags that the stock recipe fixes or leaves at their defaults.
+        layout = self.recipe.read_text().replace('$(dirname "${BASH_SOURCE[0]}")', str(PORT))
+        with tempfile.TemporaryDirectory() as tmp:
+            recipe = Path(tmp) / self.recipe.name
+            for change, reason in (
+                ("recipe_set --attn-tp-size 2", "needs DP8 EP8 Petit"),
+                ("recipe_set --ep-size 1", "needs DP8 EP8 Petit"),
+                ("recipe_insert_after --ep-size --pipeline-parallel-size 2", "needs DP8 EP8 Petit"),
+                ("recipe_insert_after --ep-size --query-context-parallel-size 2", "needs DP8 EP8 Petit"),
+                ("recipe_insert_after --ep-size --disaggregation-mode decode", "fused FIFO mixed batches"),
+                ("recipe_insert_after --ep-size --prefill-scheduling-policy short-prefill-first", "fused FIFO mixed batches"),
+            ):
+                with self.subTest(change=change):
+                    recipe.write_text(layout.replace("recipe_main ", f"{change}\nrecipe_main "))
+                    assert_refused(self, recipe, {**self.gate, **self.learned}, reason)
 
 
 class SchedulerAgingAndMinDecodingVariantTest(unittest.TestCase):
