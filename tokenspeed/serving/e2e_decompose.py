@@ -3913,7 +3913,7 @@ if __name__ == "__main__":
     main()
 
 
-def journal_permissions(cache, data, *, limits):
+def journal_permissions(cache, data, *, limits, hold_us=None):
     """Align the final local permission bits with the fixed profile calendar. Keep empty plans unindexed."""
     if len(cache) != limits.ranks or data["engine"] != "T":
         raise ValueError("wrong cache layout")
@@ -3921,20 +3921,34 @@ def journal_permissions(cache, data, *, limits):
     groups = collections.Counter()
     local = [collections.Counter() for _ in cache]
     calendar = [{i: c for i, _, _, _, _, c in r["rounds"]} for r in data["ranks"]]
-    previous = None
+    below = all(rank.get("counts", {}).get("parents", 0) > 0
+                and "max_active_bound" in rank["counts"] and not rank["counts"].get("possible_pressure")
+                and rank["counts"]["max_active_bound"]*10 <= rank["counts"]["parents"]*9 for rank in cache)
+    leader = {i: gate for i, gate, *_ in data["ranks"][0]["rounds"]}
+    previous = last = anchor = None
     for peers in zip(*(rank["plans"] for rank in cache), strict=True):
         index = max(row[3] for row in peers)
         opened = any(row[0] for row in peers)
         demand = any(row[1] for row in peers)
         extends = any(row[4] for row in peers)
+        if below and any(bool(a) != (opened and bool(p)) for a, p, *_ in peers):
+            raise ValueError("final permission disagrees with fresh demand")
+        closed = below and demand and not opened
         if not index:
-            groups.update(unindexed=1, unindexed_open=int(opened), unindexed_pending=int(demand))
-            previous = "idle"
+            groups.update(unindexed=1, unindexed_open=int(opened), unindexed_pending=int(demand),
+                          unindexed_closed=int(closed))
+            previous, last, anchor = "idle", None, None
             continue
         if index in calendar[0]:
-            groups.update(indexed=1, proven=int(opened), extended=int(extends), unknown=int(not opened),
-                          unknown_pending=int(not opened and demand), after_idle=int(previous == "idle"),
-                          after_extend=int(previous == "extend"))
+            groups.update(indexed=1, proven=int(opened), extended=int(extends), closed=int(closed),
+                          unknown=int(not (opened or closed)), unknown_pending=int(not opened and demand and not closed),
+                          after_idle=int(previous == "idle"), after_extend=int(previous == "extend"),
+                          open_after_idle=int(opened and previous == "idle"),
+                          open_after_extend=int(opened and previous == "extend"))
+            # The leader samples before agreement. Agreement times are only a proxy.
+            if hold_us is not None and previous == "decode" and last is not None and anchor is not None:
+                point = "late" if last-anchor >= hold_us*1000 else "early"
+                groups[point+("_open" if opened else "_closed" if closed else "_unknown")] += 1
             for d, (allow, pending, slots, dispatch, chunks) in enumerate(peers):
                 if dispatch not in (0, index) or calendar[d][index] != chunks or (chunks and not allow):
                     raise ValueError("calendar differs from final plan")
@@ -3942,8 +3956,12 @@ def journal_permissions(cache, data, *, limits):
                 local[d].update(allowed=allow, allowed_empty=int(allow and not chunks),
                                 local_veto=int(opened and not allow),
                                 veto_demand=int(opened and not allow and pending > 0),
-                                unknown_demand=int(not opened and pending > 0),
+                                closed_demand=int(closed and pending > 0),
+                                unknown_demand=int(not (opened or closed) and pending > 0),
                                 no_slots=int(slots == 0), pending=int(pending > 0))
+        last = leader.get(index)
+        if extends:
+            anchor = last
         previous = "extend" if extends else "decode"
     if any(mode.keys() != rows.keys() for mode, rows in zip(modes, calendar, strict=True)):
         raise ValueError("missing indexed plans")

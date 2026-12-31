@@ -1080,6 +1080,13 @@ def test_cache_dispatch_and_final_bit():
     modes, audit = ed.journal_permissions([rank, peer], data, limits=SimpleNamespace(ranks=2))
     assert modes == [{1: "unknown", 2: "group"}, {1: "unknown", 2: "unknown"}]
     assert audit["groups"]["unindexed"] == audit["groups"]["unknown_pending"] == audit["total"]["local_veto"] == 1
+    for r in (rank, peer):
+        r["counts"] = dict(parents=10, max_active_bound=9)
+    _, audit = ed.journal_permissions([rank, peer], data, limits=SimpleNamespace(ranks=2), hold_us=1)
+    assert audit["groups"]["closed"] == audit["groups"]["unindexed_closed"] == 1
+    peer["plans"][2][1] = 1
+    with pytest.raises(ValueError, match="fresh demand"):
+        ed.journal_permissions([rank, peer], data, limits=SimpleNamespace(ranks=2))
 
 
 def test_cache_work_keeps_replay_and_cancellations():
