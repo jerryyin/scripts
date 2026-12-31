@@ -1078,3 +1078,20 @@ def test_cache_dispatch_and_final_bit():
     modes, audit = ed.journal_permissions([rank, peer], data, limits=SimpleNamespace(ranks=2))
     assert modes == [{1: "unknown", 2: "group"}, {1: "unknown", 2: "unknown"}]
     assert audit["groups"]["unindexed"] == audit["groups"]["unknown_pending"] == audit["total"]["local_veto"] == 1
+
+
+def test_cache_work_keeps_replay_and_cancellations():
+    from types import SimpleNamespace
+
+    cache = [dict(claims={1: dict(length=512, hit=256, estimate=0, prior=256, ready=256, ever=256,
+                                 one=256, two=256, full=512)})]
+    link = dict(dp=0, key=1, labels=["abort", "profile"], work=dict(prompt=512, cached=256, replay=128, scheduled=384))
+    limits = SimpleNamespace(window=128)
+    totals = reader.cache_work(cache, [json.dumps(link)], limits=limits)["profile"]
+    assert totals["hit"]["inputs"] == 384
+    assert totals["estimate"]["excess"] == 128
+    assert totals["full"]["shortfall"] == 256
+    assert totals["full"]["invalid"] == 1
+    link["work"]["cached"] = 0
+    with pytest.raises(ValueError, match="terminal service"):
+        reader.cache_work(cache, [json.dumps(link)], limits=limits)
