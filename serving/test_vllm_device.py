@@ -4,6 +4,7 @@ import ast
 import importlib.util
 import json
 import os
+import sys
 import textwrap
 from collections import Counter
 from pathlib import Path
@@ -149,6 +150,7 @@ def test_opt_in_and_async_anchor(tmp_path):
         assert (root / "device").exists() == (name == "device")
         assert [r["i"] for r in primary(root) if r["phase"] == "device"] == [0, 1]
     assert not proc.stderr
+    assert not (root / "prefix").exists()
     rows = read(root)
     clock, = [r for r in rows if r["event"] == "clock"]
     assert clock["before"][3] <= clock["after"][0]
@@ -758,3 +760,343 @@ def test_footer_after_saturation(tmp_path, monkeypatch):
     rows = [json.loads(line) for line in path.read_bytes().splitlines()]
     assert [r["seq"] for r in rows] == [1, 2, 4]
     assert rows[-1]["event"] == "close" and rows[-1]["dropped"] == 1
+
+
+def prefix_runtime():
+    """Run the image's host metadata code without importing vLLM or constructing a model."""
+    from types import ModuleType
+
+    mod = ModuleType(__name__)
+    source = """
+from __future__ import annotations
+import hashlib, itertools, operator, weakref
+from dataclasses import dataclass, field
+from typing import Sequence, cast, overload
+from types import SimpleNamespace as NS
+MEDIUM_GPU = 'GPU'
+BlockHash = BlockHashWithGroupId = bytes
+_GET_BLOCK_ID = operator.attrgetter("block_id")
+gc_untrack = lambda x: x
+token_slice = lambda ids, start, end: ids[start:end]
+NONE_HASH = b"PRIVATE"
+logger = NS(warning_once=lambda *a: None, warning=lambda *a: None, info=lambda *a: None)
+cdiv = lambda n, d: (n + d - 1) // d
+RequestStatus = NS(WAITING=NS(name="WAITING"), PREEMPTED=NS(name="PREEMPTED"))
+replay_boundaries = lambda n, lookahead: (n - 1, n)
+"""
+    files = {
+        "core/kv_cache_utils": """
+            KVCacheBlock FreeKVCacheBlockQueue BlockHashListWithBlockSize resolve_block_hashes
+            get_block_hash get_group_id make_block_hash_with_group_id hash_block_tokens get_request_block_hasher
+            frontend_block_hashes generate_block_hash_extra_keys _gen_mm_extra_hash_keys _gen_lora_extra_hash_keys
+            _gen_prompt_embeds_extra_hash_keys""",
+        "core/block_pool": "BlockHashToBlockMap BlockPool",
+        "core/kv_cache_manager": "KVCacheBlocks",
+    }
+    classes = {
+        "request": ("Request", "update_block_hashes truncate_block_hashes num_tokens get_max_cache_hit_length"),
+        "core/single_type_kv_cache_manager": ("FullAttentionManager", "find_longest_cache_hit"),
+        "core/kv_cache_coordinator": ("HybridKVCacheCoordinator", "find_longest_cache_hit get_num_cacheable_tokens"),
+        "core/kv_cache_manager": ("KVCacheManager", """
+            prefix_cache_lookup_enabled create_kv_cache_blocks get_computed_blocks allocate_slots defers_hit cache_blocks
+            get_num_cached_tokens get_num_cached_tokens_per_group extend_cached_prefix"""),
+        "core/sched/scheduler": ("Scheduler", "_get_local_prefix_cache_hit _mark_prefix_replay"),
+    }
+    for path in dict.fromkeys([*files, *classes]):
+        tree = ast.parse((runtime() / "v1" / (path + ".py")).read_text())
+        nodes = {n.name: n for n in tree.body if isinstance(n, (ast.ClassDef, ast.FunctionDef))}
+        for name in files.get(path, "").split():
+            source += ast.unparse(nodes[name]) + "\n"
+        if path in classes:
+            cls, methods = classes[path]
+            members = {n.name: n for n in nodes[cls].body if isinstance(n, ast.FunctionDef)}
+            source += f"class {cls}:\n"
+            for name in methods.split():
+                source += textwrap.indent(ast.unparse(members[name]), "    ") + "\n"
+    exec(source, vars(mod))
+    return mod
+
+
+def prefix_fixture(root, monkeypatch=None):
+    from collections import namedtuple
+
+    mod = prefix_runtime()
+    pool = mod.BlockPool(5, True, 2)
+    manager = mod.FullAttentionManager()
+    mod.FullAttentionManager.supports_fine_grained_hash_lookup = True
+    manager.block_pool, manager.req_to_blocks = pool, {}
+    manager.kv_cache_group_id, manager.block_size, manager.cache_hit_alignment_tokens = 0, 4, 2
+    manager.dcp_world_size, manager.enable_caching, manager.retains_longer_hit = 1, True, False
+    manager.max_admission_blocks_per_request = None
+    manager._apply_cow = lambda *a: None
+    manager.pop_blocks_for_free = lambda request_id: []
+    group = namedtuple("Group", "config size group_ids")(NS(manager_cls=type(manager)), 4, [0])
+    type(group).manager_cls = mod.FullAttentionManager
+    coord = mod.HybridKVCacheCoordinator()
+    coord.attention_groups, coord.single_type_managers = [group], [manager]
+    coord.kv_cache_config = NS(kv_cache_groups=[group])
+    coord.scheduler_block_size, coord.hash_block_size, coord._cache_hit_alignment_tokens = 4, 2, 2
+    coord.enable_partial_hash_hits, coord.retention_interval = True, None
+    coord.required = 6
+    coord.get_num_blocks_to_allocate = lambda **k: coord.required
+    coord.has_unmaterialized_hit = lambda *a: False
+    coord.cache_blocks = coord.evict_uncomputed_blocks = lambda *a: None
+    kv = mod.KVCacheManager()
+    kv.block_pool, kv.coordinator = pool, coord
+    kv.enable_caching, kv.enable_kv_cache_events = True, False
+    kv.empty_kv_cache_blocks = mod.KVCacheBlocks(([],))
+    kv.retained_hit_group_ids = ()
+    kv.max_model_len, kv.watermark_blocks, kv.reclaim_blocks = 16, 0, None
+    scheduler = mod.Scheduler()
+    scheduler.requests, scheduler.connector, scheduler.kv_cache_manager = {}, None, kv
+    scheduler.max_num_scheduled_tokens, scheduler.max_num_active_reqs, scheduler.max_num_running_reqs = 16, 5, 5
+    scheduler.prefix_replay_tokens, scheduler.prefix_replay_group_ids, scheduler.defer_block_free = 2, (1,), False
+    scheduler.current_step = scheduler.processed_step_seq = 0
+    scheduler.schedule = scheduler._preempt_request = scheduler._free_request_blocks = lambda *a: None
+    scheduler.finish_requests = lambda *a: []
+    events = NS(live={}, dropped=0, seq=40, recorder=NS(lost=lambda why: setattr(events, "dropped", 1)))
+    if monkeypatch is None:
+        rec = device._Prefix(root, 3, REV)
+        rec.attach(events, scheduler, mod, mod)
+    else:
+        hook = base.load_hook()
+        events = hook.EVENTS = hook._Events(str(root), 3)
+        events.recorder = device.Recorder(str(root), "core", 3, 8, REV)
+        monkeypatch.setenv("STEP_RECORD_DEVICE", REV)
+        monkeypatch.setenv("STEP_RECORD_EVENTS_DIR", str(root))
+        monkeypatch.setitem(sys.modules, "vllm.v1.core.kv_cache_utils", mod)
+        mod.EngineCore = type("EngineCore", (), {"__init__": lambda core: setattr(core, "scheduler", scheduler)})
+        mod.EngineCoreProc = NS(_handle_shutdown=lambda core: False, _report_idle=lambda core, idle: None)
+        mod.DPEngineCoreProc = NS(_handle_client_request=lambda *a: None)
+        device._prefix_core(mod, hook._watch)
+        mod.EngineCore()
+        rec = events.prefix
+        assert rec.active and not events.dropped
+    return rec, events, scheduler, mod
+
+
+def make_input(fixture, seq, salt=None, hashes=None, changed=False, native=False):
+    rec, events, scheduler, mod = fixture
+    r = mod.Request()
+    r.request_id = f"PRIVATE{seq}"
+    if not native:
+        events.live[r.request_id] = seq + 10
+    r.cache_salt, r.lora_request, r.mm_features = salt, None, []
+    r.prompt_embeds = r.prompt_is_token_ids = None
+    r.resumable = False
+    r.num_prompt_tokens = 5
+    r._all_token_ids = [998877, 998876, 998875, 998874 + changed, 998873]
+    r.status = mod.RequestStatus.WAITING
+    r.sampling_params = NS(skip_reading_prefix_cache=False, prompt_logprobs=None, prompt_logprob_token_ids=None)
+    r.prefix_cache_hit_limit = None
+    r.num_preemptions = r.num_computed_tokens = r.num_in_flight_tokens = r.shared_prefix_boundary = r.last_sched_seq = 0
+    if native:
+        r.client_index, r.external_req_id, r.data_parallel_rank, r.current_wave, r.arrival_time = 0, "wire", 3, 0, 1.0
+        seq = events.received(None, r)
+    else:
+        rec.receiving(seq)
+    wire = NS(block_hashes=hashes, prompt_token_ids=r._all_token_ids)
+    cfg = NS(hash_block_size=2, num_lookahead_tokens=0)
+    r.block_hashes = list(mod.frontend_block_hashes(wire, cfg) or [])
+    r._block_hasher = mod.get_request_block_hasher(2, lambda value: mod.hashlib.sha256(repr(value).encode()).digest())
+    r.update_block_hashes()
+    if native:
+        events.prepared(0, seq, (r, 0), None, r)
+    else:
+        rec.prepared(seq, r)
+    return r
+
+
+def prefix_rows(root):
+    path, = (root / "prefix").glob("*.jsonl")
+    data = path.read_text()
+    assert data.endswith("\n") and "PRIVATE" not in data and "998877" not in data
+    rows = [json.loads(line) for line in data.splitlines()]
+    assert [r["seq"] for r in rows] == list(range(1, len(rows) + 1))
+    assert [r["event"] for r in rows[:2] + rows[-2:]] == ["open", "initial", "final", "close"]
+    assert rows[-1]["reason"] == "drained" and rows[-1]["dropped"] == 0
+    ops = []
+    for row in rows:
+        if row["event"] == "ops":
+            assert row["first"] == len(ops) + 1
+            ops.extend(row["rows"])
+    assert len(ops) == rows[-1]["operations"]
+    return rows, ops
+
+
+def test_prefix_identity_bound_and_rejection(tmp_path):
+    fixture = prefix_fixture(tmp_path)
+    rec, events, scheduler, mod = fixture
+    kv = scheduler.kv_cache_manager
+    pool = kv.block_pool
+    r = make_input(fixture, 1)
+    same = make_input(fixture, 2, hashes=[b"PRIVATE"])
+    salted = make_input(fixture, 3, salt="PRIVATE")
+    changed = make_input(fixture, 4, hashes=r.block_hashes, changed=True)
+    hit = scheduler._get_local_prefix_cache_hit
+    scheduler.schedule()
+    assert hit(r)[1] == 0
+    block, = pool.get_new_blocks(1)
+    pool.cache_full_blocks(r, [block], 0, 1, 4, 0)
+    pool.cache_partial_block(r, block, 2, 0, 4)
+    pool.new_step_starts()
+    assert [hit(req)[1] for req in (same, salted, changed)] == [4, 0, 4]
+    assert hit(same, 3)[1] == 2
+    same.prefix_cache_hit_limit = 0
+    assert hit(same)[1] == 0
+    assert scheduler._mark_prefix_replay(r, 4, False) == r.replay_start == 2
+    assert kv.allocate_slots(r, 1, full_sequence_must_fit=True) is None
+    assert block.ref_cnt == 1
+    kv.cache_blocks(r, 4)
+    r._all_token_ids.append(998872)
+    r.update_block_hashes()
+    r._all_token_ids.pop()
+    r._prompt_embeds_per_block_hashes = {}
+    r.truncate_block_hashes(2, 0)
+    rec.op("plan", 39)
+    pool.free_blocks(reversed([block]))
+    rec.finish("drained", events)
+    rows, ops = prefix_rows(tmp_path)
+    a, b, c, d = [row for row in rows if row["event"] == "input"]
+    assert a["tokens"] == b["tokens"] == c["tokens"] != d["tokens"]
+    assert a["tokens"][0] == d["tokens"][0] and a["tokens"][1] != d["tokens"][1]
+    assert a["keys"] == b["keys"] == d["keys"] != c["keys"]
+    assert b["frontend"] == [1, False] and d["frontend"] == [2, True]
+    assert c["extras"][0] and c["extras"][1] is None and d["extras"] == []
+    assert r.block_hashes[0].hex() not in json.dumps(rows)
+    assert [op[1] for op in ops if op[0] == "hit"] == [0, 4, 0, 4, 2, 0]
+    assert ["commit", 11, 4, 0, 0] in ops and ["publish", 11, 4, 5] in ops
+    assert next(o for o in ops if o[0] == "extend")[1:4] == [11, 2, 6]
+    assert ["truncate", 11, 2, 5] in ops
+    assert ["limit", 12, 5, None, 3, 3] in ops and ["replay", 11, 4, False, 2, 2] in ops
+    assert ["allocated", None, 3] in ops and ["need", 11, True, 5, 0, 5, 6, 3] in ops
+    assert ["find", a["keys"][0], 0, 1, 1, False] in ops and not events.dropped
+    other = prefix_fixture(tmp_path / "fresh")
+    again = make_input(other, 1)
+    other[0].finish("drained", other[1])
+    fresh = prefix_rows(tmp_path / "fresh")[0][2]
+    assert again.block_hashes == r.block_hashes and fresh["keys"] != a["keys"] and fresh["tokens"] != a["tokens"]
+
+
+def test_prefix_queue_replacement_and_abort(tmp_path):
+    fixture = prefix_fixture(tmp_path)
+    rec, events, scheduler, mod = fixture
+    r = make_input(fixture, 1)
+    pool = rec.pool
+    a, b, c, d = pool.get_new_blocks(4)
+    pool.cache_partial_block(r, a, 2, 0, 4)
+    pool.cache_full_blocks(r, [a], 0, 1, 4, 0)
+    pool.cache_full_blocks(r, [b], 0, 1, 4, 0)
+    pool.cache_full_blocks(r, [c], 0, 1, 4, 1)
+    assert pool.get_cached_block(r.block_hashes[1], [0, 1]) == [a, c]
+    pool.evict_blocks({a.block_id})
+    assert pool.get_cached_block(r.block_hashes[1], [0, 1]) == [b, c]
+    pool.move_block_hashes(b, d)
+    pool.free_blocks(reversed([a, b, c, d]))
+    pool.touch([d])
+    pool.free_blocks(iter([d]))
+    assert pool.get_new_blocks(3) == [a, b, c]
+    assert pool.get_cached_block(r.block_hashes[1], [0, 1]) is None
+    scheduler._preempt_request(r, 0)
+    scheduler._free_request_blocks(r)
+    scheduler.finish_requests(None, NS(name="FINISHED_ABORTED"))
+    assert not pool.reset_prefix_cache()
+    pool.free_blocks([a, b, c])
+    assert pool.reset_prefix_cache()
+    rec.finish("drained", events)
+    rows, ops = prefix_rows(tmp_path)
+    k = rows[2]["keys"]
+    assert ["pop", k[0], 0, 1, True, None] in ops
+    assert ["pop", k[1], 0, 1, True, 2] in ops
+    assert ["insert", k[1], 1, 3, 3] in ops and ["move", 2, 4] in ops
+    assert ["ref", 4, 0, 1] in ops and ["evict", 3, True] in ops
+    assert [o[1] for o in ops if o[0] == "left"] == [[1, 2, 3, 4], [2, 1, 3]]
+    assert ["assigned", [1, 2, 3]] in ops and ["find", k[1], 1, None, None, None] in ops
+    assert [o[1] for o in ops if o[0] == "reset"] == [False, True]
+    assert ["preempt", 11, 0, False] in ops and ["finish", "FINISHED_ABORTED", True] in ops
+    assert rows[-2]["refs"] == rows[-2]["keys"] == 0
+    assert "__setattr__" not in vars(mod.KVCacheBlock) and "touch" not in vars(pool)
+
+
+def test_prefix_loss_does_not_retry(tmp_path, monkeypatch):
+    rec, events, scheduler, mod = prefix_fixture(tmp_path)
+    calls = []
+    target = NS(probe=lambda: calls.append(True) or 9)
+    rec.watch(target, "probe", lambda: 1 / 0)
+    assert target.probe() == 9 and calls == [True]
+    rec.finish("drained", events)
+    path, = (tmp_path / "prefix").glob("*.jsonl")
+    assert json.loads(path.read_text().splitlines()[-1])["dropped"] == events.dropped == 1
+    monkeypatch.setattr(device, "PREFIX_BYTES", 1)
+    rec, events, scheduler, mod = prefix_fixture(tmp_path / "cap")
+    rec.finish("drained", events)
+    path, = (tmp_path / "cap/prefix").glob("*.jsonl")
+    assert path.stat().st_size == 0 and events.dropped
+
+
+def test_prefix_join_to_primary_and_plan(tmp_path, monkeypatch):
+    fixture = prefix_fixture(tmp_path, monkeypatch)
+    rec, events, scheduler, mod = fixture
+    r = make_input(fixture, 1, native=True)
+    r.max_tokens, r.num_output_placeholders, r.replay_start, r.prefill_stats = 6, 0, 0, None
+    scheduler.requests[r.request_id] = r
+    scheduler.prefill_hold = None
+    scheduler.running, scheduler.waiting, scheduler.deferred_waiting = [], [r], []
+    scheduler.kv_holding_waiting, scheduler.async_kv_waiting = [], []
+    events.added(1, None, None, scheduler, r)
+    events.scheduling(scheduler)
+    scheduler.schedule()
+    assert scheduler._get_local_prefix_cache_hit(r)[1] == 0
+    batch = NS(num_scheduled_tokens={r.request_id: 5}, scheduled_new_reqs=[NS(req_id=r.request_id)],
+               scheduled_spec_decode_tokens={}, preempted_req_ids=[])
+    events.schedule(scheduler, batch)
+    out = NS(sampled_token_ids=[[]], req_ids=[r.request_id], num_drafted_tokens_per_req=None,
+             num_verified_tokens_per_req=None)
+    snap = events.sampled(scheduler, batch, out)
+    events.result(2, snap, {}, scheduler, batch, out)
+    status = NS(name="FINISHED_ABORTED")
+    scheduler.finish_requests(None, status)
+    events.finished(3, None, [r], scheduler, None, status)
+    events.close("drained")
+    rows, ops = prefix_rows(tmp_path)
+    old, side = primary(tmp_path), read(tmp_path)
+    assert rows[0]["pid"] == old[0]["pid"] == side[0]["pid"]
+    assert rows[2]["receive"] == old[2]["receive"] == old[1]["seq"]
+    assert next(o for o in ops if o[0] == "probe")[1] == side[2]["key"] == old[2]["seq"]
+    assert ops[-5:] == [["plan", 4], ["retire", 4], ["result", 5, 4], ["finish", status.name, True], ["finished", 6]]
+    assert side[3]["b"] == old[3]["seq"] == old[4]["b"] == 4
+    assert rows[-1]["primary_seq"] == side[-1]["primary_seq"] == old[-1]["seq"] - 1
+    assert not old[-1]["dropped"] and not side[-1]["dropped"]
+
+
+def test_prefix_vector_limit_marks_incomplete(tmp_path, monkeypatch):
+    monkeypatch.setattr(device, "MAX_QUEUED_VALUES", 4)
+    fixture = prefix_fixture(tmp_path)
+    rec, events, scheduler, mod = fixture
+    r = make_input(fixture, 1)
+    assert scheduler._get_local_prefix_cache_hit(r)[1] == 0
+    rec.finish("drained", events)
+    path, = (tmp_path / "prefix").glob("*.jsonl")
+    rows = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [row["seq"] for row in rows] == [1, 2, 4, 5]
+    assert rows[-1]["dropped"] == events.dropped == 1
+
+
+def test_prefix_successful_allocation_excludes_speculation(tmp_path):
+    fixture = prefix_fixture(tmp_path)
+    rec, events, scheduler, mod = fixture
+    r = make_input(fixture, 1)
+    kv = scheduler.kv_cache_manager
+    # Let the pinned slot allocator exercise both capacity checks and its commit bound.
+    mod.MambaManager = type("MambaManager", (), {})
+    kv.coordinator.remove_skipped_blocks = lambda *a, **k: None
+    kv.coordinator.allocate_new_blocks = lambda *a, **k: (rec.pool.get_new_blocks(2),)
+    kv.coordinator.required = 2
+    blocks = kv.allocate_slots(r, 6, num_lookahead_tokens=2, full_sequence_must_fit=True)
+    assert [b.block_id for b in blocks.blocks[0]] == [1, 2]
+    rec.pool.free_blocks(reversed(blocks.blocks[0]))
+    rec.finish("drained", events)
+    _, ops = prefix_rows(tmp_path)
+    assert [o[2:4] for o in ops if o[0] == "need"] == [[True, 5], [False, 8]]
+    assert ["publish", 11, 5, 5] in ops
+    assert ["allocated", [[1, 2]], 2] in ops

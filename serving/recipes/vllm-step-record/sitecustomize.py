@@ -28,6 +28,7 @@ warmup and drain and intersect with client windows offline. A missing device eve
 With both options above, STEP_RECORD_DEVICE=<40 lowercase hex toolkit revision> opts into the separate admission
 and device streams described in README.md. In this mode the first anchor is asynchronous, sync_us is its host
 uncertainty interval, and the core closes at the end of request processing before resource teardown.
+STEP_RECORD_PREFIX=1 additionally journals local prefix operations in that mode only (see README.md).
 
 Lines (STEP_LINE and DELAYER_LINE below; one write per batch of lines, at most every FLUSH_S seconds):
   vllm-step dp=D i=I start=S end=E gpu_ms=G ctx_reqs=A ctx_tokens=B gen_reqs=C gen_tokens=T dummy=0|1 read=R
@@ -274,7 +275,7 @@ class _Events:
     def __init__(self, directory, dp, role="core"):
         import threading
         self.pid, self.dp, self.role = os.getpid(), dp, role
-        self.recorder = None
+        self.recorder = self.prefix = None
         self.rpc = self.last_rpc = None
         self.reply = threading.local()
         self.lock = threading.Lock()
@@ -332,6 +333,8 @@ class _Events:
             if reason == "exit" or (self.role == "core" and reason != "drained"):
                 self.dropped += 1
             self.observe(lambda e: OUT.flush())
+            if self.prefix is not None:
+                self.observe(lambda e: e.prefix.finish(reason, e))
             self.detail("close", reason, self)
         self.observe(_Events.emit, "close", pending=sorted(self.pending), live=len(self.live),
                      batches=len(self.batches), active=self.active is not None, ready=len(self.ready),
@@ -344,10 +347,14 @@ class _Events:
     def received(self, core, request):
         seq = self.emit("receive", rid=request.request_id, external=request.external_req_id, client=request.client_index)
         self.detail("arrival", seq, request)
+        if self.prefix is not None:
+            self.prefix.receiving(seq)
         return seq
 
     def prepared(self, start, seq, result, core, request):
         self.intake[id(result[0])] = seq
+        if self.prefix is not None:
+            self.prefix.prepared(seq, result[0])
 
     def added(self, start, _, result, scheduler, request):
         rid = request.request_id
@@ -358,8 +365,10 @@ class _Events:
         self.detail("admitted", key, scheduler, request, start)
 
     def finished(self, start, _, requests, scheduler, request_ids, finished_status):
-        self.emit("finish", reason=finished_status.name,
-                  rows=[[self.live.pop(r.request_id, None), r.request_id] for r in requests])
+        seq = self.emit("finish", reason=finished_status.name,
+                        rows=[[self.live.pop(r.request_id, None), r.request_id] for r in requests])
+        if self.prefix is not None:
+            self.prefix.op("finished", seq)
 
     def terminal(self, start, _, result, core, req_ids, client_index, finish_reason, error=None):
         self.emit("terminal", rids=req_ids, client=client_index, reason=finish_reason.name)
@@ -385,6 +394,8 @@ class _Events:
         b = self.emit("schedule", start_ns=self.schedule_start, throttle=self.throttled, rows=rows, admitted=admitted,
                       preempted=[self.live.get(r) for r in so.preempted_req_ids or ()])
         self.detail("scheduled", b, scheduler)
+        if self.prefix is not None:
+            self.observe(lambda e: e.prefix.op("plan", b))
         if members:
             self.batches[id(so)] = b, members
 
@@ -397,6 +408,8 @@ class _Events:
     def sampled(self, scheduler, scheduler_output, model_runner_output):
         # The stop check deletes the tail in place. Runner order can differ from scheduler order.
         out = model_runner_output
+        if self.prefix is not None:
+            self.observe(lambda e: e.prefix.op("retire", e.batches.get(id(scheduler_output), (None,))[0]))
         return self.ready.pop(id(out), None), [len(tokens) for tokens in out.sampled_token_ids]
 
     def result(self, start, snapshot, outputs, scheduler, scheduler_output, model_runner_output):
@@ -426,7 +439,9 @@ class _Events:
         extra = [[self.live.get(rid), rid, len(item.new_token_ids),
                   item.finish_reason.name if item.finish_reason is not None else None]
                  for rid, item in delivered.items()]
-        self.emit("result", b=b, rows=rows, extra=extra, get_ns=ready, update_ns=start, updated_ns=end)
+        seq = self.emit("result", b=b, rows=rows, extra=extra, get_ns=ready, update_ns=start, updated_ns=end)
+        if self.prefix is not None:
+            self.prefix.op("result", seq, b)
 
     def sent(self, start, _, result, queue, obj, timeout=None):
         # MultiprocExecutor sends this exact tuple. Reading _next_rpc_id after return can race another call.
@@ -696,7 +711,7 @@ if os.environ.get("VLLM_STEP_RECORD") == "1":
             import re
             if re.fullmatch("[0-9a-f]{40}", os.environ["STEP_RECORD_DEVICE"]):
                 import step_device as DEVICE
-                DEVICE.install(sys.modules[__name__])
+                DEVICE.install(sys.modules[__name__], prefix=os.environ.get("STEP_RECORD_PREFIX") == "1")
             else:
                 print("step device observer refused: expected full toolkit revision", file=sys.stderr)
     sys.meta_path.insert(0, _Finder())

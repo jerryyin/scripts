@@ -398,7 +398,8 @@ def load_hook():
 
 class StepRecordHookTest(unittest.TestCase):
     def run_driver(self, tmp: Path, switch: str | None, files: dict[str, str] = FAKE,
-                   driver: str = DRIVER, events: bool = False, device: str | None = None) -> subprocess.CompletedProcess:
+                   driver: str = DRIVER, events: bool = False, device: str | None = None,
+                   prefix: str | None = None) -> subprocess.CompletedProcess:
         write_tree(tmp / "site", files)
         # the image's own sitecustomize, later on the path: the hook runs it too
         write_tree(tmp / "image", {"sitecustomize.py": "import os\nos.environ['IMAGE_SITECUSTOMIZE'] = 'ran'\n"})
@@ -410,6 +411,8 @@ class StepRecordHookTest(unittest.TestCase):
             env["VLLM_STEP_RECORD"] = switch
         if device is not None:
             env["STEP_RECORD_DEVICE"] = device
+        if prefix is not None:
+            env["STEP_RECORD_PREFIX"] = prefix
         return subprocess.run([sys.executable, "-B", str(tmp / "driver.py")], env=env, text=True, capture_output=True)
 
     def test_event_stream_keeps_generations_and_delayed_indices(self) -> None:
@@ -642,6 +645,27 @@ core.shutdown()
               for k, v in got[0].items()}
         self.assertEqual(hook.HOLD_LINE.format(**f0), lines[0])
 
+    def test_prefix_requires_explicit_opt_in(self):
+        files = {k: textwrap.dedent(v) for k, v in EVENT_FAKE.items()}
+        files["vllm/v1/engine/core.py"] += """
+EngineCoreProc._report_idle = lambda self, idle: None
+EngineCoreProc._handle_shutdown = lambda self: False
+DPEngineCoreProc._handle_client_request = lambda *a: None
+"""
+        driver = """from vllm.v1.engine.core import EngineCore
+print("attached", EngineCore.__init__ is not object.__init__)
+"""
+        rev = "a" * 40
+        for switch, revision, prefix, expected in (
+            (None, rev, "1", False), ("1", None, "1", False), ("1", rev, None, False),
+            ("1", rev, "0", False), ("1", rev, "1", True),
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                proc = self.run_driver(Path(tmp), switch, files, driver, True, revision, prefix)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                self.assertEqual(proc.stderr, "")
+                self.assertIn(f"attached {expected}", proc.stdout)
+
     def test_off_patches_nothing(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             done = self.run_driver(Path(name), None)
@@ -784,7 +808,29 @@ core.shutdown()
 
         if not (vllm / "v1/core/sched/dp_prefill_hold.py").exists():
             return
+        self.assertLess(core.index("self._init_data_parallel(vllm_config)"),
+                        core.index("super().__init__(", core.index("class EngineCoreProc(")))
+        self.assertLess(core.index("super().__init__(", core.index("class EngineCoreProc(")),
+                        core.index("input_thread.start()"))
         signatures = {
+            "v1/core/kv_cache_coordinator.py": {
+                "KVCacheCoordinator.get_num_blocks_to_allocate": "self request_id num_tokens new_computed_blocks "
+                    "num_encoder_tokens total_computed_tokens num_local_computed_tokens num_tokens_main_model "
+                    "apply_admission_cap prefill_end num_prompt_tokens reachable_boundaries",
+                "KVCacheCoordinator.cache_blocks": "self request num_computed_tokens",
+                "KVCacheCoordinator.evict_uncomputed_blocks": "self request_id num_computed_tokens",
+                "KVCacheCoordinator.has_unmaterialized_hit": "self new_computed_blocks num_local_computed_tokens",
+                "HybridKVCacheCoordinator.find_longest_cache_hit":
+                    "self block_hashes max_cache_hit_length num_request_tokens"},
+            "v1/core/single_type_kv_cache_manager.py": {
+                "SingleTypeKVCacheManager._apply_cow": "self request_id block_idx source_block cow_block",
+                "SingleTypeKVCacheManager.pop_blocks_for_free": "self request_id",
+                "FullAttentionManager.find_longest_cache_hit": "cls block_hashes max_length kv_cache_group_ids "
+                    "block_pool block_size manager_config alignment_tokens dcp_world_size num_request_tokens"},
+            "v1/core/kv_cache_manager.py": {
+                "KVCacheManager.allocate_slots": "self request num_new_tokens num_new_computed_tokens "
+                    "new_computed_blocks num_lookahead_tokens num_external_computed_tokens delay_cache_blocks "
+                    "num_encoder_tokens full_sequence_must_fit reserved_blocks has_scheduled_reqs skip_zeroing_group_ids"},
             "v1/engine/core.py": {
                 "DPEngineCoreProc._init_data_parallel": "self vllm_config", "DPEngineCoreProc.shutdown": "self",
                 "EngineCore._wait_for_output": "self future",
@@ -798,6 +844,9 @@ core.shutdown()
             "distributed/device_communicators/shm_broadcast.py": {"MessageQueue.enqueue": "self obj timeout"},
             "v1/core/sched/scheduler.py": {
                 "Scheduler.add_request": "self request", "Scheduler.schedule": "self throttle_prefills",
+                "Scheduler._free_request_blocks": "self request",
+                "Scheduler._preempt_request": "self request timestamp drop_stale_output",
+                "Scheduler._mark_prefix_replay": "self request num_hit_tokens window_loaded",
                 "Scheduler.finish_requests": "self request_ids finished_status",
                 "Scheduler._update_after_schedule": "self scheduler_output",
                 "Scheduler.update_from_output": "self scheduler_output model_runner_output"},
@@ -834,7 +883,8 @@ core.shutdown()
                                     "num_computed_tokens: int"],
             "v1/engine/__init__.py": ["external_req_id: str | None", "new_token_ids: list[int]"],
             "v1/engine/core.py": ["future, scheduler_output, exec_model_fut = batch_queue.pop()",
-                                  "self._process_aborts_queue()", "self._init_data_parallel(vllm_config)"],
+                                  "self._process_aborts_queue()", "self._init_data_parallel(vllm_config)",
+                                  "frontend_hashes = frontend_block_hashes(request, self.prefix_hash_config)"],
             "config/parallel.py": ["self.world_size_across_dp > 1", 'backend: DistributedExecutorBackend = "mp"'],
             "v1/executor/multiproc_executor.py": [
                 "self.rpc_broadcast_mq.enqueue((call_id, send_method, args, kwargs, output_rank))",
