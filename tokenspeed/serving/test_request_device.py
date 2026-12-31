@@ -1041,7 +1041,7 @@ def test_ordered_cache(tmp_path):
         group, slot = (1, gen-1) if gen <= 2 else (2, gen-3)
         events.extend([f"2 alloc {gen} {group} 1 {slot}",
                        f"2 publish {gen} {group} {slot} {slot} 1 1 1 2"])
-    events.extend(["2 refs 1 2", "1 lookup 999 256", "1 missing 256 256 0", "1 hit 256 256 256",
+    events.extend(["0 plan 0 1 0 160 0", "2 refs 1 2", "0 plan 1 1 0 160 0", "1 lookup 999 256", "1 missing 256 256 0", "1 hit 256 256 256",
                    "1 admit 256 128 1 1", "2 refs 1 1", "0 victim 1 1 0 1 0 0 0 0 0 0 0 0 0 0",
                    "0 evict 1", "0 remove 1", "0 refs 1 0", "3 submit 257 999 256", "3 page 256 1 2",
                    "3 end 257 5 6", "3 lookup 999 256", "3 missing 256 256 2", "3 hit 0 0 0",
@@ -1053,6 +1053,8 @@ def test_ordered_cache(tmp_path):
 
     result = run(raw)
     assert result.returncode == 0, result.stderr
+    assert "c possible_pressure 1\n" in result.stdout
+    assert "c max_active_bound 1\n" in result.stdout
     assert "a 1 1 0 256 0 256 256 256 256 256 256\n" in result.stdout
     assert "a 3 1 0 0 256 256 256 0 0 256 0\n" in result.stdout
     for invalid in (raw[:-1], raw.replace("refs 1 1", "refs 1 3"), raw.replace("hit 256", "hit 0"),
