@@ -3301,3 +3301,113 @@ def main(argv=None):
 
 if __name__ == "__main__":
     sys.exit(main())
+
+
+def _generation_match(counts, current, previous):
+    """Compare two sends. Scheduler equality is meaningful only on the same local rank."""
+    dp, messages, marker, row = current
+    d, m, tag, old = previous
+    counts.update(repeated=1, messages=int(m == messages), marker=int(tag == marker), rank=int(dp == d),
+                  length=int(row["length"] == old["length"]))
+    if dp != d or row["length"] != old["length"]:
+        return
+    equal = row["equal"] == old["equal"]
+    changed = row["hit"] != old["hit"]
+    counts.update(same_inputs=1, same_wire=int(m == messages), same_formatted=int(equal),
+                  different_hit=int(changed), changed_equal_wire=int(changed and m == messages),
+                  changed_equal_formatted=int(changed and equal),
+                  changed_with_removal=int(changed and any(x["ever"] > x["hit"] for x in (row, old))),
+                  changed_before_publication=int(changed and any(x["estimate"] < x["hit"] for x in (row, old))))
+    if changed and "example" not in counts:
+        counts["example"] = dict(rank=dp, length=row["length"], wire=m == messages, formatted=equal,
+                                 before=[old[k] for k in ("prior", "ready", "ever", "estimate", "hit")],
+                                 after=[row[k] for k in ("prior", "ready", "ever", "estimate", "hit")])
+
+
+def generation_cache(credits, database, cache):
+    """Join validated native attempts to ordered cache claims. Return aggregates and cancelled wire caps."""
+    from collections import Counter
+    from contextlib import closing
+    import orjson
+    import sqlite3
+
+    def read(path):
+        return closing(sqlite3.connect(path.resolve(strict=True).as_uri()+"?mode=ro&immutable=1", uri=True))
+
+    totals = defaultdict(Counter)
+    repeats = defaultdict(Counter)
+    roots, indices, lanes, previous, destinations, caps = {}, {}, defaultdict(set), {}, {}, {}
+    with read(credits) as db, read(database) as service:
+        admissions = {}
+        outside = 0
+        for dp, k, p, credit, first, pos, queue in service.execute(
+                "select dp,k,phase_index,credit,first_i,first_row,queue from admission"):
+            row = cache[dp]["claims"][k]
+            q = orjson.loads(queue)
+            _require((first, pos) == (row["first"], row["pos"]) and q["admit"][0] < first <= q["release"][0],
+                     "first prompt outside live queue")
+            if p is None:
+                outside += 1
+            else:
+                admissions[p, credit] = dp, row
+        _require(len(admissions)+outside == sum(len(r["claims"]) for r in cache), "missing admission")
+        starts = [orjson.loads(data)["generation"] for data, in db.execute("select data from events where event='start'")]
+        _require(starts and all(v == 1 for v in starts), "generation capture missing")
+        edges = db.execute("""select phase_index,credit,event,data from events
+                            where credit is not null and event in ('issue','send') order by phase_index,credit,rowid""")
+        for p, c, lane, root, reused, cancelled, partial, line in db.execute(
+                "select phase_index,credit,lane,root,reused_from,cancelled,partial,export_line "
+                "from lifecycle order by phase_index,credit"):
+            i, j, name, raw = next(edges)
+            ii, jj, send, wire = next(edges)
+            _require((i,j,name,ii,jj,send) == (p,c,"issue",p,c,"send"), "missing issue or send")
+            issue, sent = orjson.loads(raw), orjson.loads(wire)
+            g, s = issue["generation"], sent["generation"]
+            _require(lane == g["lane"] and g["mint_index"] >= 0 and g["trace_pass"] >= 0 and
+                     bool(issue["parent"]) == (g["branch"] is not None) and s["messages"] and s["trace"] and
+                     s["cap"] > 0 and s["outer"] is not None and s["history"] > 0 and
+                     (s["last_reset"] is None or 0 <= s["last_reset"] < s["history"]), "generation fields")
+            mint = tuple(g[k] for k in ("mint_index", "lane", "base", "trace_pass", "minted_marker"))
+            _require(roots.setdefault(root, mint) == mint and indices.setdefault(mint[0], root) == root,
+                     "conflicting root mint")
+            lanes[p].add(lane)
+            dp, row = admissions.pop((p,c))
+            phase = "profile" if p else "warmup"
+            dest = destinations.setdefault(issue["corr"], dp)
+            a = totals[phase]
+            a.update(requests=1, children=int(bool(issue["parent"])), reused=int(reused is not None),
+                     later_pass=int(g["trace_pass"] > 0), rank_change=int(dest != dp),
+                     changed_base=int(s["trace"] != g["base"]), changed_issue=int(g["issued_marker"] != g["minted_marker"]),
+                     changed_send=int(s["marker"] != g["issued_marker"]), cap_change=int(s["cap"] != s["planned_cap"]),
+                     reset=int(bool(s["reset"])), seeded=int(s["last_reset"] is not None and s["last_reset"] < s["history"]-1),
+                     cancelled=cancelled, partial=partial, exported=int(line is not None))
+            a["edge_"+s["before"]+"_"+s["after"]+"_"+s["wire_edge"]] += 1
+            source = (s["trace"], s["kind"], s["outer"], s["inner"])
+            visit = dp, s["messages"], s["marker"], row
+            for key, scope in ((source, "source"), ((issue["dataset"], issue["turn"]), "turn")):
+                if (scope,p,key) in previous:
+                    _generation_match(repeats[phase+"_"+scope], visit, previous[scope,p,key])
+                previous[scope,p,key] = visit
+            if cancelled:
+                key = issue["dataset"], issue["turn"]
+                _require(caps.setdefault(key, (0,s["cap"]))[1] == s["cap"], "ambiguous cancelled cap")
+            for bucket in (phase, phase+"_"+str(dp), "cancel" if cancelled else "complete",
+                           "reset" if s["reset"] else "ordinary"):
+                t = totals[bucket]
+                h = row["hit"]
+                t.update(claims=1, prompt=row["length"], hit=h, replay=min(h,128), cold=int(not h),
+                         prior=row["prior"], ready=row["ready"], ever=row["ever"], estimate=row["estimate"],
+                         changed=int(h != row["estimate"]), gained=int(h > row["estimate"]),
+                         lost=int(h < row["estimate"]), no_prior=int(row["prior"] < h),
+                         prior_over=int(row["prior"] > h), ready_over=int(row["ready"] > h),
+                         removed=int(row["ever"] > h), beyond=int(row["full"] > h),
+                         only_one=int(row["one"] > h), only_two=int(row["two"] > h),
+                         pinned=int(row["pinned"] > 0), pinned_tokens=row["pinned"])
+        _require(not admissions and next(edges, None) is None, "unmatched cache or client records")
+        lifecycle = db.execute("select phase_index,count(*),count(reused_from),count(lane_release_seq),"
+                               "count(case when cause='teardown' then 1 end) from roots group by phase_index").fetchall()
+        handoffs = db.execute("select count(*),count(resume_seq) from handoffs").fetchone()
+        shifts = dict(db.execute("select event,count(*) from events where event in ('shift_all','shift_group') "
+                                 "group by event"))
+    return dict(streams=len(starts), outside=outside, mints=len(roots), lanes=[len(lanes[i]) for i in (0,1)],
+                roots=lifecycle, handoffs=handoffs, shifts=shifts, totals=totals, repeats=repeats), caps

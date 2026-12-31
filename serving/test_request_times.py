@@ -1295,3 +1295,19 @@ def test_substitution_fixed_permissions():
     model = request_times.RankSubstitution(fit, ref, 42, omit=["opening"], **options)
     with pytest.raises(ValueError, match="fixed diagnostic"):
         model.frozen({}, 3.51, 8, send_s=3600, grace_s=30, permissions=permissions)
+
+
+def test_generation_identity_scope():
+    from collections import Counter
+
+    counts = Counter()
+    a = dict(length=257, equal=1, prior=0, ready=0, ever=0, estimate=0, hit=0)
+    b = dict(a, prior=256, ready=256, ever=256, hit=256)
+    for dp in (0, 1):
+        request_times._generation_match(counts, (dp, "m", "x", b), (0, "m", "x", a))
+    assert counts["messages"] == 2
+    assert counts["same_formatted"] == counts["changed_equal_formatted"] == 1
+    assert counts["changed_before_publication"] == 1
+    assert counts["changed_with_removal"] == 0
+    request_times._generation_match(counts, (0, "n", "y", dict(a, equal=2, ever=256)), (0, "m", "x", b))
+    assert counts["changed_with_removal"] == 1 and counts["changed_equal_wire"] == 1
