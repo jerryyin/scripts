@@ -13,7 +13,8 @@ from functools import wraps
 
 MAX_PENDING = 8
 MAX_RANGES = 1024
-MAX_RECORDS = 256
+MAX_OUTPUTS = 256
+QUEUE_SIZE = {"core": 2048, "worker": 1024}
 MAX_CHOICES = 4096
 
 
@@ -118,7 +119,7 @@ class Recorder:
         self.previous = None
         self.graphs = weakref.WeakKeyDictionary()
         self.lock = threading.Lock()
-        self.rows = queue.Queue(MAX_RECORDS)
+        self.rows = queue.Queue(QUEUE_SIZE[role])
         self.closing = threading.Event()
         path = os.path.join(directory, "device")
         os.makedirs(path, mode=0o700, exist_ok=True)
@@ -136,10 +137,10 @@ class Recorder:
                     try:
                         row = self.rows.get(timeout=0.1)
                     except queue.Empty:
-                        if self.closing.is_set() and self.rows.empty():
-                            return
-                        file.flush()
-                        continue
+                        if not self.closing.is_set() or not self.rows.empty():
+                            file.flush()
+                            continue
+                        row = self.footer
                     if row["event"] == "close":
                         # Earlier rows may have failed to encode after close was queued.
                         row["dropped"] = self.dropped
@@ -166,7 +167,7 @@ class Recorder:
             if self.closing.is_set():
                 return
             if event == "produced":
-                if len(self.outputs) >= MAX_RECORDS or fields["rpc"] in self.outputs:
+                if len(self.outputs) >= MAX_OUTPUTS or fields["rpc"] in self.outputs:
                     self.dropped += 1
                 else:
                     self.outputs.add(fields["rpc"])
@@ -182,7 +183,11 @@ class Recorder:
             try:
                 self.rows.put_nowait(row)
             except queue.Full:
-                self.dropped += 1
+                if event == "close":
+                    # Keep one terminal slot even if the final data row filled the queue.
+                    self.footer = row
+                else:
+                    self.dropped += 1
             if event == "close":
                 self.closing.set()
 
