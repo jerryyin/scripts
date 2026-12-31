@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path[:0] = [str(HERE), str(HERE.parent / "tokenspeed/serving")]
 import request_times  # noqa: E402
 
 FX = HERE / "fixtures" / "request-times"
@@ -1127,6 +1127,11 @@ def test_rank_verification_stop():
         draw(Stream(), 0, 3.51, "T")
 
 
+def _limits():
+    from e2e_decompose import RankLimits
+    return RankLimits(ranks=8, width=6, slots=160, budget=32768, chunk=8192, window=128)
+
+
 def test_rank_forecast_callbacks(tmp_path):
     import pytest
     pytest.importorskip("aiperf")
@@ -1148,7 +1153,7 @@ def test_rank_forecast_callbacks(tmp_path):
                delays=dict(warmup=1, profiling=sec, cancel=3_000_000, admission=2,
                            service_to_first=0, service_to_last=0, last_to_export_end=0))
     rounds = [[i, t*sec, (t+1)*sec, 0, 64, 1] for i, t in enumerate([1, 10, 11, 3631, 3632])]
-    model = request_times.RankForecast(fit, dict(engine="T", streams=[rounds]*8), 42)
+    model = request_times.RankForecast(fit, dict(engine="T", streams=[rounds]*8), 42, limits=_limits())
     bank = request_times._ResponseBank(events, lengths)
     sent, _, _, _ = request_times._agentx_forecast(
         run, graph, bank, lambda b, loop: request_times._RankRouter(b, loop, model, model, 3.51))
@@ -1157,7 +1162,8 @@ def test_rank_forecast_callbacks(tmp_path):
     assert first["returned"] == second["credit"] == 12*sec
     assert second["cancelled"] and second["returned"] == 3630*sec+3_000_000
     assert model.audit()["after_return_tokens"] == 64
-    model = request_times.RankSubstitution(fit, dict(engine="T", streams=[rounds]*8), 42)
+    model = request_times.RankSubstitution(fit, dict(engine="T", streams=[rounds]*8), 42,
+                                          limits=_limits(), lanes=1, cuts_s=(60, 1800, 3600, 3640))
     bank = request_times._ResponseBank(events, lengths)
     sent, _, _, _ = request_times._agentx_forecast(
         run, graph, bank, lambda b, loop: request_times._SubstitutionRouter(b, loop, model, model, 3.51))
@@ -1169,7 +1175,7 @@ def test_rank_forecast_callbacks(tmp_path):
 def test_cancelled_decode_without_local_gate():
     fit = dict(engine="V", counts={}, samples=[], delays={})
     rounds = [[1, 10, 20, 0, 5, 1], [2, None, None, 0, 0, 0], [3, 30, 40, 1, 0, 0]]
-    model = request_times.RankForecast(fit, dict(engine="V", streams=[rounds]*8), 42)
+    model = request_times.RankForecast(fit, dict(engine="V", streams=[rounds]*8), 42, limits=_limits())
     cal = model.calendars[0]
     cal.add(dict(k=0, scheduled=5, ready=1, cancelled=True, returned=15, n=2, tail=0, hit=0, replay=0))
     cal.open(10, 1)
@@ -1206,9 +1212,10 @@ def test_substitution_clock_and_delivery():
     fit = dict(engine="V", counts={}, samples=[[1, ["x", 0], 2, 100, 0, 0]],
                delays=dict(admission=10, service_to_first=1, service_to_last=2, last_to_export_end=3, profiling=4))
     ref = dict(engine="V", streams=[[(0, 10, 20, 0, 5, 1), (2, 30, None, 0, 0, 0), (3, 40, 60, 1, 0, 0)]]*8)
+    options = dict(limits=_limits(), lanes=1024, cuts_s=(60, 1800, 3600, 3640))
     with pytest.raises(ValueError, match="missing reference"):
-        request_times.RankSubstitution(fit, ref, 42, omit=["clock"])
-    model = request_times.RankSubstitution(fit, ref, 42, reference=ref, omit=["clock", "opening"])
+        request_times.RankSubstitution(fit, ref, 42, omit=["clock"], **options)
+    model = request_times.RankSubstitution(fit, ref, 42, reference=ref, omit=["clock", "opening"], **options)
     assert model.calendars[0].done == {0: 25, 2: None, 3: 55}
     assert model.calendars[0].openings == [(10, 0), (40, 3)]
     row = dict(pair=(25, 55), start=5, n=3, limit=11, observed=dict(cancelled=False))
@@ -1235,3 +1242,42 @@ def test_substitution_child_lane_and_failure():
     with pytest.raises(KeyError):
         asyncio.run(router.send_credit(child))
     assert isinstance(router.clock.issue_failure, KeyError)
+
+
+def _substitution_inputs(engine):
+    sec = 10**9
+    fit = dict(engine=engine, counts={}, samples=[[1, ["x", 0], 2, 100, 0, 0]],
+               delays=dict(admission=0, service_to_first=0, service_to_last=0, last_to_export_end=0, profiling=0))
+    turns = {}
+    rounds = []
+    for k, (issue, gate, end) in enumerate([(0, 1, 62), (60, 61, 3629), (1800, 3628, 3630),
+                                             (3600, 3629, 3642), (3640, 3641, 3643)]):
+        identity = ("profiling", k, 0, None, ("x", 0))
+        turns[identity] = dict(identity=identity, rank=2, key=("x", 0), k=k, seq=k, credit=issue*sec,
+                               start=issue*sec, ready=gate*sec, end=end*sec, returned=end*sec,
+                               root=k, sess=k, isl=100, osl=2, hit=0, replay=0, scheduled=100,
+                               n=1, tail=0, cancelled=False, delivery=(0, 0, 0))
+        rounds.append([k, gate*sec, (gate+1)*sec, 0, 100, 1])
+    rounds.append([5, None, None, 0, 0, 0])
+    return fit, dict(engine=engine, streams=[rounds]*8, turns=turns, shifts={})
+
+
+def test_substitution_cut_boundaries():
+    import pytest
+
+    fit, ref = _substitution_inputs("T")
+    options = dict(limits=_limits(), lanes=1024, cuts_s=(60, 1800, 3600, 3640))
+    model = request_times.RankSubstitution(fit, ref, 42, reference=ref, **options)
+    result = model.frozen({}, 3.51, 8, send_s=3600, grace_s=30)
+    audit = result["audit"]
+    assert [c["issued"] for c in audit["profiling"]["cuts"].values()] == [[i, i] for i in range(1, 5)]
+    assert audit["profiling"]["cuts"]["60"]["equal_lanes"] == 1024
+    assert audit["activity"]["0"]["local"] == 8 and audit["activity"]["3640"]["local"] == 24
+    assert result["prediction"]["n"] == 3 and result["prediction"]["last_minus_stop_s"] == 30
+    options.update(lanes=5, cuts_s=(1, 61))
+    model = request_times.RankSubstitution(fit, ref, 42, reference=ref, **options)
+    cuts = model.compare([])["profiling"]["cuts"]
+    assert cuts["1"]["equal_lanes"] == 4 and cuts["61"]["equal_lanes"] == 3
+    assert cuts["61"]["observed"][1] == [0, 0, 200, 0, 0, 0, 0, 0]
+    with pytest.raises(ValueError, match="increasing"):
+        request_times.RankSubstitution(fit, ref, 42, limits=_limits(), lanes=5, cuts_s=(1, 1))

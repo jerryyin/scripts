@@ -1434,14 +1434,15 @@ def _draw_verifies(rng, output, forced, engine):
 class RankForecast:
     """Mutable profile calendars. Only diagnostic samples and server round work may enter here."""
 
-    def __init__(self, calibration, calendar, seed):
+    def __init__(self, calibration, calendar, seed, *, limits):
         import numpy as np
         from collections import Counter
         from e2e_decompose import RankCalendar
 
         self.engine = calibration["engine"]
-        _require(self.engine == calendar["engine"] and len(calendar["streams"]) == 8, "incompatible calendars")
-        self.calendars = [RankCalendar(rows, self.engine) for rows in calendar["streams"]]
+        _require(self.engine == calendar["engine"] and len(calendar["streams"]) == limits.ranks,
+                 "incompatible calendars")
+        self.calendars = [RankCalendar(rows, self.engine, limits=limits) for rows in calendar["streams"]]
         self.rng = np.random.default_rng(seed)
         self.by_key = defaultdict(list)
         self.visits, self.totals, self.placement = Counter(), Counter(), {}
@@ -1656,10 +1657,14 @@ def _placement_sample(pool, length, draw):
 class RankSubstitution(RankForecast):
     """One clock and calibration. Passing a reference enables conditional, identity-matched inputs."""
 
-    def __init__(self, calibration, calendar, seed, *, reference=None, omit=(), variant="base"):
+    def __init__(self, calibration, calendar, seed, *, limits, lanes, cuts_s, reference=None, omit=(), variant="base"):
         import random
 
-        super().__init__(calibration, calendar, seed)
+        super().__init__(calibration, calendar, seed, limits=limits)
+        self.lanes = lanes
+        self.cuts = tuple(cuts_s)
+        _require(lanes > 0 and self.cuts and self.cuts[0] > 0 and
+                 all(a < b for a, b in zip(self.cuts, self.cuts[1:])), "need lanes and increasing positive cuts")
         self.omit = set(omit)
         self.variant = variant
         self.reference = reference
@@ -1702,7 +1707,7 @@ class RankSubstitution(RankForecast):
             ready = row["start"]+lag
         if row["sess"] not in self.placement:
             dp = self.choice.choice(self.destinations)
-            self.placement[row["sess"]] = len(self.placement) % 8 if self.variant == "balanced" else dp
+            self.placement[row["sess"]] = len(self.placement) % len(self.calendars) if self.variant == "balanced" else dp
         rank = a["rank"] if given("rank") else self.placement[row["sess"]]
         pool = self.by_key.get(row["key"])
         hit, replay = _placement_sample(pool, length, self.choice.getrandbits(32))
@@ -1753,9 +1758,11 @@ class RankSubstitution(RankForecast):
                    ttft=(content-row["start"])/1e6, itl=(end-content)/(length-1)/1e6 if length > 1 else None)
         return True
 
-    def frozen(self, lengths, forced, gpus):
+    def frozen(self, lengths, forced, gpus, *, send_s, grace_s):
         """Hold issue times fixed. The recorded cancellation mask censors partial answers unless removed."""
         _require(self.reference is not None, "need lifecycle for fixed issues")
+        stop = round(send_s * 1e9)
+        deadline = stop + round(grace_s * 1e9)
         rows = []
         for a in self.reference["turns"].values():
             if a["identity"][0] != "profiling":
@@ -1773,11 +1780,38 @@ class RankSubstitution(RankForecast):
                     if row["cancelled"] or "pair" not in row or not self.deliver(row):
                         continue
                     row["returned"] = row["receive"]
-                    if row["end"] > 3630_000_000_000:
+                    if row["end"] > deadline:
                         row["cancelled"] = True
         good = [r for r in rows if not r["cancelled"] and r["end"] is not None]
-        return dict(prediction=_feedback_summary(good, 3600_000_000_000, gpus),
+        return dict(prediction=_feedback_summary(good, stop, gpus),
                     audit=self.compare(rows), clock=self.audit())
+
+    def _cut_totals(self, rows, cuts):
+        """Cumulative issues by lane and work by rank, excluding issues at the cut itself."""
+        from bisect import bisect_right
+        from collections import Counter
+
+        warm = cuts == (None,)
+        edges = [] if warm else [t * 10**9 for t in cuts]
+        bins = [(Counter(), Counter(), Counter(), Counter()) for _ in cuts]
+        for row in rows:
+            i = 0 if warm else bisect_right(edges, row["credit"])
+            if i == len(cuts):
+                continue
+            lane, ranks, prompt, decode = bins[i]
+            lane[row["identity"][1]] += 1
+            if warm:
+                row = row.get("observed", row)
+            if row is not None and "rank" in row:
+                d = row["rank"]
+                ranks[d] += 1
+                prompt[d] += row["scheduled"]
+                decode[d] += row["n"] + row["tail"]
+        for i, counts in enumerate(bins):
+            if i:
+                for current, previous in zip(counts, bins[i-1]):
+                    current.update(previous)
+            yield counts[0], [[x[d] for d in range(len(self.calendars))] for x in counts[1:]]
 
     def compare(self, rows, warm=None):
         from collections import Counter
@@ -1808,33 +1842,18 @@ class RankSubstitution(RankForecast):
                     stats.update(paired=1, response_l1=abs((r["end"]-r["start"])-(a["end"]-a["start"])),
                                  return_l1=abs((r["returned"]-r["credit"])-(a["returned"]-a["credit"])))
             cuts = {}
-            for sec in ((None,) if phase == "warmup" else (60, 1800, 3600, 3640)):
-                def totals(xs):
-                    batch = [r for r in xs if sec is None or r["credit"] < sec*10**9]
-                    lane = Counter(r["identity"][1] for r in batch)
-                    prompt, decode, ranks = Counter(), Counter(), Counter()
-                    for r in batch:
-                        if phase == "warmup" and "observed" in r:
-                            # Only project the known warmup work for supported turns.
-                            r = r["observed"]
-                        if r is not None and "rank" in r:
-                            d = r["rank"]
-                            ranks[d] += 1
-                            prompt[d] += r["scheduled"]
-                            decode[d] += r["n"]+r["tail"]
-                    return lane, [list(map(x.__getitem__, range(8))) for x in (ranks, prompt, decode)]
-                actual, aw = totals(observed)
-                model, mw = totals(simulated)
+            edges = (None,) if phase == "warmup" else self.cuts
+            for sec, (actual, aw), (model, mw) in zip(
+                    edges, self._cut_totals(observed, edges), self._cut_totals(simulated, edges)):
                 cuts[str(sec)] = dict(issued=[sum(actual.values()), sum(model.values())],
                                       lane_extra=sum((model-actual).values()), lane_missing=sum((actual-model).values()),
-                                      equal_lanes=sum(actual[i] == model[i] for i in range(1024)),
+                                      equal_lanes=sum(actual[i] == model[i] for i in range(self.lanes)),
                                       observed=aw, generated=mw)
             result[phase] = dict(prefix=prefix, actual=edge(observed), simulated=edge(simulated), counts=stats, cuts=cuts)
         activity = defaultdict(Counter)
         for rank, cal in enumerate(self.calendars):
             for i, gate, (g, p, c), (n, tokens, chunks), _ in cal.activity():
-                cut = next((t for t in (60, 1800, 3600) if gate is not None and gate < t*10**9),
-                           3640 if gate is not None else 0)
+                cut = 0 if gate is None else next((t for t in self.cuts if gate < t*10**9), self.cuts[-1])
                 activity[str(cut)].update(local=1, g=g, p=p, c=c, rows=n, tokens=tokens, chunks=chunks,
                                           same=int((g, p, c) == (n, tokens, chunks)))
                 if (g, p, c) != (n, tokens, chunks) and gate is not None:
