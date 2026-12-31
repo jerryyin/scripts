@@ -1975,6 +1975,43 @@ def _ctx_label(n):
     return "cnone" if n is None else "c" + ctx_bucket(n)
 
 
+def rank_rounds(point, engine, ranks, width, horizon=3640):
+    """Extract rank-local dispatch, completion proxy and work from server logs using only the profile origin."""
+    from batch_log import (_profile_bounds, ROUND_LINE_KINDS, line_decode_rows, line_prompt_tokens,
+                           parse_vllm_steps, indexed_vllm_groups)
+
+    if width != 6 or ranks != 8 or engine not in ("T", "V"):
+        raise ValueError("expected T or V, DP8 and verification width six")
+    origin = _profile_bounds(point)[0]
+    start = origin / 1e9
+    streams = [[] for _ in range(ranks)]
+    if engine == "T":
+        with (point / "server.stderr.log").open(errors="replace") as f:
+            events = parse_lines(line for line in f if " batch." in line)
+        for e in events:
+            if e["kind"] in ROUND_LINE_KINDS and start <= e["ts"] < start+horizon:
+                rows = streams[e["dp_rank"]]
+                rows.append([len(rows), round(e["ts"]*1e9)-origin, None, line_decode_rows(e),
+                             line_prompt_tokens(e, width), e.get("new_seq", 0)])
+        for rows in streams:
+            for row, after in zip(rows, rows[2:]):
+                row[2] = after[1]
+    else:
+        with (point / "server.stdout.log").open(errors="replace") as f:
+            steps, _, _ = parse_vllm_steps(f, [])
+        groups, _ = indexed_vllm_groups(steps, start, start+horizon, ranks)
+        for group in groups:
+            for d, s in enumerate(group):
+                if s["gen_tokens"] != width*s["gen_reqs"]:
+                    raise ValueError("unexpected verification width")
+                streams[d].append([s["i"], round(s["start"]*1e9)-origin, round(s["end"]*1e9)-origin,
+                                   s["gen_reqs"], s["ctx_tokens"], s["ctx_reqs"]])
+    for rows in streams:
+        if not rows or any(g+c > 160 or g*width+p > 32768 or p < 0 for _, _, _, g, p, c in rows):
+            raise ValueError("missing rank or incompatible budget")
+    return dict(engine=engine, streams=streams)
+
+
 def rank_observations(engine, database, links, credits, path):
     """Reduce authenticated request-work joins to profile admissions and local calendars. Keep sparse indices."""
     import sqlite3

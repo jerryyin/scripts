@@ -1744,3 +1744,16 @@ def test_rank_final_window_and_small_residual():
     assert not b["placed"]
     cal.open(2, 2)
     assert a["placed"][-1] == (2, 128) and b["placed"] == [(2, 300)]
+
+
+def test_rank_rounds_no_client_exports(tmp_path):
+    model = load("e2e_decompose.py")
+    (tmp_path/"aiperf").mkdir()
+    (tmp_path/"aiperf/aiperf.log").write_text(
+        "PhaseRecordsStats(phase=CreditPhase.PROFILING, phase_index=0, start_ns=1800000000000000000, "
+        "sent_end_ns=1800000001000000000, requests_end_ns=1800000002000000000)\n")
+    (tmp_path/"server.stderr.log").write_text("".join(
+        batch(1800000000+i, "Decode", d, running_req=d+1) for i in range(4) for d in range(8)))
+    data = model.rank_rounds(tmp_path, "T", 8, 6, 3)
+    assert data["streams"][3] == [[0, 0, 2000000000, 4, 0, 0], [1, 1000000000, None, 4, 0, 0],
+                                  [2, 2000000000, None, 4, 0, 0]]
