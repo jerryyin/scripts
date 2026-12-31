@@ -1281,3 +1281,17 @@ def test_substitution_cut_boundaries():
     assert cuts["61"]["observed"][1] == [0, 0, 200, 0, 0, 0, 0, 0]
     with pytest.raises(ValueError, match="increasing"):
         request_times.RankSubstitution(fit, ref, 42, limits=_limits(), lanes=5, cuts_s=(1, 1))
+
+
+def test_substitution_fixed_permissions():
+    import pytest
+
+    fit, ref = _substitution_inputs("V")
+    options = dict(limits=_limits(), lanes=5, cuts_s=(60, 1800, 3600, 3640), reference=ref)
+    permissions = [{0: "defer", 1: "allow", 2: "allow", 3: "allow", 4: "allow", 5: "dummy"}] * 8
+    model = request_times.RankSubstitution(fit, ref, 42, **options)
+    model.frozen({}, 3.51, 8, send_s=3600, grace_s=30, permissions=permissions)
+    assert model.calendars[2].requests[0]["placed"] == [(1, 100)]
+    model = request_times.RankSubstitution(fit, ref, 42, omit=["opening"], **options)
+    with pytest.raises(ValueError, match="fixed diagnostic"):
+        model.frozen({}, 3.51, 8, send_s=3600, grace_s=30, permissions=permissions)
