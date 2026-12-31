@@ -927,3 +927,95 @@ def test_native_start_mismatch(tmp_path, capsys, phase):
     with pytest.raises(SystemExit):
         run(tmp_path, streams, "tokenspeed", "--qualified-device-tail")
     assert "native phase boundaries differ" in capsys.readouterr().err
+
+
+def test_hold_history():
+    from types import SimpleNamespace
+
+    class Policy:
+        hold = False
+
+        def update(self, rows):
+            self.hold = bool(rows[0][5])
+            return "idle" if self.hold else "no_decode"
+
+        def reset(self):
+            self.hold = False
+
+    limits = SimpleNamespace(ranks=8, budget=32768, slots=160)
+    rows = [[0, 0.01, 0, 0, 0, 0, 0]] * 8
+    idle = dict(event="hold", running=True, dummy=True, rows=[[0, 0.01, 0, 0, 0, 1, 0], *rows[1:]], reason="idle", hold=True)
+    plan = dict(event="plan", b=42, seq=7, anchor=stamp(12), hold=True, running=[], capacity=160, budget=32768)
+    records = [dict(event="idle", idle=True), dict(event="hold", running=False, dummy=False, rows=rows, reason="no_decode", hold=False),
+               dict(event="idle", idle=True), idle, idle, plan,
+               dict(plan, seq=8, b=43, running=[[1, 35, 35, 1, 2]])]
+
+    def check(events):
+        return reader._hold_history(events, Policy(), {7: (17, 42, 10, True), 8: (18, 43, 11, False)}, limits=limits)
+
+    modes, counts, hist = check(records)
+    assert modes == {17: "allow", 18: "defer"} and counts["held_positive"] == 1
+    assert hist["updates"] == 3 and hist["resets"] == [1] and counts["dummy_updates"] == 2
+    with pytest.raises(ValueError, match="uncorroborated resets"):
+        check([records[0], dict(records[1], running=True), *records[2:]])
+    with pytest.raises(ValueError, match="uncorroborated resets"):
+        check(records[:2] + records[3:])
+    with pytest.raises(ValueError, match="policy divergence"):
+        check([dict(idle, reason="wait")])
+    with pytest.raises(ValueError, match="plan disagrees"):
+        check([idle, dict(plan, hold=False)])
+    with pytest.raises(ValueError, match="wrong launch"):
+        check([idle, dict(plan, b=41)])
+    with pytest.raises(ValueError, match="missing plan"):
+        check(records[:-1])
+
+
+def test_served_hold_policy():
+    import os
+    from pathlib import Path
+
+    with pytest.raises(ValueError, match="unsupported"):
+        reader._hold_class(Path(__file__))
+    if "VLLM_HOLD_SOURCE" not in os.environ:
+        pytest.skip("requires the locked vLLM source")
+    cls = reader._hold_class(Path(os.environ["VLLM_HOLD_SOURCE"]))
+    policy = cls(3.0, 0.16, 32768, 32768, 6, 0)
+    decode = [[1, 0.01, 0, 0, 0, 1, 0]] * 8
+    mixed = [[1, 0.20, 3000, 0, 0, 1, 0]] * 8
+    assert policy.update(decode) == policy.update(decode) == "cold"
+    assert policy.update(mixed) == "idle" and policy.hold
+    policy.reset()
+    assert not policy.hold
+    assert policy.update([[0, 1, 0, 1, 5, 0, 1], *decode[1:]]) == "no_local_decode"
+    assert policy.update([[0, 0.01, 0, 1, 5, 1, 1]] * 8) == "wait"
+    assert policy.update([[0, 3, 0, 1, 5, 1, 1]] * 8) == "deadline"
+
+
+def test_hold_history_consensus_join(tmp_path):
+    from types import SimpleNamespace
+
+    stream = tmp_path / "device"
+    stream.mkdir()
+    path = stream / "core-5-100.jsonl"
+    e = dict(rank=5, pid=100, role="core", event="hold", seq=7, anchor=stamp(12), start_ns=11, rpc=42)
+    path.write_text(json.dumps(e) + "\n")
+    summary = dict(streams={"5/core": {"pid": 100}})
+    send = dict(phase="send", method="execute_dummy_batch", rpc=42)
+    sync = dict(phase="consensus", mono_ns=10, running=False, rpc=42)
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("create table source(dp,role,seq,event,byte,mono)")
+        db.execute("insert into source values(5,'core',7,'hold',0,12)")
+
+        def joined(*primary):
+            owner = SimpleNamespace(_observer_events=lambda *args: iter(primary))
+            return list(reader._policy_records(owner, db, tmp_path, summary, 5))
+
+        assert joined(send, sync) == [dict(e, running=False, dummy=True)]
+        with pytest.raises(ValueError, match="wrong primary"):
+            joined(send, dict(sync, rpc=43))
+        with pytest.raises(ValueError, match="wrong primary"):
+            joined(send, dict(sync, mono_ns=12))
+        with pytest.raises(ValueError, match="missing primary"):
+            joined(send)
+        with pytest.raises(ValueError, match="missing hold"):
+            joined(send, sync, sync)

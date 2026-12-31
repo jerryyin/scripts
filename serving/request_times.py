@@ -1759,9 +1759,13 @@ class RankSubstitution(RankForecast):
                    ttft=(content-row["start"])/1e6, itl=(end-content)/(length-1)/1e6 if length > 1 else None)
         return True
 
-    def frozen(self, lengths, forced, gpus, *, send_s, grace_s):
+    def frozen(self, lengths, forced, gpus, *, send_s, grace_s, permissions=None):
         """Hold issue times fixed. The recorded cancellation mask censors partial answers unless removed."""
         _require(self.reference is not None, "need lifecycle for fixed issues")
+        if permissions is not None:
+            _require(not self.omit and self.variant == "base", "permissions require fixed diagnostic inputs")
+            for cal, modes in zip(self.calendars, permissions, strict=True):
+                cal.use_permissions(modes)
         stop = round(send_s * 1e9)
         deadline = stop + round(grace_s * 1e9)
         rows = []

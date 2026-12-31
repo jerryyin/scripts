@@ -1529,3 +1529,158 @@ def vllm_population(owner, events, db, windows):
                     db.execute("insert into policy values(?,?,?,?,?,?)",
                                (dp, e["seq"], when, e["rpc"], e["reason"], e["hold"]))
     db.commit()
+
+
+def _hold_class(source):
+    """Load the served CPU policy only, without importing the engine or initializing a device."""
+    import hashlib
+    from collections.abc import Sequence
+    from typing import NamedTuple
+
+    raw = source.read_bytes()
+    require(hashlib.sha256(raw).hexdigest() == "3299e042bb251e28fdeb18608577763e5dbec5fcbef2c6841638cab20f322d9d",
+            "unsupported dp_prefill_hold.py")
+    # The pinned module imports the scheduler. Its pure definitions are contiguous.
+    start = raw.index(b"_DEC_TAU_S =")
+    end = raw.index(b"class PrefillHold:")
+    namespace = dict(math=math, NamedTuple=NamedTuple, Sequence=Sequence)
+    exec(compile(raw[start:end], str(source), "exec"), namespace)
+    return namespace["PrefillHoldPolicy"]
+
+
+def _consensus(primary):
+    dummy_rpc = None
+    for e in primary:
+        if e["phase"] == "send" and e["method"] == "execute_dummy_batch":
+            dummy_rpc = e["rpc"]
+        if e["phase"] == "consensus":
+            yield e, dummy_rpc is not None and e["rpc"] == dummy_rpc
+            dummy_rpc = None
+
+
+def _policy_records(owner, db, events, summary, dp):
+    import orjson
+
+    pid = summary["streams"][f"{dp}/core"]["pid"]
+    path = events / "device" / f"core-{dp}-{pid}.jsonl"
+    primary = events / f"events-{dp}-{pid}.jsonl"
+    syncs = _consensus(owner._observer_events(primary, dp, "core", Counter()))
+    previous = 0
+    with path.open("rb") as stream:
+        for seq, tag, byte, mono in db.execute(
+            """select seq,event,byte,mono from source where dp=? and role='core'
+               and event in ('open','idle','hold','plan','close') order by seq""", (dp,)
+        ):
+            stream.seek(byte)
+            e = orjson.loads(stream.readline())
+            require((e["rank"], e["pid"], e["role"], e["seq"], e["event"], e["anchor"][0]) ==
+                    (dp, pid, "core", seq, tag, mono), "wrong core stream or index")
+            if tag == "open":
+                require(e["revision"] == summary["revision"] and e["peers"] == 8, "wrong policy recording")
+            if tag == "hold":
+                pair = next(syncs, None)
+                require(pair is not None, "missing primary consensus")
+                sync, e["dummy"] = pair
+                require(sync["rpc"] == e["rpc"] and type(sync["running"]) is bool
+                        and previous < sync["mono_ns"] <= e["start_ns"], "wrong primary consensus")
+                e["running"] = sync["running"]
+                previous = mono
+            yield e
+    require(next(syncs, None) is None, "missing hold update")
+
+
+def _hold_history(records, policy, launches, *, limits):
+    import hashlib
+    import orjson
+
+    digest = hashlib.sha256()
+    reasons, counts, modes = Counter(), Counter(), {}
+    resets, idle = [], []
+    step, reason = 0, "initial"
+    for e in records:
+        tag = e["event"]
+        if tag == "hold":
+            rows = e["rows"]
+            require(len(rows) == limits.ranks and all(len(r) == 7 for r in rows), "bad synchronized rows")
+            step += 1
+            digest.update(orjson.dumps(rows))
+            reason = policy.update(rows)
+            require((reason, policy.hold) == (e["reason"], e["hold"]) and reason != "invalid",
+                    f"policy divergence at update {step}: {reason} vs {e['reason']}")
+            reasons[reason] += 1
+            counts["dummy_updates"] += e["dummy"]
+            # sync_dp_state returns global unfinished work. The recorder sees
+            # the update before on_dp_sync applies the reset, even on a dummy.
+            if not e["running"]:
+                resets.append(step)
+                policy.reset()
+                reason = "reset"
+        elif tag == "idle" and e["idle"] and step:
+            idle.append(step)
+        elif tag == "plan":
+            require(e["hold"] == policy.hold, f"plan disagrees after update {step}")
+            counts["plans"] += 1
+            if e["seq"] not in launches:
+                continue
+            i, batch, gate, positive = launches.pop(e["seq"])
+            require(batch == e["b"] and gate <= e["anchor"][0] and
+                    (e["budget"], e["capacity"]) == (limits.budget, limits.slots), "wrong launch or limits")
+            # For single-prompt generation, only unfinished prompt chunks
+            # have computed fewer positions than the prompt at plan entry.
+            decoding = any(computed >= prompt for _, computed, prompt, *_ in e["running"])
+            defer = policy.hold and decoding
+            modes[i] = "defer" if defer else "allow"
+            counts[reason] += 1
+            counts["defer" if defer else "allow"] += 1
+            counts["exempt"] += policy.hold and not decoding
+            counts["held_positive"] += policy.hold and positive
+            counts["deferred_positive"] += defer and positive
+            counts["release_zero"] += not policy.hold and not positive
+            counts["allow_zero"] += not defer and not positive
+    require(not launches, "missing plan records")
+    require(idle == resets, f"uncorroborated resets: {idle} vs {resets}")
+    return modes, counts, dict(updates=step, reasons=reasons, resets=resets, rows_sha256=digest.hexdigest())
+
+
+def vllm_permissions(owner, events, database, data, source, *, limits, max_wait, ttft_weight, draft_slots):
+    """Validate synchronized policy history and return local modes on an authenticated rank_observations cut."""
+    import orjson
+
+    cls = _hold_class(source)
+    modes, ranks, history, total = [], [], None, Counter()
+    with closing(sqlite3.connect(database.resolve(strict=True).as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        summary = json.loads(db.execute("select value from meta where name='summary'").fetchone()[0])
+        require(summary["engine"] == "vllm" and data["engine"] == "V" and len(data["ranks"]) == limits.ranks
+                and data["windows"] == summary["windows_ns"], "wrong diagnostic")
+        for dp, rank in enumerate(data["ranks"]):
+            wanted = {i: gate for i, gate, *_ in rank["rounds"]}
+            launches, dummy = {}, {}
+            for i, phase, host, chunks in db.execute("select i,phase,host,chunks from launch where dp=?", (dp,)):
+                if i not in wanted:
+                    continue
+                h = orjson.loads(host)
+                gate = wanted.pop(i)
+                require(gate == h.get("schedule"), "schedule mismatch")
+                if phase == "dummy":
+                    require(gate is None and not chunks, "scheduled dummy")
+                    dummy[i] = "dummy"
+                else:
+                    seq = h["plan_seq"]
+                    require(seq is not None and seq not in launches and gate is not None, "missing or repeated plan")
+                    launches[seq] = i, h["batch"], gate, bool(chunks)
+            require(not wanted, "absent launches in calendar")
+            policy = cls(max_wait=max_wait, ttft_weight=ttft_weight, token_budget=limits.budget,
+                         input_budget=limits.budget, decode_tokens_per_req=limits.width,
+                         draft_slots_per_req=draft_slots, log_stats=False)
+            local, counts, checked = _hold_history(
+                _policy_records(owner, db, events, summary, dp), policy, launches, limits=limits
+            )
+            stats = summary["streams"][f"{dp}/core"]
+            require(checked["updates"] == stats["hold"] and counts["plans"] == stats["plan"]
+                    and (history is None or checked == history), "inconsistent peer history")
+            history = checked
+            counts["dummy"] = len(dummy)
+            ranks.append(counts)
+            total.update(counts)
+            modes.append(local | dummy)
+    return modes, dict(history=history, ranks=ranks, total=total)
