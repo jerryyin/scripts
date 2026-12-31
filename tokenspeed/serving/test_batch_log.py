@@ -5116,3 +5116,22 @@ def test_link_late_first_content_and_uncredited_tail():
         batch_log._link_delivery(dict(req, client=None), work, times, None, None, None, windows)
     with pytest.raises(ValueError, match="incomplete vLLM"):
         batch_log._link_work(dict(req, totals=dict(req["totals"], after=8)), "vllm", 6)
+
+
+def test_service_prices_unmatched_rows_and_load_response():
+    def row(rows, ms, prompt=0):
+        return dict(kind="M" if prompt else "D", active=1, G=rows, gm=rows, P=prompt, pm=prompt, ms=ms)
+    hours = {"a": [row(2, 12), row(1, 6), row(2, 15, 1), row(2, None)],
+             "b": [row(2, 9), row(2, 13, 1)]}
+    rt = {"inputs": [dict(label=k, num_gpus=1, total_tput_per_gpu=100 + i, intvty_p90=50 + i,
+                          session_rule=dict(busy_sessions=5, cycle_s=1, pause_per_request_s=0),
+                          throughput_terms=dict(pooled_ms_per_token=6, ttft_part_s=.4, input_tokens_mean=10,
+                                                output_tokens_mean=101, decode_tokens_per_request=100))
+                     for i, k in enumerate(hours)]}
+    result = batch_log.service_prices(hours, ["b"], rt, 1, 2)
+    assert result["support"]["D"]["a"]["row_ms"] == {"a": 24, "b": 18}
+    pair, = result["pairs"]
+    assert pair["decode_ms"] == .6 and pair["mixed_ms"] == 0
+    assert pair["fixed"] == pair["both"]
+    assert abs(pair["responsive"]["gain"][0] - (100/.88 - 100)) < 1e-10
+    assert abs(pair["fixed"]["residual"][1] - (51 - 50/.9)) < 1e-10

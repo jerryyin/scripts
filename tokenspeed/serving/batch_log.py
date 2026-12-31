@@ -8986,6 +8986,63 @@ def joint_support(samples, ref_start, mode, scale=1, minimum=1, detail=False):
     return len(common), out
 
 
+def _shared_intervals(hours, kind, ranks, mode, minimum):
+    """Return row-ms at each hour's own mix and at the other hours' cell means on the same support."""
+    samples = [[r for r in rows if r["kind"] == kind and r["ms"] is not None
+                and r["active"] == ranks and not r.get("short")] for rows in hours.values()]
+    tables, common = work_cells(samples, lambda r: _joint_key(r, mode, 1), minimum)
+    keys = sorted(common)
+    mass = [{k: sum(r["G"] for r in t[k]) for k in keys} for t in tables]
+    means = {label: {k: sum(r["ms"] * r["G"] for r in t[k]) / weights[k] for k in keys}
+             for label, weights, t in zip(hours, mass, tables)}
+    return {label: dict(cells=len(keys), covered=sum(weights.values()),
+                        row_ms={other: math.fsum(weights[k] * m[k] for k in keys) for other, m in means.items()})
+            for label, weights in zip(hours, mass)}
+
+
+def service_prices(hours, reference, rt, ranks, forced, *, mixed_minimum=10):
+    """Conditional sensitivities on common elapsed intervals. Keep observed workload and charge no uncovered row."""
+    client = _load_request_times_module()
+    records = {r["label"]: r for r in rt["inputs"]}
+    if not set(reference) < hours.keys() or not reference or forced <= 0 or mixed_minimum < 1:
+        raise ValueError("need two sides, positive acceptance and positive coverage threshold")
+    support = {k: _shared_intervals(hours, k, ranks, "exact" if k == "D" else "joint",
+                                    1 if k == "D" else mixed_minimum) for k in "DM"}
+    totals, pairs = {}, []
+    for label, rows in hours.items():
+        timed = [r for r in rows if r["G"] and r["ms"] is not None]
+        mass = sum(r["G"] for r in timed)
+        cost = math.fsum(r["G"] * r["ms"] for r in timed)
+        mixed = math.fsum(r["G"] * r["ms"] for r in timed if r["kind"] == "M")
+        terms = client.steer_terms(records[label])
+        if mass <= 0 or cost <= mixed or terms["gpus"] != ranks:
+            raise ValueError("need timed decode rows and matching GPU counts")
+        proxy = cost / (mass * forced)
+        totals[label] = dict(rows=mass, row_ms=cost, mixed_ms=mixed, proxy=proxy, terms=terms,
+                             proxy_total=client.steer_predict(proxy, terms["ttft_s"], w=terms, gpus=ranks)["total"])
+        if label in reference:
+            continue
+        for ref in reference:
+            def reduction(k):
+                times = support[k][label]["row_ms"]
+                return (times[label] - times[ref]) / (mass * forced)
+
+            d, m = reduction("D"), reduction("M")
+            p = terms["p_ms"]
+            total, tail = records[label]["total_tput_per_gpu"], records[label]["intvty_p90"]
+            gap = records[ref]["total_tput_per_gpu"] - total, records[ref]["intvty_p90"] - tail
+            pair = dict(label=label, reference=ref, gap=gap, decode_ms=d, mixed_ms=m)
+            for mode, delta in (("fixed", d), ("responsive", d / (1 - mixed / cost)), ("both", d + m)):
+                if delta >= p:
+                    raise ValueError("substitution exceeds measured pooled time")
+                # Normalize at the measured point. Assume tail and pool have identical fractional response.
+                gain = total * (terms["cycle_s"] / (terms["cycle_s"] - terms["decode_tokens"] * delta / 1000) - 1)
+                user = tail * (p / (p - delta) - 1)
+                pair[mode] = dict(gain=[gain, user], residual=[gap[0] - gain, gap[1] - user])
+            pairs.append(pair)
+    return dict(support=support, totals=totals, pairs=pairs)
+
+
 def _work_matches(hours, ref_start, ranks, width, detail):
     for kind in "DM":
         samples = [[r for r in rs if r["kind"] == kind and r["ms"] is not None and r["active"] == ranks
