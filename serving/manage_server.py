@@ -163,8 +163,9 @@ owner of server start/stop and of the serving job. Its differences from that fil
   them their traces: so the ranks get SIGINT alone, and each rank still alive without its trace
   file --trace-straggler-seconds (60) later gets --trace-straggler-signals (TERM,INT) one by one,
   --trace-straggler-interval (10) s apart. The stop result's traced_stop records per rank its pid, cmdline,
-  seconds to exit, signals and whether its trace file was written (exists and not empty); --trace-stop-wait-seconds
-  0 stops as before.
+  seconds to exit, signals and whether its CSV was written (exists and not empty). In PROF_TRACE_PAIRED=1 mode,
+  RocPD file activity protects a finalizing rank. Its database still needs validation after shutdown.
+  --trace-stop-wait-seconds 0 stops as before.
 """
 
 from __future__ import annotations
@@ -180,6 +181,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -657,8 +659,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     stop.add_argument(
         "--trace-dir",
         type=Path,
-        help="TRACED_STOP_RULE: the server runs under rocprofv3 writing DIR/<pid>_kernel_trace.csv: stop its ranks "
-        "first and record per rank whether its trace was written (run finds it from PROF_TRACE_OUT)",
+        help="TRACED_STOP_RULE: the server runs under rocprofv3 writing CSV or, with PROF_TRACE_PAIRED=1, RocPD: "
+        "stop ranks first and record their trace files (run finds DIR from PROF_TRACE_OUT)",
     )
     for traced_parser in (run, stop):
         traced_parser.add_argument(
@@ -1278,6 +1280,37 @@ def _trace_file(trace_dir: Path, pid: int) -> dict[str, object]:
     return {"trace_file": str(path), "trace_bytes": size, "trace_written": bool(size)}
 
 
+def _rocpd_files(trace_dir: Path, pid: int) -> dict[Path, tuple[int, int, int]]:
+    """Inode, modification time and bytes of this %pid% output and its SQLite sidecars."""
+    files = {}
+    for path in trace_dir.rglob(f"{pid}*.db*"):
+        if not re.fullmatch(rf"{pid}(?:_[^.]+)?\.db(?:-journal|-wal|-shm)?", path.name):
+            continue
+        with contextlib.suppress(OSError):  # SQLite can remove a journal between listing and stat
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode):
+                files[path] = (info.st_ino, info.st_mtime_ns, info.st_size)
+    return files
+
+
+def _rocpd_evidence(files, initial, exited: bool) -> dict[str, object]:
+    databases = [path for path in files if path.suffix == ".db"]
+    path = databases[0] if len(databases) == 1 else None
+    sizes = {str(p): size for p, (_, _, size) in files.items()}
+    size = sizes.get(str(path))
+    if not files:
+        status = "missing"
+    elif files.items() <= initial.items():
+        status = "unchanged"
+    elif not exited or len(files) != 1 or not size:
+        status = "incomplete"
+    else:
+        # Neither exit nor a closed-looking SQLite file proves PID, integrity or collection coverage.
+        status = "unverified"
+    return {"trace_file": str(path) if path else None, "trace_bytes": size, "trace_status": status,
+            "trace_files": sizes, "trace_written": None if status == "unverified" else False}
+
+
 def traced_stop_ranks(process_group: int, settings: dict[str, object]) -> dict[str, object]:
     """TRACED_STOP_RULE: SIGINT to each rank of PROCESS_GROUP, wait until all have exited (at most wait_seconds),
     the straggler signals to each rank still alive without its trace file; the per-rank record."""
@@ -1298,10 +1331,27 @@ def traced_stop_ranks(process_group: int, settings: dict[str, object]) -> dict[s
         "straggler_interval": interval,
         "started_at": utc_now(),
     }
+    paired = settings.get("paired", False)
+    if paired:
+        record.update(paired=True, rule=(
+            "traced stop: SIGINT to matching ranks first, skip straggler signals on RocPD writer activity, "
+            "then group stop at rank exit or the wait bound. Validate databases separately after shutdown."
+        ))
     ranks = group_processes(process_group, str(settings["rank_pattern"]))
     if not ranks:
         record.update(ranks=[], note="no process of the group matches the rank pattern", waited_seconds=0.0)
         return record
+    if paired:
+        # prof.sh creates a fresh directory and samples the clock before exec. A rank can already
+        # be finalizing when we arrive. Without the sample require a change since this snapshot.
+        before = None
+        with contextlib.suppress(OSError):
+            before = (trace_dir / "before.json").stat().st_mtime_ns
+        initial = {}
+        for rank in ranks:
+            pid = int(rank["pid"])
+            initial[pid] = {p: stamp for p, stamp in _rocpd_files(trace_dir, pid).items()
+                            if before is None or stamp[1] < before}
     start = time.monotonic()
     for rank in ranks:
         rank.update(signals=[{"signal": "INT", "after_seconds": 0.0}], exited_after_seconds=None)
@@ -1318,7 +1368,14 @@ def traced_stop_ranks(process_group: int, settings: dict[str, object]) -> dict[s
             break
         if sent < len(signals) and elapsed >= straggler_seconds + sent * interval:
             for rank in alive:
-                if _trace_file(trace_dir, int(rank["pid"]))["trace_written"]:
+                pid = int(rank["pid"])
+                if paired:
+                    if "writer_seen_after_seconds" in rank:
+                        continue  # a transient journal may have vanished
+                    if _rocpd_files(trace_dir, pid).items() - initial[pid].items():
+                        rank["writer_seen_after_seconds"] = round(elapsed, 1)
+                        continue
+                elif _trace_file(trace_dir, pid)["trace_written"]:
                     continue  # rocprofv3 is writing it: the rank finalizes, it is no straggler
                 with contextlib.suppress(ProcessLookupError):
                     os.kill(int(rank["pid"]), signals[sent])
@@ -1326,12 +1383,18 @@ def traced_stop_ranks(process_group: int, settings: dict[str, object]) -> dict[s
             sent += 1
         time.sleep(TRACED_STOP_POLL_SECONDS)
     for rank in ranks:
-        rank.update(_trace_file(trace_dir, int(rank["pid"])))
+        pid = int(rank["pid"])
+        if paired:
+            rank.update(_rocpd_evidence(_rocpd_files(trace_dir, pid), initial[pid],
+                                        rank["exited_after_seconds"] is not None))
+        else:
+            rank.update(_trace_file(trace_dir, pid))
+    written = [rank["trace_written"] for rank in ranks]
     record.update(
         ranks=ranks,
         waited_seconds=round(time.monotonic() - start, 1),
         all_exited=all(rank["exited_after_seconds"] is not None for rank in ranks),
-        all_written=all(rank["trace_written"] for rank in ranks),
+        all_written=None if all(value is None for value in written) else all(written),
         finished_at=utc_now(),
     )
     return record
@@ -1342,8 +1405,8 @@ def traced_stop_settings(args: argparse.Namespace) -> dict[str, object] | None:
     PROF_TRACE_OUT of the server's environment when TS_BIN is profiling/prof.sh), the wait and straggler options;
     None for an untraced server or --trace-stop-wait-seconds 0."""
     trace_dir = getattr(args, "trace_dir", None)
+    environment = server_environment(args)
     if trace_dir is None and getattr(args, "command", None) == "run":
-        environment = server_environment(args)
         if os.path.basename(environment.get("TS_BIN") or "") == "prof.sh" and environment.get("PROF_TRACE_OUT"):
             trace_dir = environment["PROF_TRACE_OUT"]
     wait_seconds = getattr(args, "trace_stop_wait_seconds", None)
@@ -1351,6 +1414,8 @@ def traced_stop_settings(args: argparse.Namespace) -> dict[str, object] | None:
     if not trace_dir or wait_seconds <= 0:
         return None
     settings = {"trace_dir": str(trace_dir), "wait_seconds": float(wait_seconds)}
+    if environment.get("PROF_TRACE_PAIRED") == "1":
+        settings["paired"] = True
     for key in ("straggler_seconds", "straggler_signals", "straggler_interval", "rank_pattern"):
         value = getattr(args, f"trace_{key}", None)
         settings[key] = TRACED_STOP_DEFAULTS[key] if value is None else value
