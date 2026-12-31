@@ -3337,6 +3337,7 @@ def generation_cache(credits, database, cache):
     totals = defaultdict(Counter)
     repeats = defaultdict(Counter)
     roots, indices, lanes, previous, destinations, caps = {}, {}, defaultdict(set), {}, {}, {}
+    warm = set()
     with read(credits) as db, read(database) as service:
         admissions = {}
         outside = 0
@@ -3373,6 +3374,9 @@ def generation_cache(credits, database, cache):
             lanes[p].add(lane)
             dp, row = admissions.pop((p,c))
             phase = "profile" if p else "warmup"
+            if not p:
+                warm.add(root)
+            origin = "recycled" if reused is not None else "carried" if p and root in warm else "initial"
             dest = destinations.setdefault(issue["corr"], dp)
             a = totals[phase]
             a.update(requests=1, children=int(bool(issue["parent"])), reused=int(reused is not None),
@@ -3387,11 +3391,15 @@ def generation_cache(credits, database, cache):
             for key, scope in ((source, "source"), ((issue["dataset"], issue["turn"]), "turn")):
                 if (scope,p,key) in previous:
                     _generation_match(repeats[phase+"_"+scope], visit, previous[scope,p,key])
+                elif p and (scope,0,key) in previous:
+                    _generation_match(repeats["across_"+scope], visit, previous[scope,0,key])
                 previous[scope,p,key] = visit
             if cancelled:
                 key = issue["dataset"], issue["turn"]
                 _require(caps.setdefault(key, (0,s["cap"]))[1] == s["cap"], "ambiguous cancelled cap")
-            for bucket in (phase, phase+"_"+str(dp), "cancel" if cancelled else "complete",
+            for bucket in (phase, phase+"_"+str(dp), phase+"_"+origin,
+                           phase+("_reset" if s["reset"] else "_ordinary"),
+                           "cancel" if cancelled else "complete",
                            "reset" if s["reset"] else "ordinary"):
                 t = totals[bucket]
                 h = row["hit"]
