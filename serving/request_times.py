@@ -1505,11 +1505,21 @@ def _json_lines(path):
             yield n, r
 
 
-def _credit_stream(path, service, pid):
+def _credit_phase(phase, index):
+    if phase == "warmup" and index is None:
+        return 0
+    if phase == "profiling" and type(index) is int and index == 0:
+        return 1
+    _require(phase is None and index is None, f"invalid native phase {phase}/{index}")
+
+
+def _credit_stream(path, service, pid, prefix=None):
     previous = 0
     ended = False
     allowed = {"spawn"} if service == "controller" else _MANAGER if service == "timing_manager" else _WORKER
     allowed = allowed.union(_PROCESS)
+    if prefix is not None and service == "controller":
+        allowed.add("kill_request")
     for n, r in _json_lines(path):
         name = r["event"]
         where = f"{path.name}:{n} {name}"
@@ -1534,8 +1544,14 @@ def _credit_stream(path, service, pid):
             _require(r["previous"] == n - 1, f"{where}: footer sequence")
             ended = True
         previous = end
+        if prefix is not None:
+            r["raw_phase_index"] = r["phase_index"]
+            r["phase_index"] = _credit_phase(r["phase"], r["phase_index"])
         yield r
-    _require(ended, f"{path}: missing end")
+    if not ended and previous and prefix is not None and service.startswith("worker_") and name == "shutdown":
+        prefix[service] = (pid, n, mono)
+    else:
+        _require(ended, f"{path}: missing end")
 
 
 def _credit_roster(directory):
@@ -1681,7 +1697,7 @@ def _credit_branch(db, r):
         _require(not waiting and r["deadline_elapsed"], "join released before requirements or deadline")
 
 
-def _credit_log(path, phases, workers, cancellations):
+def _credit_log(path, phases, workers, cancellations, native=False):
     marks, batches, registrations = [], [], set()
     with path.open() as stream:
         for line in stream:
@@ -1691,12 +1707,15 @@ def _credit_log(path, phases, workers, cancellations):
             m = re.search(r"Sent cancellation requests for (\d+) in-flight credits across (\d+) workers", line)
             if m:
                 batches.append(tuple(map(int, m.groups())))
-            m = re.search(r"Worker registered: (worker_[0-9a-f]{8})\b", line)
+            if native:
+                m = re.search(r"Registered Worker \(id: '(worker_[0-9a-f]{8})'\)", line)
+            else:
+                m = re.search(r"Worker registered: (worker_[0-9a-f]{8})\b", line)
             if m:
                 registrations.add(m[1])
     profile = phases[1]
     _require(marks == [(profile["start_ns"], profile["stop_ns"], profile["end_ns"])], "profile log boundaries")
-    _require(not registrations or registrations == workers, "client log worker roster")
+    _require(registrations == workers or (not native and not registrations), "client log worker roster")
     _require(batches == [(sum(group.values()), len(group)) for group in cancellations if group],
              "client log cancellation totals")
     return len(registrations)
@@ -1768,11 +1787,14 @@ class _CreditRouting:
         return i  # Identifies the batch even when there is no longer a task.
 
 
-def _read_credit_events(db, directory, log):
+def _read_credit_events(db, directory, log, native=False):
     import heapq
     from collections import Counter
     from contextlib import ExitStack, closing
 
+    prefix = {} if native else None
+    killed = {}
+    replacement = None
     roster = _credit_roster(directory)
     workers = set(roster) - {"controller", "timing_manager"}
     _require(workers and len(roster) == len(workers) + 2, "missing controller, timing manager or workers")
@@ -1786,7 +1808,7 @@ def _read_credit_events(db, directory, log):
     max_perf_lag = max_bracket = 0
     active = None
     with ExitStack() as stack:
-        streams = [stack.enter_context(closing(_credit_stream(path, s, pid))) for s, (pid, path) in roster.items()]
+        streams = [stack.enter_context(closing(_credit_stream(path, s, pid, prefix))) for s, (pid, path) in roster.items()]
         for r in heapq.merge(*streams, key=lambda r: r["mono_ns"]):
             s, seq, name = r["service"], r["seq"], r["event"]
             counts[name] += 1
@@ -1805,7 +1827,11 @@ def _read_credit_events(db, directory, log):
                 max_perf_lag = max(max_perf_lag, mono - r["perf_ns"])
             arm = None
             ids = [credit]
-            if name == "spawn":
+            if name == "kill_request":
+                child = r["child"]
+                _require(child not in killed and spawned[child] == r["child_pid"], "invalid kill")
+                killed[child] = mono
+            elif name == "spawn":
                 child = r["child"]
                 _require(child not in spawned and child != "controller", "duplicate spawn")
                 spawned[child] = r["child_pid"]
@@ -1836,8 +1862,20 @@ def _read_credit_events(db, directory, log):
                 _require(i is not None or name == "cancel_receive", f"{s}:{seq}: missing phase")
                 if s == "timing_manager" and credit is None:
                     _require(i == active, f"wrong scheduler phase at {seq}")
-                if name in _TIMERS:
+                # cap_pending_delay re-enters _track_handle_and_return_id for the same coroutine.
+                if replacement is not None and s == "timing_manager":
+                    _require(name == "arm" and (r["timer"], r["handle"], seq) == replacement,
+                             "missing replacement arm")
+                    expected_handle, identity, arm, loop = timers[r["timer"]]
+                    target = tuple(r.get(k) for k in ("phase_index", "action", "corr", "turn", "lane"))
+                    _require(identity == target and loop <= r["loop_s"] < math.inf
+                             and (r["when_s"] is None or math.isfinite(r["when_s"])), "bad replacement arm")
+                    timers[r["timer"]] = (expected_handle, identity, arm, r["loop_s"])
+                    replacement = None
+                elif name in _TIMERS:
                     arm = _credit_timer(timers, r)
+                    if native and name.startswith("shift_"):
+                        replacement = r["timer"], r["replacement"], seq + 1
                 if name in _JOINS or name == "branch":
                     _credit_branch(db, r)
                 if name in ("primer", "accelerated", "resume", "handoff", "schedule", "recycle",
@@ -1873,17 +1911,26 @@ def _read_credit_events(db, directory, log):
              "unreleased tree")
     _require(not db.execute("SELECT 1 FROM handoffs WHERE resume_seq IS NULL LIMIT 1").fetchone(),
              "unmatched warmup handoff")
-    logged = _credit_log(log, phases, workers, routing.batches)
-    return dict(phases=phases, events=dict(counts), workers=len(workers), logged_registrations=logged,
+    if native:
+        _require(replacement is None, "missing final replacement arm")
+        _require(set(prefix) == set(killed), "unmatched shutdown and kill")
+        for service, (pid, seq, stamp) in prefix.items():
+            _require(phases[1]["end_mono_ns"] < stamp <= killed[service], "kill outside shutdown interval")
+            with open(log) as stream:
+                _require(any(f"Service worker process (pid: {pid}) still alive after bus shutdown grace; killing"
+                             in line for line in stream), "kill absent from log")
+    logged = _credit_log(log, phases, workers, routing.batches, native)
+    return dict(**({"prefix_only": prefix} if native else {}), phases=phases, events=dict(counts),
+                workers=len(workers), logged_registrations=logged,
                 max_anchor_width_ns=max_bracket, max_perf_lag_ns=max_perf_lag,
                 wall_offset_disagreement_ns=max(0, offset_low - offset_high))
 
 
-def _read_credit_exports(db, path):
+def _read_credit_exports(db, path, native=False):
     n = 0
     for n, r in _json_lines(path):
         m = r["metadata"]
-        i = m["phase_index"]
+        i = _credit_phase(m["benchmark_phase"], m.get("phase_index")) if native else m["phase_index"]
         _require(type(i) is int and i in (0, 1) and m["benchmark_phase"] == _PHASES[i]
                  and type(m["session_num"]) is int and m["x_request_id"] and m["request_start_ns"] <= m["request_end_ns"],
                  f"export line {n}: identity or clock")
@@ -2106,7 +2153,7 @@ def _credit_attempt(db, p, key, records):
     db.execute("INSERT INTO attempts VALUES(" + ",".join("?" for _ in values) + ")", values)
 
 
-def credit_lifecycle(directory, path, output, log=None):
+def credit_lifecycle(directory, path, output, log=None, *, native=False):
     """Verify one v1 AgentX launch and build a new SQLite file. Return coverage by phase."""
     import sqlite3
     from contextlib import closing
@@ -2123,8 +2170,12 @@ def credit_lifecycle(directory, path, output, log=None):
     try:
         with closing(sqlite3.connect(output)) as db:
             _credit_schema(db)
-            summary = _read_credit_events(db, Path(directory), Path(log))
-            summary["exports"] = _read_credit_exports(db, path)
+            summary = _read_credit_events(db, Path(directory), Path(log), native)
+            if native:
+                db.execute("CREATE TABLE worker_prefixes(worker PRIMARY KEY,pid,last_seq,shutdown_mono_ns)")
+                db.executemany("INSERT INTO worker_prefixes VALUES(?,?,?,?)",
+                               [(w, *values) for w, values in summary["prefix_only"].items()])
+            summary["exports"] = _read_credit_exports(db, path, native)
             rows = db.execute("SELECT phase_index,credit,data FROM events WHERE credit IS NOT NULL "
                               "ORDER BY phase_index,credit,rowid")
             for key, group in groupby(rows, key=lambda row: row[:2]):
@@ -2188,19 +2239,21 @@ def main(argv=None):
     ap.add_argument("--feedback-grace", type=float, default=30, help="seconds to drain after sending")
     ap.add_argument("--feedback-idle", type=float, default=300, help="idle limit per stream or family in seconds")
     ap.add_argument("--agentx-replay", metavar="WEKA_JSONL", help="offline installed AgentX scheduler on pairs of kept points (JSON stdout)")
+    ap.add_argument("--credit-native", action="store_true",
+                    help="AgentX 1.0.14 native phases and kill-bounded worker shutdown prefixes")
     ap.add_argument("--credit-events", metavar="DIR", help="verify AgentX v1 streams for one whole launch")
     ap.add_argument("--credit-db", metavar="NEW_FILE", help="--credit-events SQLite output (required)")
     ap.add_argument("--credit-log", metavar="FILE", help="--credit-events client log (default near the export)")
     a = ap.parse_args(argv)
     analysis = (a.window or a.feedback or a.json or a.group or a.pair or a.effect or a.steer
                 or a.throughput_split or a.feedback_families)
-    if a.credit_events or a.credit_db or a.credit_log:
+    if a.credit_events or a.credit_db or a.credit_log or a.credit_native:
         import sqlite3
         if (not a.credit_events or not a.credit_db or len(a.inputs) != 1 or a.agentx_replay
                 or analysis or a.steer_fit or a.steer_price):
             ap.error("--credit-events DIR --credit-db NEW_FILE needs one whole export or point")
         try:
-            summary = credit_lifecycle(a.credit_events, a.inputs[0], a.credit_db, a.credit_log)
+            summary = credit_lifecycle(a.credit_events, a.inputs[0], a.credit_db, a.credit_log, native=a.credit_native)
         except (ValueError, KeyError, TypeError, OSError, sqlite3.Error) as e:
             ap.error(f"credit observation: {e}")
         print(json.dumps(summary, indent=2))
