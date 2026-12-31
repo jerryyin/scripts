@@ -1401,6 +1401,156 @@ class _ServiceRouter(_OfflineRouter):
             self.loop.call_later(self.fit.delays["cancel"] / 1e9, self._return, credit)
 
 
+def rank_fit(data, links):
+    """Keep diagnostic turn costs and service lags for reuse, without any evaluation-point observations."""
+    fit = ServiceCalibration(links)
+    samples = []
+    lag = []
+    for d, rank in enumerate(data["ranks"]):
+        for r in rank["requests"]:
+            lag.append(r["ready"]-r["start"])
+            if r["key"] is not None:
+                samples.append([r["credit"], r["key"], d, r["length"], r["hit"], r["replay"]])
+    fit.delays["admission"] = round(st.median(lag))
+    _require(fit.delays["admission"] >= 0, "negative admission median")
+    return dict(engine=data["engine"], delays=fit.delays, samples=sorted(samples), counts=fit.counts)
+
+
+def _draw_verifies(rng, output, forced, engine):
+    """Return advance count, last retained width, stop cut and trailing draw for a capped answer."""
+    if output < 1 or not 3 < forced < 4 or engine not in ("T", "V"):
+        raise ValueError("need a positive cap and synthetic length between three and four")
+    if output == 1:
+        return 0, 1, 0, (3 + int(rng.random() < forced-3)) if engine == "T" else 0
+    acc = (3 + (rng.random((output-1+2)//3 + 1) < forced-3)).cumsum()
+    i = int(acc.searchsorted(output-1))
+    last = output-1-(int(acc[i-1]) if i else 0)
+    extra = int(acc[i+1]-acc[i]) if engine == "T" or last > 1 else 0
+    return i+1, last, int(acc[i])-output+1, extra
+
+
+class RankForecast:
+    """Mutable profile calendars. Only diagnostic samples and server round work may enter here."""
+
+    def __init__(self, calibration, calendar, seed):
+        import numpy as np
+        from collections import Counter
+        from e2e_decompose import RankCalendar
+
+        self.engine = calibration["engine"]
+        _require(self.engine == calendar["engine"] and len(calendar["streams"]) == 8, "incompatible calendars")
+        self.calendars = [RankCalendar(rows, self.engine) for rows in calendar["streams"]]
+        self.rng = np.random.default_rng(seed)
+        self.by_key = defaultdict(list)
+        self.visits, self.totals, self.placement = Counter(), Counter(), {}
+        for _, key, dp, length, hit, replay in calibration["samples"]:
+            self.by_key[tuple(key)].append((dp, length, hit, replay))
+        self.delays = calibration["delays"]
+        self.counts = calibration["counts"]
+
+    def place(self, row, forced):
+        key, length = row["key"], row["isl"]
+        pool = self.by_key.get(key)
+        if pool:
+            visit = self.visits[key]
+            self.visits[key] += 1
+            self.totals["cycled"] += visit >= len(pool)
+            dp, seen, hit, replay = pool[visit % len(pool)]
+            if seen != length:
+                self.totals["different_length"] += 1
+                if hit >= length:
+                    hit = replay = 0
+                    self.totals["invalid_hit"] += 1
+        else:
+            dp, hit, replay = len(self.placement) % len(self.calendars), 0, 0
+            self.totals["cold_default"] += 1
+        rank = self.placement.setdefault(row["sess"], dp)
+        self.totals["affinity_override"] += rank != dp
+        n, last, cut, extra = _draw_verifies(self.rng, row["limit"], forced, self.engine)
+        row.update(ready=row["start"]+self.delays["admission"], rank=rank, hit=hit, replay=replay,
+                   scheduled=length-hit+replay, n=n, last_width=last, cut=cut, extra_draw=extra, tail=int(extra > 0))
+        self.calendars[rank].add(row)
+
+    def audit(self):
+        from collections import Counter
+
+        audits = []
+        for cal in self.calendars:
+            audit = cal.audit()
+            times = {i: t for i, t, *_ in cal.rounds}
+            for r in cal.requests:
+                audit.update(hit=r["hit"], replay=r["replay"], demand=r["scheduled"])
+                if not r["cancelled"]:
+                    audit.update(advance=r["n"], clipped=r["cut"], post_stop=r["limit"],
+                                 pre_stop=r["limit"]+r["cut"], trailing=r["tail"], discarded=r["extra_draw"])
+                else:
+                    audit["cancelled"] += 1
+                    audit["after_return_tokens"] += sum(v for i, v in r["placed"] if times[i] > r["returned"])
+                    if "final" in r:
+                        audit["after_return_rows"] += sum(times.get(i, -1) > r["returned"]
+                                                          for i in range(r["final"]+1, r["release_index"]+1))
+                if "release_index" in r:
+                    audit["beyond"] += max(0, r["release_index"]-cal.rounds[-1][0])
+            audits.append(audit)
+        total = sum(audits, Counter())
+        total["peak"] = max(a["peak"] for a in audits)
+        return dict(total, ranks=audits, choices=self.totals)
+
+
+class _RankRouter(_ServiceRouter):
+    """Drive local prompt openings on the same virtual loop as the installed timing manager."""
+
+    async def publish_phase_start(self, config, stats):
+        await super().publish_phase_start(config, stats)
+        if self.phase == "profiling":
+            self.openings = []
+            for cal in self.clock.calendars:
+                for t, i in cal.openings:
+                    handle = self.loop.call_at(self.origin+t/1e9, self._open, cal, t, i)
+                    self.openings.append((handle, cal, t, i))
+
+    async def send_credit(self, credit):
+        if self.phase != "profiling":
+            return await super().send_credit(credit)
+        key = credit.conversation_id, credit.turn_index
+        lag, _, isl, osl, _, _ = self.bank.draw(self.phase, key)
+        now = self.now()
+        limit = osl
+        if osl is None:
+            isl, limit = self.bank.lengths[key]
+        row = dict(key=key, k=credit.id, credit=now, start=now+lag, isl=isl, osl=osl, limit=limit,
+                   root=credit.effective_root_correlation_id, sess=credit.x_correlation_id,
+                   error=osl is None, cancelled=False, end=None, receive=None)
+        self.clock.place(row, self.forced)
+        self.sent[self.phase].append(row)
+        self.pending[credit.id] = credit, row, None
+
+    def _open(self, cal, t, i):
+        d = self.fit.delays
+        for row in cal.open(t, i):
+            if row["cancelled"] or "pair" not in row:
+                continue
+            credit, _, _ = self.pending[row["k"]]
+            first, last = row["pair"]
+            content = first+d["service_to_first"]
+            end = (last+d["service_to_last"] if row["n"] else content)+d["last_to_export_end"]
+            _require(self.now() <= content <= end, "invalid service order")
+            length = row["limit"]
+            row.update(content=content, end=end, receive=end+d["profiling"], steps=row["n"],
+                       ttft=(content-row["start"])/1e6, itl=(end-content)/(length-1)/1e6 if length > 1 else None)
+            handle = self.loop.call_at(self.origin+row["receive"]/1e9, self._return, credit)
+            self.pending[credit.id] = credit, row, handle
+
+    async def publish_phase_complete(self, stats, *, branch_stats):
+        if self.phase == "profiling":
+            # Credit cancellation need not stop the server. Bound continued work by the recorded clock.
+            for handle, cal, t, i in self.openings:
+                if t > self.now() and not handle.cancelled():
+                    handle.cancel()
+                    cal.open(t, i)
+        await super().publish_phase_complete(stats, branch_stats=branch_stats)
+
+
 def _observe_manager(router):
     """Count actual handle replacements and pending predecessor submissions in the installed scheduler."""
     from contextlib import ExitStack
@@ -1454,7 +1604,8 @@ def service_replay(donor, corpus, calibration, gpus, forced, clock=None):
     counts = {}
 
     def factory(bank, loop):
-        router = _ServiceRouter(bank, loop, calibration, clock, forced)
+        router_class = _RankRouter if isinstance(clock, RankForecast) else _ServiceRouter
+        router = router_class(bank, loop, calibration, clock, forced)
         counts["manager"] = router.counts
         return router
 

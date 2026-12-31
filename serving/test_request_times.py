@@ -1108,3 +1108,52 @@ def test_service_calibration_ignores_cancelled_content(tmp_path):
     links.write_text("".join(json.dumps(r) + "\n" for r in rows))
     with pytest.raises(ValueError, match="cancelled attempt exported"):
         request_times.ServiceCalibration(links)
+
+
+def test_rank_verification_stop():
+    import numpy as np
+    import pytest
+
+    class Stream:
+        def random(self, n):
+            return np.asarray([0.8, 0.3, 0.2][:n])
+
+    draw = request_times._draw_verifies
+    assert draw(Stream(), 5, 3.51, "V") == (2, 1, 3, 0)
+    assert draw(Stream(), 6, 3.51, "V") == (2, 2, 2, 4)
+    assert draw(Stream(), 5, 3.51, "T") == (2, 1, 3, 4)
+    assert draw(Stream(), 1, 3.51, "V") == (0, 1, 0, 0)
+    with pytest.raises(ValueError):
+        draw(Stream(), 0, 3.51, "T")
+
+
+def test_rank_forecast_callbacks(tmp_path):
+    import pytest
+    pytest.importorskip("aiperf")
+    (tmp_path / "aiperf").mkdir()
+    (tmp_path / "aiperf/benchmark_command.txt").write_text(
+        "agentx profile --url http://localhost --model test --tokenizer test --concurrency 1 "
+        "--benchmark-duration 3600 --server-metrics x --output-artifact-dir x "
+        "--public-dataset semianalysis_cc_traces_weka_062126")
+    run = request_times._agentx_run(tmp_path)
+    trace = tmp_path / "traces.jsonl"
+    trace.write_text(json.dumps(dict(id="r", models=["m"], block_size=64, hash_id_scope="local",
+                                     requests=[dict(type="n", model="m", t=i, api_time=1., hash_ids=[0], out=2,
+                                                    **{"in": 64}) for i in range(2)])))
+    graph, lengths = request_times._agentx_graph(trace, run)
+    sec = 10**9
+    events = [dict(phase=p, key=("r", i), credit=0, start=0, end=sec, isl=64, osl=2, itl=7, ttft=1,
+                   error=False, cancelled=False) for p in ("warmup", "profiling") for i in range(2)]
+    fit = dict(engine="T", counts={}, samples=[[i, ["r", i], 0, 64, 0, 0] for i in range(2)],
+               delays=dict(warmup=1, profiling=sec, cancel=3_000_000, admission=2,
+                           service_to_first=0, service_to_last=0, last_to_export_end=0))
+    rounds = [[i, t*sec, (t+1)*sec, 0, 64, 1] for i, t in enumerate([1, 10, 11, 3631, 3632])]
+    model = request_times.RankForecast(fit, dict(engine="T", streams=[rounds]*8), 42)
+    bank = request_times._ResponseBank(events, lengths)
+    sent, _, _, _ = request_times._agentx_forecast(
+        run, graph, bank, lambda b, loop: request_times._RankRouter(b, loop, model, model, 3.51))
+    first, second = sent["profiling"]
+    assert first["placed"] == [(0, 64)] and first["end"] == 11*sec
+    assert first["returned"] == second["credit"] == 12*sec
+    assert second["cancelled"] and second["returned"] == 3630*sec+3_000_000
+    assert model.audit()["after_return_tokens"] == 64
