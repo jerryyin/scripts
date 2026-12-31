@@ -13015,6 +13015,8 @@ def _observer_rounds(db, log, ranks, width, anchors, windows, summary):
         while chunk := list(itertools.islice(f, 2048)):
             steps, clocks, _ = parse_vllm_steps(chunk)
             for a in clocks:
+                if "anchors" in summary:
+                    summary["anchors"][a["dp"]] = a
                 if anchors.pop(a["dp"], None) != a["pid"]:
                     raise ValueError(f"wrong or repeated timer anchor {a}")
             db.executemany("insert into step values(?,?,?)", ((s["i"], s["dp"], json.dumps(s)) for s in steps))
@@ -13201,7 +13203,7 @@ def _indexed_result(req, step, row, result, e):
         totals["late_rows"] += 1
 
 
-def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail):
+def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail, indexed=False):
     import json
     intake, requests, live, batches = {}, {}, {}, {}
     last_rpc = -1
@@ -13239,7 +13241,7 @@ def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail):
         if live.pop(rid, None) != key or key not in requests:
             raise ValueError(f"rank {dp}: unknown finish {key}, {rid}")
         requests[key]["reason"] = reason
-        if prefix:
+        if prefix or indexed:
             requests[key]["finish_ns"] = e["wall_ns"]
         complete(key)
 
@@ -13351,7 +13353,7 @@ def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail):
                                      separators=(",", ":")), file=detail)
                 for key, row in members.items():
                     req, result = requests[key], outputs[key]
-                    if prefix:
+                    if prefix or indexed:
                         _indexed_result(req, step, row, result, e)
                     _observer_row(req, step, row, result, windows)
                     req["pending"] -= 1
@@ -13379,7 +13381,7 @@ def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail):
         raise ValueError(f"rank {dp}: outstanding receives={len(intake)}, requests={len(requests)}, batches={len(batches)}")
 
 
-def vllm_observer_join(point, events, ranks, width, windows, requests_out, batches_out=None, *, qualified_prefix=False):
+def vllm_observer_join(point, events, ranks, width, windows, requests_out, batches_out=None, *, qualified_prefix=False, device=None):
     """Join a closed TP1/PP1 capture by rank, add key, batch, RPC and index. Return coverage and grouped work."""
     import contextlib, json, sqlite3, tempfile
     from pathlib import Path
@@ -13442,6 +13444,10 @@ def vllm_observer_join(point, events, ranks, width, windows, requests_out, batch
                     first_send = next((e for e in core if e["phase"] == "send"), None)
             summary["ranks"][dp] = _observer_timers(db, path, dp, role, counts if mp else collections.Counter(),
                                                     first_send, host=host)
+        if device:
+            if not mp:
+                raise ValueError("device events require separate workers")
+            summary["anchors"] = {}
         counts["pending"] = sum(len(r["pending"]) for r in summary["ranks"].values())
         if len({r["timers"] for r in summary["ranks"].values()}) != 1:
             raise ValueError("unequal rank timer counts at shutdown")
@@ -13451,12 +13457,14 @@ def vllm_observer_join(point, events, ranks, width, windows, requests_out, batch
             directory = stack.enter_context(tempfile.TemporaryDirectory(dir=batches_out.parent))
             detail = stack.enter_context((Path(directory) / "batches").open("x"))
         for dp in range(ranks):
-            _observer_core(db, streams[dp, "core"], dp, mp, counts, summary, windows, stop, detail)
+            _observer_core(db, streams[dp, "core"], dp, mp, counts, summary, windows, stop, detail, device is not None)
+            if device:
+                device.v_rank(dp, streams, summary["ranks"][dp], summary["anchors"][dp])
         if db.execute("select 1 from timer where used=0 limit 1").fetchone() or db.execute("select 1 from empty").fetchone():
             raise ValueError("dispatch without matching core operation")
         for record, in db.execute("select record from client where used=0"):
             summary["unmatched_exports"][_export_group(json.loads(record), stop)] += 1
-        if qualified_prefix:
+        if qualified_prefix or device:
             if (counts["receive"] != counts["add"] or counts["add"] != sum(g["requests"] for g in summary["groups"].values())
                     or counts["result"] != counts["schedule"] or counts["unattributed_extra"]
                     or counts["terminal_rids"] or counts["missing_output_rpc"] or summary["unmatched_exports"]):
@@ -13799,13 +13807,14 @@ def _ts_row(req, dispatch, j, result, raw, flags, step, windows, width, graph, a
         bucket["apply_overlap_ns"] += apply_ns
     if hi is None:
         bucket["untimed"] += 1
-        return
+        return category, delta
     bucket["lag_ns"] += hi - lo
     _add_window_exposure(bucket, windows, lo, hi)
     client = req["client"]
     if client and client["start_ns"] and client["end_ns"] and client["ttft_s"] is not None:
         first = client["start_ns"] + round(client["ttft_s"] * 1e9)
         bucket["after_first_ns"] += max(0, min(hi, client["end_ns"]) - max(lo, first))
+    return category, delta
 
 
 def _ts_compare(db, req, replay, summary):
@@ -13885,7 +13894,7 @@ def _ts_compare(db, req, replay, summary):
                    observed["lag_ns"] / 1e6 / y, check["first"]["lag_ns"] / 1e6 / y))
 
 
-def _ts_control(db, dp, pid, path, windows, width, replay, summary, detail):
+def _ts_control(db, dp, pid, path, windows, width, replay, summary, detail, device=None):
     import json
     active, pending, released = {}, {}, collections.defaultdict(collections.deque)
     stop = windows[1][2]
@@ -13916,6 +13925,8 @@ def _ts_control(db, dp, pid, path, windows, width, replay, summary, detail):
 
     for e in _ts_events(path, dp, pid, True):
         event, i = e["event"], e["index"]
+        if device:
+            device.t_event(e, active)
         if detail and event in ("agreement", "send", "abort", "finish"):
             print(json.dumps(e), file=detail)
         if event == "admit":
@@ -13988,6 +13999,8 @@ def _ts_control(db, dp, pid, path, windows, width, replay, summary, detail):
                     if a >= hi:
                         break
                     apply_ns += min(hi, b) - max(lo, a)
+            if device:
+                device.t_verify(dispatch, committing)
             for j, row in enumerate(rows):
                 raw = committing["lengths"][j]
                 if row is None:
@@ -13997,9 +14010,13 @@ def _ts_control(db, dp, pid, path, windows, width, replay, summary, detail):
                     counts["unresolved_samples"] += raw
                     continue
                 req = active[row[0]]
-                _ts_row(req, dispatch, j, e["rows"][j], raw, flags[j], step, windows, width, graph, apply_ns)
+                outcome = _ts_row(req, dispatch, j, e["rows"][j], raw, flags[j], step, windows, width, graph, apply_ns)
+                if device:
+                    device.t_row(req, j, raw, flags[j], *outcome)
                 req["inflight"] -= 1
                 save(req)
+            if device:
+                device.t_commit(e)
             if detail:
                 print(json.dumps(dict(dispatch=dispatch, forward=launch, verify=committing, commit=e,
                                       clock=step, apply_overlap_ns=apply_ns)), file=detail)
@@ -14084,7 +14101,7 @@ def _ts_tail(db, summary, output):
 
 
 def tokenspeed_observer_join(point, events, ranks, width, windows, requests_out, batches_out=None,
-                             credits=None, replay=0, forced=None):
+                             credits=None, replay=0, forced=None, device=None):
     """Join a complete, single-host attention-DP launch. Keep only live requests and in-flight rows in memory."""
     import contextlib, json, sqlite3, tempfile
     from pathlib import Path
@@ -14141,8 +14158,10 @@ def tokenspeed_observer_join(point, events, ranks, width, windows, requests_out,
                 directory = stack.enter_context(tempfile.TemporaryDirectory(dir=path.parent))
                 outputs.append(stack.enter_context((Path(directory) / "joined").open("x")))
         for dp in range(ranks):
+            if device:
+                device.t_rank(dp, streams[dp, "control"][0], db, summary["rounds"])
             _ts_control(db, dp, *streams[dp, "control"], windows, width, replay, summary,
-                        outputs[1] if batches_out else None)
+                        outputs[1] if batches_out else None, device)
         for record, attempt in db.execute("select record,attempt from client where used=0"):
             if record:
                 summary["unmatched_exports"][_export_group(json.loads(record), windows[1][2])] += 1
@@ -15109,6 +15128,22 @@ def _check_prior(req, prior):
             raise ValueError("prior work differs: " + key)
 
 
+def _native_match(db, rt, engine, req):
+    import json
+    candidates = _observer_candidates(req) if engine == "vllm" else {req["rid"], _ts_wire(req["rid"])}
+    hits = [row for x in candidates if (row := db.execute(
+        "select id,record,attempt from client where id=?", (x,)).fetchone())]
+    attempt = client = clocks = None
+    if hits:
+        x, record, data = hits[0]
+        if len(hits) != 1 or not db.execute("update client set used=1 where id=? and used=0", (x,)).rowcount:
+            raise ValueError("ambiguous or reused HTTP origin")
+        attempt = json.loads(data)
+        client = json.loads(record) if record else None
+        clocks = rt.credit_clocks(db, attempt)
+    return attempt, client, clocks
+
+
 def link_requests(point, engine, ranks, width, windows, credits, requests, output, prior=None):
     """Join native HTTP credits to keyed observer rows from this point and summarize their observed intervals."""
     import contextlib, json, sqlite3, tempfile
@@ -15152,17 +15187,7 @@ def link_requests(point, engine, ranks, width, windows, credits, requests, outpu
                 if not 0 <= dp < ranks:
                     raise ValueError("wrong rank")
                 db.execute("insert into seen values(?,?,?)", (dp, key, req["rid"]))
-                candidates = _observer_candidates(req) if engine == "vllm" else {req["rid"], _ts_wire(req["rid"])}
-                hits = [row for x in candidates if (row := db.execute(
-                    "select id,record,attempt from client where id=?", (x,)).fetchone())]
-                attempt = client = clocks = None
-                if hits:
-                    x, record, data = hits[0]
-                    if len(hits) != 1 or not db.execute("update client set used=1 where id=? and used=0", (x,)).rowcount:
-                        raise ValueError("ambiguous or reused HTTP origin")
-                    attempt = json.loads(data)
-                    client = json.loads(record) if record else None
-                    clocks = rt.credit_clocks(db, attempt)
+                attempt, client, clocks = _native_match(db, rt, engine, req)
                 work, times, reason = _link_work(req, engine, width)
                 group = _link_delivery(req, work, times, attempt, client, clocks, windows)
                 labels = [group]
@@ -15222,6 +15247,10 @@ def request_work_main(argv):
     ap.add_argument("--endpoint")
     ap.add_argument("--events-dir", type=Path, help="join closed TOKENSPEED_REQUEST_EVENTS_DIR or STEP_RECORD_EVENTS_DIR streams")
     ap.add_argument("--credit-db", type=Path, help="request_times.py lifecycle SQLite file")
+    ap.add_argument("--device-db", type=Path, help="index paired admission and stream events into a new SQLite file")
+    ap.add_argument("--served-revision", help="full served toolkit (vLLM) or engine (TokenSpeed) commit")
+    ap.add_argument("--qualified-device-tail", action="store_true",
+                    help="retain declared pending timers, pending markers and native worker shutdown prefixes")
     ap.add_argument("--link-requests", type=Path, help="join keyed observer JSONL to native credits")
     ap.add_argument("--prior-requests", type=Path, help="check previous TokenSpeed observer output row by row")
     ap.add_argument("--requests-out", type=Path, help="with --events-dir: new JSONL per admission or add key")
@@ -15240,7 +15269,14 @@ def request_work_main(argv):
         ap.error("--prior-requests requires TokenSpeed --link-requests")
     if a.link_requests and (not a.credit_db or not a.requests_out or a.events_dir or a.membership or a.batches_out):
         ap.error("--link-requests needs --credit-db and --requests-out alone")
-    if a.credit_db and not a.link_requests and (not a.events_dir or a.engine != "tokenspeed"):
+    if a.device_db:
+        if (not a.events_dir or not a.credit_db or not a.requests_out or a.batches_out or a.qualified_prefix
+                or a.link_requests or a.membership or a.ranks != 8 or a.verify_rows != 6
+                or not re.fullmatch("[0-9a-f]{40}", a.served_revision or "")):
+            ap.error("--device-db needs --events-dir, --credit-db, --requests-out, --served-revision, DP8 and width 6 alone")
+    elif a.served_revision or a.qualified_device_tail:
+        ap.error("device options require --device-db")
+    elif a.credit_db and not a.link_requests and (not a.events_dir or a.engine != "tokenspeed"):
         ap.error("--credit-db requires TokenSpeed --events-dir")
     if a.membership and (a.events_dir or a.requests_out or a.batches_out):
         ap.error("--membership cannot be combined with observer input or output")
@@ -15273,7 +15309,12 @@ def request_work_main(argv):
             ap.error("invalid warmup and profiling boundaries")
         try:
             args = (a.point, a.events_dir, a.ranks, a.verify_rows, windows, a.requests_out, a.batches_out)
-            if a.link_requests:
+            if a.device_db:
+                import _request_device
+                if (bounds or _profile_bounds(a.point)) != (lo, a.sent_end_ns, hi):
+                    raise ValueError("profile clocks disagree")
+                joined = _request_device.join(sys.modules[__name__], a, windows)
+            elif a.link_requests:
                 if (bounds or _profile_bounds(a.point)) != (lo, a.sent_end_ns, hi):
                     raise ValueError("profile clocks disagree")
                 joined = link_requests(a.point, a.engine, a.ranks, a.verify_rows, windows, a.credit_db,

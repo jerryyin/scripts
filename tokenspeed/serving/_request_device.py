@@ -1,0 +1,1199 @@
+"""Private streaming join for batch_log request-work. Indices are local to one launch."""
+
+import itertools
+import json
+import math
+import os
+import sqlite3
+import tempfile
+from collections import Counter
+from contextlib import closing, ExitStack
+from pathlib import Path
+
+
+def require(ok, message):
+    if not ok:
+        raise ValueError(message)
+
+
+def packed(value):
+    return json.dumps(value, separators=(",", ":"), allow_nan=False)
+
+
+def ordered(*times):
+    return all(type(x) is int and x > 0 for x in times) and all(x <= y for x, y in zip(times, times[1:]))
+
+
+def anchor(a):
+    lo, wall, raw, hi = a
+    require(ordered(lo, hi) and ordered(wall) and ordered(raw), "invalid clock bracket")
+    return wall - hi, wall - lo
+
+
+def selection(phase, agreement, decode, query):
+    tokens, sizes, extends = agreement
+    if phase == "startup":
+        return "startup"
+    if any(extends):
+        return "mixed_full" if sum(sizes) > sum(extends) and 32768 in tokens else "other_prompt"
+    if not decode:
+        return "eager_decode"
+    capacity = decode[1]
+    require(max(sizes) <= capacity, "undersized peer graph")
+    if query != 6 * capacity or tokens != [6 * n for n in sizes]:
+        return "other_width"
+    return f"decode_{capacity}" if capacity in (96, 120) else "other_decode"
+
+
+def acceptance(a, dispatch, lengths):
+    n, p = len(lengths), len(dispatch["prompt"])
+    before, after, ended = a["pre_stop"], a["post_stop"], a["ended"]
+    outputs = a["prefill_outputs"]
+    require(
+        a["extends"] == p
+        and 0 <= outputs <= p
+        and a["decode_width"] == 6
+        and len(before) == len(ended) == n
+        and after == lengths,
+        "post-stop lengths or layout",
+    )
+    for j, (x, y, stop) in enumerate(zip(before, after, ended)):
+        prompt = j < p
+        require(
+            all(type(v) is int for v in (x, y, stop))
+            and stop in (0, 1)
+            and (x == y == int(j < outputs) if prompt else 1 <= x <= 6 and 0 <= y <= x and (x == y or stop)),
+            "invalid pre-stop width or stop word",
+        )
+
+
+def inputs(s, rows, prompts):
+    x = s["inputs"]
+    n = len(rows)
+    require(sorted(x["order"]) == list(range(n)), "runner permutation")
+    actual = [rows[j] for j in x["order"]]
+    widths = [r[2] for r in actual]
+    drafts = [r[4] for r in actual]
+    sizes = [prompts[r[0]] for r in actual]
+    batch = s["batch"]
+    require(
+        batch[:2] == [n, sum(widths)]
+        and batch[2] >= n
+        and batch[3] >= sum(widths)
+        and batch[4] == sum(drafts)
+        and x["scheduled"] == widths
+        and (x["drafts"] if x["drafts"] is not None else [0] * n) == drafts
+        and x["lengths"] == sizes
+        and len(set(x["slots"])) == len(x["slots"]) == n
+        and min(x["slots"]) >= 0
+        and len(x["computed"]) == len(x["prefill"]) == n
+        and min(x["computed"]) >= 0
+        and all(0 <= k <= p for k, p in zip(x["prefill"], sizes))
+        and x["offsets"] == list(itertools.accumulate(widths, initial=0)) + [sum(widths)] * (batch[2] - n)
+        and x["logits"] == list(itertools.accumulate((d + 1 for d in drafts), initial=0)),
+        "runner slots, lengths, offsets, drafts or padding",
+    )
+    prefill = [k < p for k, p in zip(x["prefill"], sizes)]
+    single = [flag and w - d == 1 and k > 0 for flag, w, d, k in zip(prefill, widths, drafts, x["prefill"])]
+    require(
+        batch[5] == any(prefill)
+        and batch[6] == (single == prefill)
+        and (x["as_decode"] == single or (x["as_decode"] is None and not any(single))),
+        "prefill-as-decode flags",
+    )
+    return actual
+
+
+_SCHEMA = """
+pragma journal_mode=off;
+pragma temp_store=file;
+pragma cache_size=-32768;
+create table meta(name text primary key, value text);
+create table source(dp,role,seq,event,byte,mono,wall,primary key(dp,role,seq)) without rowid;
+create table graph(dp,g,seq,kind,descriptor,signature,primary key(dp,g)) without rowid;
+create table launch(dp,dispatch,i,phase,window,submit,result,lo_ns,hi_ns,pending,timer_pending,
+                    live,tokens,chunks,capacity,padded,selection,graphs,host,rows,
+                    primary key(dp,dispatch),unique(dp,i)) without rowid;
+create table admission(dp,k,rid,phase_index,credit,kind,queue,first_i,first_row,opportunities,
+                       upper_ns,primary key(dp,k),unique(phase_index,credit)) without rowid;
+create table groups(i integer primary key,window,kind,shape,complete,first_ns,last_ns,dispatch_wall_ns);
+create view neighbors as
+    select g.*,p.i previous,n.i following,
+           coalesce(p.complete and g.complete and n.complete and p.window=g.window and n.window=g.window,0) interior
+    from groups g left join groups p on p.i=g.i-1 left join groups n on n.i=g.i+1;
+create view members as
+    select l.dp,l.i,j.key position,j.value ->> 0 k,j.value ->> 1 inputs,j.value ->> 2 category,
+           j.value ->> 3 pre_stop,j.value ->> 4 post_stop,j.value ->> 5 retained,
+           j.value ->> 6 ended,j.value ->> 7 flags,j.value ->> 8 schedule_position
+    from launch l,json_each(l.rows) j;
+create index by_index on launch(i,dp);
+create temp table client(id text primary key,record,attempt,used default 0);
+create temp table peer(i integer primary key,votes);
+create temp table queue(dp,k,entry,release,primary key(dp,k)) without rowid;
+create temp table widths(i integer primary key,data);
+create temp table calls(rpc integer primary key,method,entry,produced,returned,response,reply,got,output,sent);
+create table rpc(dp,rpc,method,entry,produced,returned,response,reply,got,output,sent,primary key(dp,rpc)) without rowid;
+create temp table dispatch(d integer primary key,data,timer);
+create temp table core(event,k,data,primary key(event,k)) without rowid;
+"""
+
+
+class Reader:
+    def __init__(self, owner, db, options, windows):
+        self.owner, self.db, self.a, self.windows = owner, db, options, windows
+        db.executescript(_SCHEMA)
+        self.ts = options.engine == "tokenspeed"
+        self.counts = Counter()
+        self.summary = dict(
+            engine=options.engine,
+            revision=options.served_revision,
+            windows_ns=windows,
+            counts=self.counts,
+            streams={},
+            qualified={},
+            shapes=Counter(),
+            rows=Counter(),
+        )
+        self.low = self.high = None
+        self.files = set()
+
+    def qualify(self, why, n=1):
+        if n:
+            require(self.a.qualified_device_tail, f"{why}: {n}, need explicit --qualified-device-tail")
+            lost = self.summary["qualified"]
+            lost[why] = lost.get(why, 0) + n
+
+    def window(self, wall):
+        if wall < self.windows[0][1]:
+            return "pre_warmup"
+        if wall >= self.windows[-1][2]:
+            return "drain"
+        name = self.owner._observer_window(self.windows, wall)
+        return "between" if name == "outside" else name
+
+    def check_anchor(self, a):
+        low, high = anchor(a)
+        self.low = low if self.low is None else max(low, self.low)
+        self.high = high if self.high is None else min(high, self.high)
+        # Same tolerance as the native credit reader, after accounting for sample uncertainty.
+        require(self.low - self.high <= 1_000_000, "wall clock step or different host")
+        return high - low
+
+    def stream(self, role, pid):
+        dp = self.dp
+        path = self.a.events_dir / "device" / f"{role}-{dp}-{pid}.jsonl"
+        require(pid > 0 and pid not in self.files, "reused process identity")
+        self.files.add(pid)
+        stats = self.summary["streams"][f"{dp}/{role}"] = Counter(pid=pid)
+        last = raw = losses = byte = 0
+        closed = False
+        with path.open("rb") as f:
+            for seq, line in enumerate(f, 1):
+                try:
+                    e = json.loads(line)
+                    tag, a = e["event"], e["anchor"]
+                    width = self.check_anchor(a)
+                    require(
+                        all(type(e[k]) is int for k in ("v", "rank", "pid", "seq"))
+                        and not closed
+                        and line.endswith(b"\n")
+                        and (seq == 1) == (tag == "open")
+                        and (e["v"], e["pid"], e["rank"], e["seq"]) == (1, pid, dp, seq)
+                        and ordered(e["tid"])
+                        and (self.ts or e["role"] == role)
+                        and a[0] >= last
+                        and a[2] >= raw,
+                        "identity, sequence, clock or termination",
+                    )
+                    last, raw = a[3], a[2]
+                    stats["max_bracket_ns"] = max(stats["max_bracket_ns"], width)
+                    if losses:
+                        require(tag in ("result", "close"), "work after close poll")
+                    stats[tag] += 1
+                    if tag == "result" and e["error"] == "pending_at_close":
+                        self.qualify("pending_markers")
+                        losses += 1
+                    else:
+                        require(e.get("error") is None, f"observer error {e.get('error')}")
+                    require(type(e["dropped"]) is int and e["dropped"] == losses, "unexplained drops")
+                    self.db.execute("insert into source values(?,?,?,?,?,?,?)", (dp, role, seq, tag, byte, a[0], a[1]))
+                    byte += len(line)
+                    if tag == "open":
+                        require(
+                            (e["engine"], e["revision"], e["peers"]) == (self.a.engine, self.a.served_revision, 8),
+                            "wrong engine, revision or peers",
+                        )
+                        if self.ts:
+                            require(
+                                e["capacity"] is True and e["role"] == "null" and e["dp_rank"] == dp,
+                                "capacity mode or aggregate rank",
+                            )
+                    elif tag == "capture":
+                        require(
+                            role != "core"
+                            and ordered(e["graph"])
+                            and isinstance(e["operations"], list)
+                            and all(
+                                op["name"] and not op.get("error") and "stream" in op and "duration_ms" not in op
+                                for op in e["operations"]
+                            ),
+                            "invalid capture",
+                        )
+                        self.db.execute(
+                            "insert into graph values(?,?,?,?,?,null)",
+                            (dp, e["graph"], seq, e.get("kind"), packed(e.get("desc"))),
+                        )
+                    else:
+                        closed = tag == "close"
+                        yield e
+                except (ValueError, KeyError, TypeError, IndexError, sqlite3.Error) as exc:
+                    raise ValueError(f"{path.name}:{seq}: {exc}") from exc
+        require(closed, f"{path.name}: missing close")
+
+    def completion(self, s, r):
+        before, after = s["before"], s["after"]
+        self.check_anchor(before)
+        self.check_anchor(after)
+        require(ordered(before[3], after[0], after[3], s["anchor"][0], r["anchor"][0]), "submission clocks")
+        pending, seen = r["last_pending_ns"], r["observed_ns"]
+        failed = r["error"] == "pending_at_close"
+        require(r["ranges"] and len(r["ranges"]) <= 1024, "no markers or range overflow")
+        streams, graphs = {}, []
+        lower = 0
+        for row in r["ranges"]:
+            x, y = row["record_start_ns"], row["record_end_ns"]
+            require(
+                row["name"]
+                and not row.get("error")
+                and len(x) == len(y) == 2
+                and ordered(before[3], *x, row["begin_ns"], row["return_ns"], *y, after[0]),
+                "invalid marker interval",
+            )
+            lower = max(lower, y[0])
+            if "graph" in row:
+                g = row["graph"]
+                rec = self.db.execute(
+                    "select seq,kind,descriptor,signature from graph where dp=? and g=?", (self.dp, g)
+                ).fetchone()
+                require(
+                    rec
+                    and rec[0] < s["seq"]
+                    and (
+                        self.ts
+                        or (row["name"] == "full" and row["desc"] == json.loads(rec[2]))
+                        or (row["name"] == "replay" and rec[1] == "breakable")
+                    ),
+                    "missing or wrong graph generation",
+                )
+                if self.ts:
+                    signature = packed([row.get(k) for k in ("name", "capacity", "query_rows", "variant")])
+                    if rec[3] is None:
+                        self.db.execute("update graph set signature=? where dp=? and g=?", (signature, self.dp, g))
+                    else:
+                        require(rec[3] == signature, "graph generation changed shape")
+                graphs.append(g)
+            elif row["name"] in ("full", "replay", "decode"):
+                raise ValueError("missing graph reference")
+            if failed:
+                require("duration_ms" not in row and "offset_ms" not in row, "pending elapsed range")
+                continue
+            t, dur, stream = row["offset_ms"], row["duration_ms"], row["stream"]
+            require(
+                math.isfinite(t)
+                and math.isfinite(dur)
+                and dur >= 0
+                and (t >= streams[stream] if stream in streams else t == 0),
+                "invalid stream elapsed time",
+            )
+            streams[stream] = t
+        if pending is not None:
+            require(ordered(s["anchor"][3], pending, r["anchor"][0]), "invalid pending poll")
+            lower = max(lower, pending)
+        require(
+            (failed and pending is not None and seen is None)
+            or (not failed and ordered(max(s["anchor"][3], lower), seen, r["anchor"][0])),
+            "completion bracket",
+        )
+        self.counts["submissions"] += 1
+        self.counts["completed"] += int(not failed)
+        self.counts["ranges"] += len(r["ranges"]) if not failed else 0
+        return lower, seen, graphs
+
+    def launch(self, s, r, key, i, phase, live, tokens, chunks, cap, padded, label, host, unread=False):
+        lo, hi, graphs = self.completion(s, r)
+        host["last_pending"] = r["last_pending_ns"]
+        window = "startup" if phase == "startup" else self.window(s["before"][1])
+        if phase != "startup" and self.window(s["after"][1]) != window:
+            window = "crossing"
+        self.db.execute(
+            "insert into launch values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                self.dp,
+                key,
+                i,
+                phase,
+                window,
+                s["seq"],
+                r["seq"],
+                lo,
+                hi,
+                int(hi is None),
+                int(unread),
+                live,
+                tokens,
+                chunks,
+                cap,
+                padded,
+                label,
+                packed(graphs),
+                packed(host),
+                None,
+            ),
+        )
+
+    def queue(self, key, fields):
+        self.db.execute("insert into admission(dp,k,queue) values(?,?,?)", (self.dp, key, packed(fields)))
+
+    def prompt(self, key, i, j, opportunities, upper):
+        require(min(opportunities, upper) >= 0, "prompt precedes registration")
+        self.db.execute(
+            """update admission set first_i=?,first_row=?,opportunities=?,upper_ns=?
+                           where dp=? and k=? and first_i is null""",
+            (i, j, opportunities, upper, self.dp, key),
+        )
+
+    def t_rank(self, dp, pid, primary, rounds):
+        self.dp = dp
+        pending, active, counts = {}, set(), Counter()
+        self.db.execute("delete from widths")
+        self.first = {}
+        self.agreement = None
+        thread = None
+        i = 0
+        for e in self.stream("device", pid):
+            tag = e["event"]
+            if tag != "close":
+                thread = thread or e["tid"]
+                require(thread == e["tid"], "changed forward thread")
+            if tag in ("forward_admit", "forward_release"):
+                ids = e["admissions"]
+                require(
+                    e["after_index"] == i
+                    and e["phase"] in ("startup", "serve")
+                    and len(set(ids)) == len(ids)
+                    and all(ordered(x) for x in ids),
+                    "forward queue keys",
+                )
+                for pos, k in enumerate(ids):
+                    record = packed([i, e["seq"], pos, e["anchor"][0], e["phase"]])
+                    if tag == "forward_admit":
+                        self.db.execute("insert into queue values(?,?,?,null)", (dp, k, record))
+                        active.add(k)
+                    else:
+                        require(k in active, "release without forward admission")
+                        active.remove(k)
+                        self.db.execute("update queue set release=? where dp=? and k=?", (record, dp, k))
+            elif tag == "submit":
+                i += 1
+                ids = e["admissions"]
+                require(
+                    e["index"] == i
+                    and len(pending) < 8
+                    and len(set(ids)) == len(ids) == e["live"]
+                    and all(ordered(x) and x in active for x in ids),
+                    "launch order or inactive admission",
+                )
+                f, vectors, phase = primary.execute(
+                    """select l.data,r.vectors,r.phase from launch l join rounds r using(i)
+                                                       where l.dp=? and l.i=?""",
+                    (dp, i),
+                ).fetchone()
+                f, vectors = json.loads(f), json.loads(vectors)
+                entry = e["execute_ns"]
+                require(
+                    e["phase"] == phase == f["phase"]
+                    and e["agreement"] == vectors
+                    and len(ids) == f["rows"]
+                    and (not ids or ids[0] == f["first_id"])
+                    and (entry is None and not ids or ordered(entry, f["mono_ns"]))
+                    and ordered(f["mono_ns"], e["before"][0], e["before"][3], f["submitted_ns"], e["after"][0]),
+                    "phase, agreement, execution or forward clock",
+                )
+                label = selection(phase, vectors, f["decode"], e["query_rows"])
+                require(label == e["selection"], "selection differs from agreement")
+                counts[label] += 1
+                pending[i] = e, f
+            elif tag == "result":
+                j = e["index"]
+                s, f = pending.pop(j)
+                ids = s["admissions"]
+                tokens, _, extends = s["agreement"]
+                ranges = e["ranges"]
+                decode = [x for x in ranges if x["name"] == "decode"]
+                require(
+                    len(decode) == int(f["decode"] is not None)
+                    and (
+                        (not decode and s["query_rows"] is None)
+                        or (
+                            decode
+                            and [decode[0]["variant"], decode[0]["capacity"]] == f["decode"]
+                            and decode[0]["query_rows"] == s["query_rows"]
+                            and decode[0]["live"] == len(ids)
+                        )
+                    ),
+                    "decode replay or capacity",
+                )
+                prefill = [x for x in ranges if x["name"] in ("encoder", "decoder", "prefill")]
+                for x in prefill:
+                    require(
+                        ("graph" in x) == (x["capacity"] is not None)
+                        and (x["capacity"] is None or x["capacity"] >= x["live_rows"]),
+                        "prefill graph",
+                    )
+                if f["prefill"] or prefill:
+                    caps = [x["capacity"] for x in prefill]
+                    names = [x["name"] for x in prefill]
+                    require(
+                        (names == ["encoder", "decoder"] and caps == f["prefill"])
+                        or (names == ["prefill"] and caps + [None] == f["prefill"]),
+                        "prefill replay capacities",
+                    )
+                require(
+                    ("acceptance" in e) == (bool(ids) and e["error"] is None)
+                    and sum(x["name"] == "output_d2h" for x in ranges) == int(bool(ids)),
+                    "output staging",
+                )
+                host = dict(execute=s["execute_ns"], forward=f, before=s["before"], after=s["after"])
+                self.launch(
+                    s,
+                    e,
+                    j,
+                    j,
+                    s["phase"],
+                    len(ids),
+                    tokens[dp],
+                    extends[dp],
+                    f["decode"][1] if decode else None,
+                    s["query_rows"],
+                    s["selection"],
+                    host,
+                )
+                self.db.execute(
+                    "insert into widths values(?,?)",
+                    (j, packed([ids, e.get("acceptance"), s["execute_ns"] or f["mono_ns"]])),
+                )
+            elif tag == "close":
+                require(
+                    not pending and not active and e["dispatched"] == i == rounds and e["counts"] == counts,
+                    "forward releases, missing result or dispatch histogram",
+                )
+            else:
+                raise ValueError(f"unknown device event {tag}")
+
+    def t_event(self, e, active):
+        tag, i = e["event"], e["index"]
+        if tag == "admit":
+            k = e["id"]
+            entry, release = self.db.execute(
+                "select entry,release from queue where dp=? and k=?", (self.dp, k)
+            ).fetchone()
+            entry, release = json.loads(entry), json.loads(release)
+            require(entry[4] == e["phase"] and release[4] == e["phase"], "forward admission phase")
+            self.queue(
+                k,
+                dict(registered=e["mono_ns"], after=i, admit=entry, release=release, pending_abort=e["pending_abort"]),
+            )
+            self.first[k] = (i, e["mono_ns"])
+        elif tag == "agreement":
+            self.agreement = e
+        elif tag == "dispatch":
+            a = self.agreement
+            require(
+                not e["unresolved"] and a["index"] == i and ordered(a["mono_ns"], e["mono_ns"]),
+                "unresolved row or missing agreement",
+            )
+            (data,) = self.db.execute("select data from widths where i=?", (i,)).fetchone()
+            ids, _, entry = json.loads(data)
+            require(ordered(e["mono_ns"], entry), "forward execution before control dispatch")
+            require(ids == [row[0] for row in e["rows"]], "admissions differ from dispatch order")
+            self.db.execute(
+                """update launch set host=json_set(host,'$.agreement',json(?),'$.dispatch',?,
+                               '$.dispatch_wall',?) where dp=? and i=?""",
+                (packed([a["begin_ns"], a["returned_ns"]]), e["mono_ns"], e["wall_ns"], self.dp, i),
+            )
+            for j, k in enumerate(ids):
+                if k in self.first:
+                    require(j < len(e["prompt"]) and active[k]["phase"] == e["phase"], "first use is not prompt")
+                    after, registered = self.first.pop(k)
+                    self.prompt(k, i, j, i - after - 1, a["begin_ns"] - registered)
+        elif tag == "finish":
+            self.first.pop(e["id"], None)
+        elif tag == "close":
+            require(
+                not self.first
+                and not self.db.execute(
+                    """select 1 from queue q left join admission a using(dp,k)
+                    where q.dp=? and a.k is null limit 1""",
+                    (self.dp,),
+                ).fetchone(),
+                "unmatched forward admission",
+            )
+
+    def t_verify(self, dispatch, verify):
+        (data,) = self.db.execute("select data from widths where i=?", (dispatch["index"],)).fetchone()
+        _, self.widths, _ = json.loads(data)
+        if self.widths is not None:
+            acceptance(self.widths, dispatch, verify["lengths"])
+        self.dispatch = dispatch
+        self.verify = verify
+        self.rows = []
+
+    def t_row(self, req, j, raw, flags, category, delta):
+        pre = end = None
+        stats = self.summary["rows"]
+        stats[category] += 1
+        if self.widths is not None:
+            pre, end = self.widths["pre_stop"][j], self.widths["ended"][j]
+            stats[category + "_pre"] += pre
+            stats[category + "_observed"] += 1
+            stats[category + "_device_cut"] += pre - raw
+            totals = req["totals"]
+            totals[category + "_pre_stop"] += pre
+            totals[category + "_device_cut"] += pre - raw
+            totals[category + "_observed"] += 1
+        else:
+            req["totals"]["unknown_pre_stop"] += 1
+            stats["unknown_pre_stop"] += 1
+        stats[category + "_returned"] += raw
+        stats[category + "_committed"] += delta
+        self.rows.append([req["id"], self.dispatch["input"][j], category, pre, raw, delta, end, flags, j])
+
+    def t_commit(self, e):
+        v = self.verify
+        self.db.execute(
+            """update launch set rows=?,host=json_set(host,'$.verify',json(?),'$.commit',?)
+                           where dp=? and i=?""",
+            (packed(self.rows), packed([v["begin_ns"], v["returned_ns"]]), e["mono_ns"], self.dp, e["index"]),
+        )
+
+    def v_rank(self, dp, streams, stats, clock):
+        self.dp = dp
+        db = self.db
+        workers = streams[dp, "worker"]
+        core = streams[dp, "core"]
+        self.qualify("unread_primary_timers", len(stats["pending"]))
+        for table in ("dispatch", "calls", "core"):
+            db.execute(f"delete from {table}")
+        for e in self.owner._observer_events(workers, dp, "worker", Counter()):
+            tag = e["phase"]
+            if tag == "dispatch":
+                db.execute("insert into dispatch values(?,?,null)", (e["seq"], packed(e)))
+            elif tag == "timer":
+                require(
+                    db.execute("update dispatch set timer=? where d=? and timer is null", (packed(e), e["b"])).rowcount,
+                    "unmatched primary timer",
+                )
+            elif tag == "output":
+                self.stage("output", e["rpc"], e)
+            elif tag == "device":
+                self.stage("timer", e["i"], [e["start_ns"], e["end_ns"]])
+        self.worker(e, stats, clock)
+        self.core(core)
+        require(not db.execute("select 1 from core limit 1").fetchone(), "unmatched primary or sidecar key")
+        require(
+            not db.execute("""select 1 from calls where produced is null or response is null or returned is null
+                or reply is null or (method!='other' and sent is null) or (method='sample_tokens')!=(got is not null)
+                limit 1""").fetchone(),
+            "unmatched RPC, output, response or reply",
+        )
+        db.execute("insert into rpc select ?,* from calls", (dp,))
+
+    def stage(self, event, k, data):
+        self.db.execute("insert into core values(?,?,?)", (event, k, packed(data)))
+
+    def take(self, event, k):
+        row = self.db.execute("delete from core where event=? and k=? returning data", (event, k)).fetchone()
+        require(row, f"rank {self.dp}: missing {event} for {k}")
+        return json.loads(row[0])
+
+    def v_close(self, e, primary, counts, role):
+        reason = "drained" if role == "core" else "shutdown"
+        require(
+            e["reason"] == reason
+            and e["primary_seq"] == primary["seq"] - 1
+            and not e["primary_dropped"]
+            and e["unread"] == primary["pending"]
+            and not e["pending_outputs"]
+            and e["interrupted"] is None
+            and e["submitted"] == e["results"] == sum(counts.values())
+            and e["counts"] == counts
+            and e["anchor"][3] <= primary["mono_ns"],
+            f"invalid {role} closure",
+        )
+
+    def worker(self, primary, stats, clock):
+        db = self.db
+        pending, counts = {}, Counter()
+        last_rpc = last_dispatch = -1
+        nclock = 0
+        for e in self.stream("worker", primary["pid"]):
+            tag, rpc, now = e["event"], e.get("rpc"), e["anchor"][0]
+            if tag == "rpc":
+                require(
+                    type(rpc) is int
+                    and rpc > last_rpc
+                    and e["reply_rank"] in (0, None)
+                    and e["method"] in ("execute_model", "sample_tokens", "execute_dummy_batch", "other"),
+                    "worker RPC identity or order",
+                )
+                db.execute("insert into calls(rpc,method,entry) values(?,?,?)", (rpc, e["method"], now))
+                last_rpc = rpc
+            elif tag in ("produced", "rpc_return", "response", "reply", "get"):
+                column = {"rpc_return": "returned", "get": "got"}.get(tag, tag)
+                parent = dict(
+                    produced="entry", returned="produced", response="produced", reply="response", got="produced"
+                )
+                require(
+                    (tag != "response" or e["status"] == "SUCCESS")
+                    and (tag != "reply" or e["input_exception"] is False)
+                    and (tag != "produced" or e["failed"] is False)
+                    and ordered(e.get("start_ns", now), now),
+                    "RPC failure or bad reply clock",
+                )
+                require(
+                    db.execute(
+                        f"""update calls set {column}=? where rpc=? and {column} is null
+                                       and {parent[column]}<=?""",
+                        (now, rpc, now),
+                    ).rowcount,
+                    "RPC order",
+                )
+                if tag == "get":
+                    output = self.take("output", rpc)
+                    require(ordered(now, output["start_ns"], output["end_ns"], output["mono_ns"]), "output wait")
+                    db.execute("update calls set output=? where rpc=?", (packed(output), rpc))
+            elif tag == "internal_dummy":
+                require(ordered(e["start_ns"], now) and e["requested"] >= 0, "internal dummy")
+                self.counts["internal_dummy"] += 1
+            elif tag == "clock":
+                x, y = e["before"], e["after"]
+                self.check_anchor(x)
+                self.check_anchor(y)
+                require(
+                    ordered(x[3], y[0], y[3], now)
+                    and clock["pid"] == primary["pid"]
+                    and abs(clock["wall"] - (x[1] + y[1]) / 2e9) <= 1e-6
+                    and abs(clock["sync_us"] * 1000 - (y[3] - x[0])) <= 500,
+                    "timer anchor mismatch",
+                )
+                nclock += 1
+                stats["origin_bracket_ns"] = [x[0], y[3]]
+            elif tag == "submit":
+                d = e["dispatch"]
+                require(d > last_dispatch and len(pending) < 8, "dispatch order or overflow")
+                pair = db.execute("delete from dispatch where d=? returning data,timer", (d,)).fetchone()
+                require(pair, "missing primary dispatch")
+                dispatch, timer = json.loads(pair[0]), json.loads(pair[1]) if pair[1] else None
+                require(
+                    (dispatch["rpc"], dispatch["dummy"]) == (rpc, e["dummy"])
+                    and e["empty"] == (not e["dummy"] and not dispatch["tokens"])
+                    and (timer is None) == e["empty"]
+                    and ordered(dispatch["mono_ns"], e["before"][0]),
+                    "dispatch identity",
+                )
+                require(
+                    db.execute(
+                        "select 1 from calls where rpc=? and method=? and entry<=?",
+                        (rpc, e["method"], dispatch["mono_ns"]),
+                    ).fetchone(),
+                    "wrong execute RPC",
+                )
+                if timer:
+                    require(
+                        (timer["i"], timer.get("sample_rpc")) == (e["i"], e.get("sample_rpc"))
+                        and ordered(e["before"][3], e["timer_ns"], timer["mono_ns"], e["after"][0]),
+                        "timer or sample identity",
+                    )
+                else:
+                    require(e["i"] is None and "sample_rpc" not in e, "empty dispatch timer")
+                if not e["dummy"] and not e["empty"]:
+                    x, y = e["execute_return"], e["sample_entry"]
+                    self.check_anchor(x)
+                    self.check_anchor(y)
+                    require(
+                        ordered(e["before"][3], x[0], x[3], y[0], y[3], e["timer_ns"]) and e["sample_rpc"] == last_rpc,
+                        "sample order",
+                    )
+                if e["method"] == "other":
+                    require(e["i"] is None and not e["dummy"], "indexed startup")
+                else:
+                    require(
+                        e["method"] == ("execute_dummy_batch" if e["dummy"] else "execute_model")
+                        and (e["i"] is None) == e["empty"],
+                        "service dispatch method",
+                    )
+                    self.stage("submit", rpc, e)
+                counts[e["method"]] += 1
+                pending[d] = e, timer, dispatch, last_dispatch
+                last_dispatch = d
+            elif tag == "result":
+                s, timer, dispatch, previous = pending.pop(e["dispatch"])
+                require(all(e.get(k) == s.get(k) for k in ("rpc", "sample_rpc", "i")), "wrong result key")
+                self.v_result(s, e, timer, dispatch, previous, stats)
+            elif tag == "close":
+                require(
+                    nclock == 1 and not pending and not db.execute("select 1 from dispatch limit 1").fetchone(),
+                    "missing timer clock, submission or result",
+                )
+                self.v_close(e, primary, counts, "worker")
+            else:
+                raise ValueError(f"unknown worker event {tag}")
+
+    def v_result(self, s, r, timer, dispatch, previous, stats):
+        i, dp = s["i"], self.dp
+        ranges = r["ranges"]
+        outer = ranges[0]
+        require(outer["name"] == "iteration", "missing iteration range")
+        if "gap_ms" in outer or "previous_dispatch" in outer:
+            require(
+                previous > 0
+                and outer["previous_dispatch"] == previous
+                and math.isfinite(outer["gap_ms"])
+                and outer["gap_ms"] >= 0,
+                "wrong predecessor",
+            )
+        cap = padded = None
+        startup = s["method"] == "other"
+        phase = "startup" if startup else "empty" if s["empty"] else "dummy" if s["dummy"] else "serve"
+        unread = i in stats["pending"]
+        host = {
+            k: s[k]
+            for k in ("before", "execute_return", "sample_entry", "after", "rpc", "sample_rpc", "timer_ns")
+            if k in s
+        }
+        label = phase
+        if i is not None:
+            if not unread:
+                host["timer_wall"] = self.take("timer", i)
+            votes = s["votes"]
+            descriptors = s["descriptors"]
+            require(votes and all(len(v) == 7 and all(len(col) == 8 for col in v) for v in votes), "missing peer votes")
+            model, n, tokens, desc, sync = descriptors[0]
+            mode, cap, padded = desc[:3]
+            require(
+                model == "target"
+                and mode in ("FULL", "PIECEWISE", "NONE")
+                and [mode, n, tokens, cap, padded] == timer["graph"]
+                and [tokens, n] == [votes[0][j][dp] for j in (0, 5)]
+                and (s["dummy"] or [n, tokens] == [dispatch["requests"], dispatch["tokens"]])
+                and sync[1] == max(votes[0][5])
+                and sync[0] == (votes[0][0] if sync[3] else [padded] * 8),
+                "descriptor, primary graph or local vote",
+            )
+            label = mode
+            full = [x["desc"] for x in ranges if x["name"] == "full"]
+            for model, requests, total, selected, agreed in descriptors:
+                require(
+                    model in ("target", "draft")
+                    and requests > 0
+                    and total > 0
+                    and len(selected) == 6
+                    and (selected[0] != "FULL" or selected in full),
+                    "missing full replay descriptor",
+                )
+            require(
+                (mode != "FULL" or desc in full)
+                and s["batch"][7] == (mode == "FULL")
+                and (s["dummy"] or s["batch"][2:4] == [cap or n, padded]),
+                "missing full replay or batch shape",
+            )
+            if not s["dummy"]:
+                require(sum(x["name"] == "sample_tokens" for x in ranges) == 1, "missing or repeated sampling")
+            agreement = packed([votes, sync, desc if not sync[3] else None])
+            if dp == 0:
+                self.db.execute("insert into peer values(?,?)", (i, agreement))
+            else:
+                require(
+                    self.db.execute("select 1 from peer where i=? and votes=?", (i, agreement)).fetchone(),
+                    "peer vote disagreement",
+                )
+        self.launch(
+            s, r, s["dispatch"], i, phase, dispatch["requests"], dispatch["tokens"], 0, cap, padded, label, host, unread
+        )
+
+    def core(self, path):
+        pid = int(path.stem.split("-")[-1])
+        for e in self.stream("core", pid):
+            tag = e["event"]
+            if tag in ("enqueue", "dequeue") and "abort" in e:
+                self.counts["abort_" + tag] += len(e["abort"])
+                self.counts["unkeyed_" + tag] += e["abort"].count(None)
+            elif tag in ("arrival", "enqueue", "dequeue", "handle"):
+                self.stage(tag, e["receive"], e)
+            elif tag in ("add", "plan"):
+                self.stage(tag, e["key" if tag == "add" else "b"], e)
+            elif tag == "hold":
+                require(len(e["rows"]) == 8 and all(len(row) == 7 for row in e["rows"]), "hold peers")
+            elif tag == "close":
+                close = e
+            elif tag != "idle":
+                raise ValueError(f"unknown core event {tag}")
+        prompts, first, batches = {}, {}, {}
+        schedules = 0
+        for e in self.owner._observer_events(path, self.dp, "core", Counter()):
+            tag, k = e["phase"], e["seq"]
+            if tag == "receive":
+                self.stage("receive", k, e["mono_ns"])
+            elif tag == "add":
+                self.v_add(e)
+                prompts[k] = e["prompt"]
+                first[k] = schedules, e["mono_ns"]
+            elif tag == "schedule":
+                plan = self.take("plan", k)
+                self.v_plan(plan, e, prompts)
+                for key, _, _, prompt, *_ in e["rows"]:
+                    if key in first:
+                        require(prompt, "first schedule is not prompt")
+                        base, registered = first.pop(key)
+                        self.stage("first", key, [schedules - base, e["mono_ns"] - registered])
+                if e["rows"]:
+                    # Resolve prompt lengths now. An abort can retire a key before its result arrives.
+                    sizes = {row[0]: prompts[row[0]] for row in e["rows"]}
+                    batches[k] = [e, plan["seq"], sizes]
+                schedules += 1
+            elif tag == "send":
+                rpc, method, b = e["rpc"], e["method"], e["b"]
+                require(
+                    ordered(e["start_ns"], e["end_ns"], e["mono_ns"])
+                    and self.db.execute(
+                        """update calls set sent=? where rpc=? and method=? and sent is null
+                                               and entry>=?""",
+                        (packed(e), rpc, method, e["start_ns"]),
+                    ).rowcount,
+                    "send and RPC mismatch",
+                )
+                if method == "sample_tokens":
+                    require(batches[b][-1]["sample_rpc"] == rpc, "sample schedule mismatch")
+                else:
+                    s = self.take("submit", rpc)
+                    if b is not None:
+                        batches[b].append(s)
+                    else:
+                        require(s["dummy"] or s["empty"], "unkeyed execution")
+            elif tag == "result" and e["b"] is not None:
+                schedule, seq, sizes, s = batches.pop(e["b"])
+                actual = inputs(s, schedule["rows"], sizes)
+                outputs = {r[0]: r for r in e["rows"]}
+                require(
+                    e["get_ns"] and ordered(*e["get_ns"], e["update_ns"], e["updated_ns"], e["mono_ns"]),
+                    "missing or invalid output wait",
+                )
+                # The core can enter its wait before conversion and return before the worker logs its reply.
+                output = self.db.execute("select output from calls where rpc=?", (s["sample_rpc"],)).fetchone()
+                conversion = json.loads(output[0]) if output and output[0] else None
+                require(
+                    conversion
+                    and ordered(s["after"][3], conversion["start_ns"], conversion["end_ns"], e["get_ns"][1]),
+                    "missing or late sample conversion",
+                )
+                rows = []
+                for j, row in enumerate(actual):
+                    key, _, n, prompt, drafts, _ = row
+                    _, _, verified, raw, after, emitted, reason, _ = outputs[key]
+                    require(
+                        raw is not None
+                        and after is not None
+                        and (prompt or verified == drafts == n - 1 == 5)
+                        and (emitted is None or emitted == after),
+                        "missing sampled work or verification width",
+                    )
+                    if prompt:
+                        rec = self.db.execute(
+                            "delete from core where event='first' and k=? returning data", (key,)
+                        ).fetchone()
+                        if rec:
+                            self.prompt(key, s["i"], j, *json.loads(rec[0]))
+                    category = "prompt" if prompt else "no_handoff" if emitted is None else "handed"
+                    rows.append([key, n, category, raw, after, emitted, None, None, s["inputs"]["order"][j]])
+                    stats = self.summary["rows"]
+                    stats[category] += 1
+                    stats[category + "_pre"] += raw
+                    stats[category + "_post"] += after
+                    stats[category + "_emitted"] += emitted or 0
+                    if reason:
+                        prompts.pop(key, None)
+                for key, _, _, reason in e["extra"]:
+                    if reason:
+                        prompts.pop(key, None)
+                        first.pop(key, None)
+                self.db.execute(
+                    """update launch set rows=?,chunks=?,host=json_set(host,'$.schedule',?,
+                     '$.plan_seq',?,'$.get',json(?),'$.update',json(?),'$.batch',?) where dp=? and i=?""",
+                    (
+                        packed(rows),
+                        sum(r[3] for r in actual),
+                        schedule["mono_ns"],
+                        seq,
+                        packed(e["get_ns"]),
+                        packed([e["update_ns"], e["updated_ns"]]),
+                        schedule["seq"],
+                        self.dp,
+                        s["i"],
+                    ),
+                )
+            elif tag == "finish":
+                for key, rid in e["rows"]:
+                    prompts.pop(key, None)
+                    first.pop(key, None)
+            elif tag == "close":
+                self.v_close(close, e, Counter(), "core")
+        require(not batches, "unmatched schedules")
+
+    def v_add(self, e):
+        k, rx = e["seq"], e["receive"]
+        start = self.take("receive", rx)
+        arrival, put, get, handle = (self.take(t, rx) for t in ("arrival", "enqueue", "dequeue", "handle"))
+        add = self.take("add", k)
+        require(
+            put["wave"] == get["wave"] == handle["wave"] == arrival["wave"]
+            and ordered(
+                start,
+                arrival["anchor"][0],
+                put["start_ns"],
+                get["anchor"][0],
+                handle["anchor"][0],
+                add["start_ns"],
+                e["mono_ns"],
+                add["anchor"][0],
+            )
+            and ordered(put["start_ns"], put["anchor"][0])
+            and ordered(get["start_ns"], get["anchor"][0]),
+            "queue wave or admission order",
+        )
+        self.queue(
+            k,
+            dict(
+                receive=start,
+                requested=arrival["requested_rank"],
+                wave=arrival["wave"],
+                enqueue=[put["start_ns"], put["anchor"][0]],
+                dequeue=[get["start_ns"], get["anchor"][0]],
+                handle=handle["anchor"][0],
+                register=[add["start_ns"], e["mono_ns"]],
+                depths=add["depths"],
+                limit=add["max_tokens"],
+                status=add["status"],
+            ),
+        )
+
+    def v_plan(self, plan, schedule, prompts):
+        pools = [[row[0] for row in plan["running"]], *plan["waiting"], plan["deferred"]]
+        population = set().union(*pools)
+        require(
+            len(pools) == len(plan["after"]) == 5
+            and [len(p) for p in pools] == plan["depths"]
+            and all(k in prompts for p in pools for k in p)
+            and all(len(p) == len(set(p)) for p in pools)
+            and all(k in population for k, *_ in schedule["rows"])
+            and sum(row[2] for row in schedule["rows"]) <= plan["budget"]
+            and ordered(schedule["start_ns"], schedule["mono_ns"], plan["anchor"][0]),
+            "plan population, budget or schedule order",
+        )
+        for op, key, *fields in plan["choices"]:
+            require(
+                op == "threshold" or (op in ("ready", "prefix", "slots", "clip") and key in population),
+                "unresolved scheduler choice",
+            )
+
+    def native(self, point, path, out):
+        db = self.db
+        summary = self.summary
+        summary["unmatched_exports"] = Counter()
+        self.owner._observer_clients(db, point, self.a.credit_db, self.windows[1][2], summary)
+        require(not self.counts["attempts_without_request"] and not summary["unmatched_exports"], "missing HTTP origin")
+        rt = self.owner._load_request_times_module()
+        prefixes = db.execute("select * from credit.worker_prefixes").fetchall()
+        self.qualify("client_worker_prefixes", len(prefixes))
+        summary["client_prefixes"] = prefixes
+        bounds = [
+            (self.windows[0][1], None, self.windows[0][2]),
+            (self.windows[1][1], self.windows[1][2], self.windows[-1][2]),
+        ]
+        for phase, expected in enumerate(bounds):
+            marks = dict(
+                db.execute(
+                    """select event,data from credit.events where phase_index=? and credit is null
+                                     and event in ('phase_start','sending_stop','phase_end')""",
+                    (phase,),
+                )
+            )
+            actual = [
+                json.loads(marks[k])[f + "_ns"]
+                for k, f in zip(("phase_start", "sending_stop", "phase_end"), ("start", "stop", "end"))
+            ]
+            require(
+                ordered(*actual) and all(y is None or x == y for x, y in zip(actual, expected)),
+                "native phase boundaries differ",
+            )
+            summary[("warmup", "profile")[phase] + "_ns"] = actual
+        with path.open() as f, out.open("x") as dest:
+            for line in f:
+                req = json.loads(line)
+                dp, k = req["dp"], req["id" if self.ts else "key"]
+                attempt, client, clocks = self.owner._native_match(db, rt, self.a.engine, req)
+                phase = credit = None
+                kind = "outside"
+                require(not req.get("incomplete") and req.get("bridge") != "ambiguous", "unresolved primary request")
+                if attempt:
+                    phase, credit = attempt["phase_index"], attempt["credit"]
+                    require(
+                        not attempt["response_id"] or attempt["response_id"] in (req["rid"], req.get("external")),
+                        "response identity mismatch",
+                    )
+                    require(
+                        (not self.ts or req["attempt"] == attempt)
+                        and (not req["client"] or client and all(client[key] == v for key, v in req["client"].items())),
+                        "different native export or attempt",
+                    )
+                    total = req["totals"].get("delivered" if self.ts else "emitted", 0)
+                    require(clocks["usage"] is None or total == clocks["usage"], "usage differs from service handoff")
+                    kind = self.owner._export_group(client, self.windows[1][2]) if client else "unexported"
+                    self.counts["linked"] += 1
+                    self.counts["cancelled"] += int(bool(attempt["cancelled"]))
+                    self.counts["partial"] += int(bool(attempt["partial"]))
+                else:
+                    stamp = req["admit_ns" if self.ts else "add_ns"]
+                    require(
+                        not req["client"] and self.owner._observer_window(self.windows, stamp) == "outside",
+                        "unidentified in-window service",
+                    )
+                row = db.execute(
+                    """update admission set rid=?,phase_index=?,credit=?,kind=? where dp=? and k=?
+                                 and rid is null returning queue,first_i,first_row,opportunities,upper_ns""",
+                    (req["rid"], phase, credit, kind, dp, k),
+                ).fetchone()
+                require(row, "missing or reused admission")
+                self.counts["never_selected"] += int(row[1] is None)
+                self.counts["request_" + kind] += 1
+                req.update(
+                    attempt=attempt,
+                    observation=clocks,
+                    client=client,
+                    queue=json.loads(row[0]),
+                    first_prompt=row[1:],
+                    native_group=kind,
+                )
+                print(packed(req), file=dest)
+        require(
+            self.counts["attempts"] == self.counts["linked"]
+            and not db.execute("select 1 from admission where rid is null limit 1").fetchone(),
+            "unmatched credits or admissions",
+        )
+
+    def reduce(self):
+        db = self.db
+        require(
+            not db.execute("select 1 from launch where i is not null and live>0 and rows is null limit 1").fetchone(),
+            "unresolved service membership",
+        )
+        self.summary["offset_bounds_ns"] = [self.low, self.high]
+        self.summary["offset_disagreement_ns"] = max(0, self.low - self.high)
+        rows = db.execute("""select i,dp,window,live,tokens,chunks,capacity,padded,pending,timer_pending,
+                           json_extract(host,'$.before[0]'),json_extract(host,'$.after[3]'),selection,
+                           json_extract(host,'$.dispatch_wall'),json_extract(host,'$.before[1]')
+                           from launch where i is not null order by i,dp""")
+        for i, group in itertools.groupby(rows, lambda x: x[0]):
+            group = list(group)
+            require([x[1] for x in group] == list(range(8)), "missing rank")
+            windows = {r[2] for r in group}
+            window = windows.pop() if len(windows) == 1 else "crossing"
+            chunks = sum(r[5] for r in group)
+            live = sum(r[3] for r in group)
+            kind = ("M" if chunks < live else "P") if chunks else "D" if live else "I"
+            shape = "other"
+            if kind == "M" and any(r[4] == 32768 for r in group):
+                shape = "mixed_full"
+            if kind == "D":
+                for cap in (96, 120):
+                    if all(
+                        r[4] == r[3] * 6
+                        and r[6] == cap
+                        and r[7] == cap * 6
+                        and r[12] == (f"decode_{cap}" if self.ts else "FULL")
+                        for r in group
+                    ):
+                        shape = f"decode_{cap}"
+            wall = min(r[13] if self.ts else r[14] for r in group)
+            if self.ts and window != "startup" and any(self.window(r[13]) != window for r in group):
+                window = "crossing"
+            complete = window != "crossing" and not any(r[8] or r[9] for r in group)
+            db.execute(
+                "insert into groups values(?,?,?,?,?,?,?,?)",
+                (i, window, kind, shape, complete, min(r[10] for r in group), max(r[11] for r in group), wall),
+            )
+            self.summary["shapes"][f"{window}/{kind}/{shape}"] += 1
+            self.counts["groups"] += 1
+            self.counts["complete_groups"] += int(complete)
+            for row in group:
+                if row[4] in (29822, 29824, 32768):
+                    self.counts[f"local_{row[4]}"] += 1
+        self.counts["interior_groups"] = db.execute("select count(*) from neighbors where interior").fetchone()[0]
+        self.summary["coverage"] = [
+            list(row)
+            for row in db.execute("""
+            select window,phase,count(*),sum(live),sum(chunks),sum(pending),sum(timer_pending)
+            from launch group by window,phase order by window,phase""")
+        ]
+        self.summary["scope"] = "qualified observations only" if self.summary["qualified"] else "closed streams"
+        db.execute("insert into meta values('summary',?)", (packed(self.summary),))
+
+
+def ranges(db, events, start, stop):
+    """Yield (index, rank, dispatch, result) in [start, stop) from the original unchanged sidecars."""
+    summary = json.loads(db.execute("select value from meta where name='summary'").fetchone()[0])
+    role = "worker" if summary["engine"] == "vllm" else "device"
+    files = {}
+    with ExitStack() as stack:
+        for i, dp, d, seq, byte in db.execute(
+            """select l.i,l.dp,l.dispatch,l.result,s.byte from launch l
+                join source s on s.dp=l.dp and s.seq=l.result and s.role=?
+                where l.i>=? and l.i<? order by l.i,l.dp""",
+            (role, start, stop),
+        ):
+            pid = summary["streams"][f"{dp}/{role}"]["pid"]
+            if dp not in files:
+                files[dp] = stack.enter_context((events / "device" / f"{role}-{dp}-{pid}.jsonl").open("rb"))
+            files[dp].seek(byte)
+            r = json.loads(files[dp].readline())
+            require(
+                (r["event"], r["pid"], r["rank"], r["seq"], r.get("i", r.get("index")), r.get("dispatch", d))
+                == ("result", pid, dp, seq, i, d),
+                "sidecar changed after indexing",
+            )
+            yield i, dp, d, r
+
+
+def join(owner, a, windows):
+    owner._check_observer_outputs(a.requests_out, a.device_db)
+    files = list((a.events_dir / "device").glob("*.jsonl"))
+    require(len(files) == (8 if a.engine == "tokenspeed" else 16), "missing or extra sidecar peers")
+    with (
+        tempfile.TemporaryDirectory(dir=a.device_db.parent) as scratch,
+        tempfile.TemporaryDirectory(dir=a.requests_out.parent) as output,
+    ):
+        path, database, requests = Path(scratch) / "primary", Path(scratch) / "device", Path(output) / "requests"
+        with closing(sqlite3.connect(database, uri=True)) as db:
+            reader = Reader(owner, db, a, windows)
+            args = a.point, a.events_dir, 8, 6, windows, path
+            if reader.ts:
+                primary = owner.tokenspeed_observer_join(
+                    *args, credits=a.credit_db, replay=a.replay_window, forced=a.forced, device=reader
+                )
+            else:
+                primary = owner.vllm_observer_join(*args, device=reader)
+            reader.native(a.point, path, requests)
+            reader.reduce()
+            db.commit()
+        os.link(database, a.device_db)
+        os.link(requests, a.requests_out)
+        return dict(device=reader.summary, primary=primary)
