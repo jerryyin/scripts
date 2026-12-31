@@ -2046,17 +2046,13 @@ def _ts_profile_indices(db):
 
 def rank_observations(engine, database, links, credits, path, *, limits):
     """Reduce authenticated request-work joins to profile admissions and local calendars. Keep sparse indices."""
-    import sqlite3
-    from contextlib import closing
     import orjson
-
-    def read(source):
-        return closing(sqlite3.connect(source.resolve(strict=True).as_uri()+"?mode=ro&immutable=1", uri=True))
+    from _request_device import read_finalized
 
     ts = engine == "T"
     if engine not in ("V", "T"):
         raise ValueError("unknown engine")
-    with read(database) as db, read(credits) as native:
+    with read_finalized(database) as db, read_finalized(credits) as native:
         summary = json.loads(db.execute("select value from meta where name='summary'").fetchone()[0])
         if summary["engine"] != ("tokenspeed" if ts else "vllm"):
             raise ValueError("wrong engine")
@@ -3909,10 +3905,6 @@ def main():
         print(predict_intvty_markdown([(r["label"], r["intvty_prediction"]) for r in runs]), end="")
 
 
-if __name__ == "__main__":
-    main()
-
-
 def journal_permissions(cache, data, *, limits, hold_us=None):
     """Align the final local permission bits with the fixed profile calendar. Keep empty plans unindexed."""
     if len(cache) != limits.ranks or data["engine"] != "T":
@@ -3966,3 +3958,7 @@ def journal_permissions(cache, data, *, limits, hold_us=None):
     if any(mode.keys() != rows.keys() for mode, rows in zip(modes, calendar, strict=True)):
         raise ValueError("missing indexed plans")
     return modes, dict(groups=groups, ranks=local, total=sum(local, collections.Counter()))
+
+
+if __name__ == "__main__":
+    main()

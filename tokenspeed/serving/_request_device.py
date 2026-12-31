@@ -1395,9 +1395,14 @@ def _native_bounds(db, windows, summary, schema):
         summary[("warmup", "profile")[phase] + "_ns"] = actual
 
 
+def read_finalized(path):
+    """Open a completed device or credit database without creating a journal."""
+    return closing(sqlite3.connect(path.resolve(strict=True).as_uri() + "?mode=ro&immutable=1", uri=True))
+
+
 def credit_windows(point, credits, windows, warm):
     """Return request windows excluding any final AIPerf warmup scrape."""
-    with closing(sqlite3.connect(credits.resolve(strict=True).as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+    with read_finalized(credits) as db:
         ends = db.execute(
             "select data from events where phase_index=0 and credit is null and event='phase_end'"
         ).fetchall()
@@ -1414,7 +1419,7 @@ def credit_windows(point, credits, windows, warm):
                 "native phase boundaries differ without a final warmup scrape",
             )
     native = [(name, start, end), *windows[1:]]
-    with closing(sqlite3.connect(credits.resolve(strict=True).as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+    with read_finalized(credits) as db:
         _native_bounds(db, native, {}, "main")
     return native
 
@@ -1558,7 +1563,7 @@ def _consensus(primary):
             dummy_rpc = None
 
 
-def _policy_records(owner, db, events, summary, dp):
+def _policy_records(owner, db, events, summary, dp, *, limits):
     import orjson
 
     pid = summary["streams"][f"{dp}/core"]["pid"]
@@ -1576,7 +1581,7 @@ def _policy_records(owner, db, events, summary, dp):
             require((e["rank"], e["pid"], e["role"], e["seq"], e["event"], e["anchor"][0]) ==
                     (dp, pid, "core", seq, tag, mono), "wrong core stream or index")
             if tag == "open":
-                require(e["revision"] == summary["revision"] and e["peers"] == 8, "wrong policy recording")
+                require(e["revision"] == summary["revision"] and e["peers"] == limits.ranks, "wrong policy recording")
             if tag == "hold":
                 pair = next(syncs, None)
                 require(pair is not None, "missing primary consensus")
@@ -1648,7 +1653,7 @@ def vllm_permissions(owner, events, database, data, source, *, limits, max_wait,
 
     cls = _hold_class(source)
     modes, ranks, history, total = [], [], None, Counter()
-    with closing(sqlite3.connect(database.resolve(strict=True).as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+    with read_finalized(database) as db:
         summary = json.loads(db.execute("select value from meta where name='summary'").fetchone()[0])
         require(summary["engine"] == "vllm" and data["engine"] == "V" and len(data["ranks"]) == limits.ranks
                 and data["windows"] == summary["windows_ns"], "wrong diagnostic")
@@ -1673,7 +1678,7 @@ def vllm_permissions(owner, events, database, data, source, *, limits, max_wait,
                          input_budget=limits.budget, decode_tokens_per_req=limits.width,
                          draft_slots_per_req=draft_slots, log_stats=False)
             local, counts, checked = _hold_history(
-                _policy_records(owner, db, events, summary, dp), policy, launches, limits=limits
+                _policy_records(owner, db, events, summary, dp, limits=limits), policy, launches, limits=limits
             )
             stats = summary["streams"][f"{dp}/core"]
             require(checked["updates"] == stats["hold"] and counts["plans"] == stats["plan"]

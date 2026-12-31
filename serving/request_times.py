@@ -1575,15 +1575,19 @@ class _LaneTurns:
         return identity
 
 
-def rank_reference(point, data, credits, links):
-    """Join a diagnostic lifecycle to launches and exports, using only available completion pairs."""
+def _read_finalized(path):
     from contextlib import closing
-    import orjson
     import sqlite3
 
-    db = sqlite3.connect(credits.resolve(strict=True).as_uri()+"?mode=ro&immutable=1", uri=True)
+    return closing(sqlite3.connect(path.resolve(strict=True).as_uri() + "?mode=ro&immutable=1", uri=True))
+
+
+def rank_reference(point, data, credits, links):
+    """Join a diagnostic lifecycle to launches and exports, using only available completion pairs."""
+    import orjson
+
     phases = ("warmup", "profiling")
-    with closing(db):
+    with _read_finalized(credits) as db:
         starts = {p: orjson.loads(raw) for p, raw in db.execute(
             "select phase_index,data from events where event='phase_start' and credit is null")}
         attempts = {(p, c): dict(lane=lane, root=root, sess=corr, key=(orjson.loads(raw)["dataset"], turn),
@@ -3299,10 +3303,6 @@ def main(argv=None):
     return 0
 
 
-if __name__ == "__main__":
-    sys.exit(main())
-
-
 def _generation_match(counts, current, previous):
     """Compare two sends. Scheduler equality is meaningful only on the same local rank."""
     dp, messages, marker, row = current
@@ -3324,21 +3324,16 @@ def _generation_match(counts, current, previous):
                                  after=[row[k] for k in ("prior", "ready", "ever", "estimate", "hit")])
 
 
-def generation_cache(credits, database, cache):
+def generation_cache(credits, database, cache, *, limits):
     """Join validated native attempts to ordered cache claims. Return aggregates and cancelled wire caps."""
     from collections import Counter
-    from contextlib import closing
     import orjson
-    import sqlite3
-
-    def read(path):
-        return closing(sqlite3.connect(path.resolve(strict=True).as_uri()+"?mode=ro&immutable=1", uri=True))
 
     totals = defaultdict(Counter)
     repeats = defaultdict(Counter)
     roots, indices, lanes, previous, destinations, caps = {}, {}, defaultdict(set), {}, {}, {}
     warm = set()
-    with read(credits) as db, read(database) as service:
+    with _read_finalized(credits) as db, _read_finalized(database) as service:
         admissions = {}
         outside = 0
         for dp, k, p, credit, first, pos, queue in service.execute(
@@ -3403,7 +3398,7 @@ def generation_cache(credits, database, cache):
                            "reset" if s["reset"] else "ordinary"):
                 t = totals[bucket]
                 h = row["hit"]
-                t.update(claims=1, prompt=row["length"], hit=h, replay=min(h,128), cold=int(not h),
+                t.update(claims=1, prompt=row["length"], hit=h, replay=min(h, limits.window), cold=int(not h),
                          prior=row["prior"], ready=row["ready"], ever=row["ever"], estimate=row["estimate"],
                          changed=int(h != row["estimate"]), gained=int(h > row["estimate"]),
                          lost=int(h < row["estimate"]), no_prior=int(row["prior"] < h),
@@ -3419,3 +3414,7 @@ def generation_cache(credits, database, cache):
                                  "group by event"))
     return dict(streams=len(starts), outside=outside, mints=len(roots), lanes=[len(lanes[i]) for i in (0,1)],
                 roots=lifecycle, handoffs=handoffs, shifts=shifts, totals=totals, repeats=repeats), caps
+
+
+if __name__ == "__main__":
+    sys.exit(main())
