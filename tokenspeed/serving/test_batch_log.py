@@ -988,6 +988,80 @@ def test_membership_cuts_respect_rank_and_minimum():
     raise AssertionError("mandatory overflow silently removed")
 
 
+def test_membership_observed_compares_work_and_handoffs(tmp_path):
+    import numpy as np
+    import pytest
+
+    client = dict(x_request_id="x", start=1., end=2., osl=4)
+    req = dict(key=4, dp=0, client=client, last_index=12, reason="LENGTH", prompt=6,
+               chunks=[[10, 2, 4, 1, 1, 1, 72]], spans=[[11, 13]], draws=[4, 3], kept=[3, 3], handed=[3, None],
+               totals=dict(prompt=4, local=2, computed=4, emitted=4, clipped=1, prompt_emitted=1),
+               first_result_ns=72, last_result_ns=75)
+    path = tmp_path / "records"
+    g, c = np.array([[0], [1], [1]]), np.array([[1], [0], [0]])
+    args = path, [client], 10, np.array([0]), np.arange(3), g, 4*c, c, []
+    warm = dict(key=3, dp=0, group="warmup_error", chunks=[[9, 0, 2]], last_index=9)
+    path.write_text(json.dumps(warm) + "\n" + json.dumps(req))
+    info, opens, count, rows, _, _ = batch_log._observed_vllm(*args)
+    assert [opens[0], count[0], rows[0]] == [1, 1, 2]
+    assert info["groups"]["success"]["trailing_raw"] == 3
+    assert info["ranks"][0]["accepted"] == 3
+    g[-1, 0] = 0
+    with pytest.raises(ValueError, match="decode"):
+        batch_log._observed_vllm(*args)
+    g[-1, 0] = 1
+    path.write_text(json.dumps(req) + "\n" + json.dumps(dict(req, key=9)))
+    with pytest.raises(ValueError, match="ambiguous observer"):
+        batch_log._observed_vllm(*args)
+    path.write_text(json.dumps(dict(req, spans=[[12, 14]])))
+    with pytest.raises(ValueError, match="noncontiguous"):
+        batch_log._observed_vllm(*args)
+
+
+def test_membership_conditions_on_openings_only_when_requested(tmp_path):
+    import numpy as np
+    import pytest
+
+    success = [dict(x_request_id=str(i), cid="c", start=0., end=4., isl=5, osl=5, ttft_s=2.,
+                    gaps=2, gap_sum=20., itl_ms=5.) for i in range(11)]
+    c = np.array([[11], [1], [0], [0], [0]])
+    g = np.array([[0], [11], [12], [0], [0]])
+    data = (success, np.arange(5), np.full(5, 10.), g, 5*c, c, [], {"c": {0: 12}}, [], np.array([[0., 0., 4.]]))
+    counters = {"vllm:request_success": [(dict(engine="0", finished_reason="length"), 12)]}
+    for field, n in (("generation_tokens", 59), ("spec_decode_num_drafts", 23),
+                     ("spec_decode_num_accepted_tokens", 46), ("prompt_tokens", 60)):
+        counters["vllm:" + field] = [(dict(engine="0"), n)]
+    args = data, counters, 3.51, 3., 0, 6
+    with pytest.raises(ValueError, match="insufficient prompt"):
+        batch_log._membership(*args)
+    path = tmp_path / "observed"
+    with path.open("w") as f:
+        for j, client in enumerate(success + [None]):
+            i = int(client is None)
+            req = dict(dp=0, key=j, client=client, external="chatcmpl-" + "a"*36, reason="LENGTH", prompt=5,
+                       chunks=[[i, 0, 5, 1, 1, 1, 20]], spans=[[i+1, 3]], last_index=2, draws=[3, 3][i:],
+                       kept=[3, 1][:2-i], handed=[3, 1][:2-i], first_result_ns=20, last_result_ns=80,
+                       totals=dict(prompt=5, computed=5, local=0, emitted=5-i, clipped=2-2*i, prompt_emitted=1))
+            print(json.dumps(req), file=f)
+    out = batch_log._membership(*args, observed=path, dropped=["a"*36])
+    assert out["observed"]["prompt_overflow"].tolist() == [10]
+    assert out["observed"]["opening_errors"].tolist() == [11]
+    for label in ("short", "long"):
+        assert out["tests"][label]["allocation"]["wrong"] == 0
+
+
+def test_membership_equal_totals_can_assign_wrong_ids():
+    import numpy as np
+
+    a = np.array
+    got = batch_log._allocation_check(a([0, 0]), a([1, 2]), a([0, 0]), a([2, 1]), a([0, 0]),
+                                      a([4, 4]), a([10., 20.]), a([4., 4.]), [0, 1],
+                                      [dict(x_request_id=x) for x in "ab"], 10)
+    assert got["wrong"] == got["band_wrong"] == 2
+    assert got["missing"] == got["extra"] == 1
+    assert got["examples"][0] == ["a", 0, 10, 10, 1, 2, 2.5, 4.]
+
+
 def test_membership_rank_ambiguity_and_output():
     import numpy as np
     rows = [dict(x_request_id=k, prompt=10, cached=0, tokens=4) for k in ("a", "b")]
