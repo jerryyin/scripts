@@ -1218,3 +1218,20 @@ def test_substitution_clock_and_delivery():
     assert (row["content"], row["end"], row["receive"]) == (28, 61, 70)
     row["observed"]["delivery"] = 99, 6, 9
     assert not model.deliver(row)
+
+
+def test_substitution_child_lane_and_failure():
+    import asyncio
+    from types import SimpleNamespace
+    import pytest
+
+    router = request_times._SubstitutionRouter(None, None, None, SimpleNamespace(), 3.51)
+    router.lanes = {}
+    router.record_lane("parent", 5)
+    router.record_lane("parent", 5)
+    with pytest.raises(ValueError, match="changed lanes"):
+        router.record_lane("parent", 7)
+    child = SimpleNamespace(conversation_id="child", turn_index=1, effective_root_correlation_id="absent")
+    with pytest.raises(KeyError):
+        asyncio.run(router.send_credit(child))
+    assert isinstance(router.clock.issue_failure, KeyError)

@@ -1271,6 +1271,8 @@ def _agentx_forecast(run, graph, bank, router_factory=_OfflineRouter):
             from contextlib import nullcontext
             with _observe_manager(router) if isinstance(router, _ServiceRouter) else nullcontext():
                 loop.run_until_complete(orchestrator._execute_phases())
+            if isinstance(router, _SubstitutionRouter) and hasattr(router.clock, "issue_failure"):
+                raise RuntimeError("lost replay issue") from router.clock.issue_failure
             if errors:
                 raise RuntimeError(errors[0])
         return router.sent, lanes, primers, router.branches
@@ -1812,7 +1814,10 @@ class RankSubstitution(RankForecast):
                     lane = Counter(r["identity"][1] for r in batch)
                     prompt, decode, ranks = Counter(), Counter(), Counter()
                     for r in batch:
-                        if "rank" in r:
+                        if phase == "warmup" and "observed" in r:
+                            # Only project the known warmup work for supported turns.
+                            r = r["observed"]
+                        if r is not None and "rank" in r:
                             d = r["rank"]
                             ranks[d] += 1
                             prompt[d] += r["scheduled"]
@@ -1843,10 +1848,21 @@ class RankSubstitution(RankForecast):
 class _SubstitutionRouter(_RankRouter):
     """Match structural identities without relying on global issue order or passing a target to a forecast."""
 
+    def record_lane(self, root, lane):
+        _require(self.lanes.setdefault(root, lane) == lane, "tree changed lanes")
+
     async def send_credit(self, credit):
+        try:
+            await self._issue(credit)
+        except Exception as exc:
+            # Some manager tasks turn a router exception into a failed child.
+            self.clock.issue_failure = exc
+            raise
+
+    async def _issue(self, credit):
         key = credit.conversation_id, credit.turn_index
-        lane = self.strategy._cache_warmup_lane(credit)
         root = credit.effective_root_correlation_id
+        lane = self.lanes[root]
         identity, a = self.clock.identify(self.phase, lane, root, key)
         now = self.now()
         lag, duration, isl, osl, _, _ = self.bank.draw(self.phase, key)
@@ -1892,14 +1908,15 @@ def _observe_manager(router):
     stack = ExitStack()
     counts = router.counts
     if isinstance(router, _SubstitutionRouter):
-        from aiperf.timing.phase.runner import PhaseRunner
-        build = PhaseRunner._build_strategy
+        from aiperf.timing.strategies.agentic_replay import AgenticReplayStrategy
+        assign = AgenticReplayStrategy._mint_marker_for_session
+        router.lanes = {}
 
-        def attach(runner):
-            router.strategy = build(runner)
-            return router.strategy
+        def attach(strategy, root_correlation_id, conversation_id, trajectory_index):
+            router.record_lane(root_correlation_id, trajectory_index)
+            return assign(strategy, root_correlation_id, conversation_id, trajectory_index)
 
-        stack.enter_context(patch.object(PhaseRunner, "_build_strategy", attach))
+        stack.enter_context(patch.object(AgenticReplayStrategy, "_mint_marker_for_session", attach))
 
     def observe(method, name):
         def shift(scheduler, *args, **kwargs):
@@ -1932,12 +1949,12 @@ def _observe_manager(router):
     return stack
 
 
-def service_replay(donor, corpus, calibration, gpus, forced, clock=None):
-    """Run one donor on the installed scheduler. No evaluation point or result is needed."""
+def service_replay(donor, corpus, calibration, gpus, forced, clock=None, *, graph_lengths=None):
+    """Replay a donor. Optional graph_lengths must come from _agentx_graph for this corpus and run."""
     from pathlib import Path
 
     run = _agentx_run(donor)
-    graph, lengths = _agentx_graph(corpus, run)
+    graph, lengths = _agentx_graph(corpus, run) if graph_lengths is None else graph_lengths
     events = []
     load(Path(donor) / "aiperf/profile_export.jsonl", events=events)
     bank = _ResponseBank(events, lengths, invalid_returns=True)
@@ -1963,6 +1980,8 @@ def service_replay(donor, corpus, calibration, gpus, forced, clock=None):
                   branches=branches["profiling"], defaults=bank.defaults, fallback=dict(bank.misses))
     if clock is not None:
         counts.update(clock=clock.audit(), successful_steps=sum(r["steps"] for r in good))
+    if isinstance(clock, RankSubstitution):
+        _require(not counts["branches"].get("children_errored"), "unexpected failed child")
     if isinstance(clock, RankSubstitution) and clock.reference:
         counts["matching"] = clock.compare(rows, sent["warmup"])
     return dict(counts=counts, delays=calibration.delays, calibration=calibration.counts,
