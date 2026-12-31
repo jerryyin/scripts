@@ -776,7 +776,7 @@ def test_ts_observer_membership_and_exposure(tmp_path, capsys):
     assert a["totals"]["clipped"] == 2 and a["totals"]["discarded"] == 1
     assert a["totals"]["unused_samples"] == 5 and a["totals"]["context_sum"] == 41
     assert a["totals"]["chunks"] == 2 and a["totals"]["prompt"] == 7 and a["totals"]["replay"] == 2
-    assert a["model"]["prompt_delta"] == a["model"]["replay_delta"] == a["model"]["outside_draw_support"] == 0
+    assert a["model"]["prompt_delta"] == a["model"]["replay_delta"] == a["model"]["short_interior"] == 0
     assert a["model"]["first"]["start"] == a["model"]["terminal"]["start"] == a["first_verify"] == 3
     assert a["model"]["first"]["error_ns"] == 0 and a["model"]["trailing"]
     assert a["model"]["verified_ns"] == a["model"]["mixed_ns"] == 10**9
@@ -877,7 +877,7 @@ def test_ts_observer_padding_and_unresolved_rows(tmp_path, capsys):
     assert summary["ranks"]["2"]["unresolved"] == summary["counts"]["unresolved_inputs"] == 1
     a = json.loads((tmp_path / "requests").read_text().splitlines()[0])
     assert a["totals"]["padding"] == a["totals"]["verified"] == 1
-    assert a["totals"]["retained"] == 2 and a["totals"]["raw_verified"] == 4
+    assert a["totals"]["retained"] == 2 and a["totals"]["returned_verified"] == 4
 
 
 def test_ts_observer_refuses_cross_launch_and_partial_records(tmp_path, capsys):
@@ -5062,3 +5062,30 @@ def test_replay_prices_close_on_predicted_scores_without_measured_decode_times()
         assert result["pooled_ms"]["prompt_duration"] == (1 / 6 if reverse else 2 / 8) * 10
         for key in ("pooled_ms", "p90_ms", "total", "interactivity"):
             assert abs(sum(result[key].values()) - sum(prices[key].values())) < 1e-10
+
+
+def test_ts_native_result_origin_and_terminal_return(tmp_path, capsys):
+    import sqlite3
+    from contextlib import closing
+
+    streams = _ts_fixture(tmp_path)
+    export = tmp_path / "aiperf/profile_export.jsonl"
+    rows = [json.loads(line) for line in export.read_text().splitlines()]
+    for row in rows:
+        row["metadata"]["phase_index"] = 0
+    rows[0]["metadata"]["x_request_id"] = "secondary"
+    export.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    with closing(sqlite3.connect(tmp_path / "credits")) as db:
+        db.execute("create table worker_prefixes(worker primary key)")
+        db.execute("update attempts set result_request='secondary' where credit=0")
+        db.execute("update exports set request='secondary' where credit=0")
+        db.commit()
+    for row in streams[tmp_path / "events/control-0-100.jsonl"]:
+        if row["event"] == "verify" and row["index"] == 3:
+            row["lengths"] = [2]
+    assert _ts_run(tmp_path, streams) == 0
+    a = json.loads((tmp_path / "requests").read_text().splitlines()[0])
+    assert a["client"]["phase_index"] == 0 and a["attempt"]["phase_index"] == 1
+    assert a["attempt"]["request"] != a["client"]["x_request_id"] == "secondary"
+    assert a["totals"]["returned_2"] == a["model"]["short_terminal"] == 1
+    assert a["terminal_return"] == 2 and a["model"]["short_interior"] == 0
