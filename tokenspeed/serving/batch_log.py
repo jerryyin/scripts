@@ -13604,10 +13604,23 @@ def _ts_clock(db, windows, summary):
             db.execute("insert into openings values(?,?)", (hi, i + 1))
 
 
+def _credit_export_key(db, r, native_phase):
+    """Map a result ID to the HTTP origin, keeping the raw phase on the export."""
+    key = r["x_request_id"]
+    phase = native_phase(r["phase"], r["phase_index"]) if native_phase else r["phase_index"]
+    row = db.execute("""select x.phase_index,x.credit,a.request,a.result_request from credit.exports x
+                        join credit.attempts a using(phase_index,credit) where x.request=?""", (key,)).fetchone()
+    if not row or row[:2] != (phase, r["credit"]) or (row[3] or row[2]) != key:
+        raise ValueError(f"wrong credit database for {key}")
+    return row[2]
+
+
 def _ts_clients(db, point, credits, stop, summary):
     import json
     if credits:
         db.execute("attach database ? as credit", (credits.resolve(strict=True).as_uri() + "?mode=ro&immutable=1",))
+        native = db.execute("select 1 from credit.sqlite_master where type='table' and name='worker_prefixes'").fetchone()
+        native_phase = _load_request_times_module()._credit_phase if native else None
         for row in db.execute("""select phase_index,credit,request,result_request,disposition,cancelled,error,
                                         included,content_count,partial,response_id,response_header from credit.lifecycle"""):
             summary["counts"]["attempts"] += 1
@@ -13629,9 +13642,10 @@ def _ts_clients(db, point, credits, stop, summary):
             summary["unmatched_exports"][_export_group(r, stop)] += 1
             continue
         if credits:
-            identity = db.execute("select phase_index,credit from credit.exports where request=?", (key,)).fetchone()
-            if identity != (r["phase_index"], r["credit"]):
-                raise ValueError(f"wrong credit database for {key}")
+            key = _credit_export_key(db, r, native_phase)
+            if key is None:
+                summary["unmatched_exports"][_export_group(r, stop)] += 1
+                continue
         db.execute("insert or ignore into client(id) values(?)", (key,))
         if not db.execute("update client set record=? where id=? and record is null", (json.dumps(r), key)).rowcount:
             raise ValueError(f"ambiguous exported ID {key}")
@@ -13696,15 +13710,18 @@ def _ts_row(req, dispatch, j, result, raw, flags, step, windows, width, graph, a
         req["last_chunk"] = i
         category = "prompt"
     else:
-        totals.update(rows=1, gen_tokens=n, verified=verified, padding=int(bool(flags & 2)))
+        totals.update(rows=1, gen_tokens=n, verified=verified, padding=int(bool(flags & 2)), decode_context=context)
+        totals["decode_rows_" + phase] += 1
         if verified:
             category = "verified"
             req.setdefault("first_verify", i)
             if i != req["first_verify"] + verifies - 1:
                 totals["noncontiguous"] += 1
             req["last_verify"] = i
-            totals.update(raw_verified=raw, clipped=raw-delta, retained=delta, clipped_rows=int(raw > delta))
-            totals[f"draw_{raw}"] += 1
+            totals.update(returned_verified=raw, clipped=raw-delta, retained=delta, clipped_rows=int(raw > delta))
+            totals[f"returned_{raw}"] += 1
+            if req["finish"] and req["finish"]["from_verify"] and req["finish"]["index"] == i:
+                req["terminal_return"] = raw
         else:
             category = "discarded"
             totals["discarded"] += 1
@@ -13775,8 +13792,12 @@ def _ts_compare(db, req, replay, summary):
         stats[cohort + "_" + key + "_miss"] += int(check[key] != 0)
     if summary["forced"] is not None:
         low, high = math.floor(summary["forced"]), math.ceil(summary["forced"])
-        check["outside_draw_support"] = count - sum(totals[f"draw_{n}"] for n in range(low, high + 1))
-        stats[cohort + "_outside_draw_support"] += check["outside_draw_support"]
+        short = sum(totals[f"returned_{n}"] for n in range(low))
+        check["short_terminal"] = int(req.get("terminal_return", low) < low)
+        check["short_interior"] = short - check["short_terminal"]
+        check["long_return"] = count - sum(totals[f"returned_{n}"] for n in range(high + 1))
+        for field in ("short_terminal", "short_interior", "long_return"):
+            stats[cohort + "_" + field] += check[field]
     for name, start in (("terminal", finish[0] - 1 - count if finish else None), ("first", opening)):
         if start is None:
             stats[cohort + "_" + name + "_missing"] += 1
