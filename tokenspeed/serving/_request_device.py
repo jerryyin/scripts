@@ -1270,9 +1270,13 @@ _TRACE_GROUPS = """
 def trace_candidates(db):
     """Return each observed work key and a set of reasons to exclude its three-group neighborhood."""
     issues, keys = {}, {}
-    for table in ("groups", "launch"):
-        require(db.execute(f"select 1 from {table} where typeof(i)!='integer' limit 1").fetchone() is None,
-                f"non-integer {table} index")
+    require(not db.execute("select 1 from groups where typeof(i)!='integer' limit 1").fetchone(),
+            "non-integer groups index")
+    # vLLM records untimed startup and empty dispatches with no group key.
+    require(not db.execute("select 1 from launch where i is not null and typeof(i)!='integer' limit 1").fetchone()
+            and not db.execute("""select 1 from launch where i is null
+                                   and (phase is null or phase not in ('startup','empty')) limit 1""").fetchone(),
+            "non-integer launch index")
     rows = db.execute(_TRACE_GROUPS)
     for i, shape, window, complete, prev, nxt, interior, n, low, high, pending, timer, startup, outside in rows:
         reasons = issues[i] = set()
