@@ -209,6 +209,7 @@ def run(point, streams, engine="tokenspeed", *args):
             str(point / "requests"),
             "--credit-db",
             str(point / "native"),
+            "--device-local-tokens", "29822", "29824", "32768",
             "--device-db",
             str(point / "device.db"),
             "--served-revision",
@@ -222,6 +223,12 @@ def run(point, streams, engine="tokenspeed", *args):
             *args,
         ]
     )
+
+
+def test_local_tokens_required_for_device_join(tmp_path, capsys):
+    with pytest.raises(SystemExit):
+        run(tmp_path, {}, "tokenspeed", "--device-local-tokens", "0")
+    assert "requires positive --device-local-tokens" in capsys.readouterr().err
 
 
 def test_ts_join(tmp_path, capsys):
@@ -712,14 +719,15 @@ def test_invalid_markers_or_closure(tmp_path, capsys, bad):
     assert not (tmp_path / "requests").exists()
 
 
-def test_shape_counts_adjacent_groups(tmp_path):
+@pytest.mark.parametrize("tokens", [(29822, 29824, 32768), (400,)])
+def test_shape_counts_adjacent_groups(tmp_path, tokens):
     from types import SimpleNamespace
 
     with closing(sqlite3.connect(":memory:")) as db:
         r = reader.Reader(
             batch_log,
             db,
-            SimpleNamespace(engine="tokenspeed", served_revision=REV),
+            SimpleNamespace(engine="tokenspeed", served_revision=REV, device_local_tokens=tokens),
             [("sending", 1, 1000), ("grace", 1000, 2000)],
         )
         r.low = r.high = 0
@@ -757,7 +765,8 @@ def test_shape_counts_adjacent_groups(tmp_path):
                     ),
                 )
         r.reduce()
-        assert r.counts["local_29822"] == r.counts["local_29824"] == r.counts["local_32768"] == 1
+        local = {k: v for k, v in r.counts.items() if k.startswith("local_")}
+        assert local == {f"local_{n}": 5 if n == 400 else 1 for n in tokens}
         assert db.execute("select shape,interior from neighbors order by i").fetchall() == [
             ("decode_96", 0),
             ("mixed_full", 1),

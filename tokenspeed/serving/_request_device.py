@@ -30,19 +30,25 @@ def anchor(a):
     return wall - hi, wall - lo
 
 
+# These labels must agree with TokenSpeed device_events._selection on the recorded launch.
+_FULL_PROMPT = 32768
+_DECODE_CAPACITIES = (96, 120)
+_TRACE_SHAPES = {"mixed_full", *(f"decode_{n}" for n in _DECODE_CAPACITIES)}
+
+
 def selection(phase, agreement, decode, query):
     tokens, sizes, extends = agreement
     if phase == "startup":
         return "startup"
     if any(extends):
-        return "mixed_full" if sum(sizes) > sum(extends) and 32768 in tokens else "other_prompt"
+        return "mixed_full" if sum(sizes) > sum(extends) and _FULL_PROMPT in tokens else "other_prompt"
     if not decode:
         return "eager_decode"
     capacity = decode[1]
     require(max(sizes) <= capacity, "undersized peer graph")
     if query != 6 * capacity or tokens != [6 * n for n in sizes]:
         return "other_width"
-    return f"decode_{capacity}" if capacity in (96, 120) else "other_decode"
+    return f"decode_{capacity}" if capacity in _DECODE_CAPACITIES else "other_decode"
 
 
 def acceptance(a, dispatch, lengths):
@@ -1221,10 +1227,10 @@ class Reader:
             live = sum(r[3] for r in group)
             kind = ("M" if chunks < live else "P") if chunks else "D" if live else "I"
             shape = "other"
-            if kind == "M" and any(r[4] == 32768 for r in group):
+            if kind == "M" and any(r[4] == _FULL_PROMPT for r in group):
                 shape = "mixed_full"
             if kind == "D":
-                for cap in (96, 120):
+                for cap in _DECODE_CAPACITIES:
                     if all(
                         r[4] == r[3] * 6
                         and r[6] == cap
@@ -1245,7 +1251,7 @@ class Reader:
             self.counts["groups"] += 1
             self.counts["complete_groups"] += int(complete)
             for row in group:
-                if row[4] in (29822, 29824, 32768):
+                if row[4] in self.a.device_local_tokens:
                     self.counts[f"local_{row[4]}"] += 1
         self.counts["interior_groups"] = db.execute("select count(*) from neighbors where interior").fetchone()[0]
         self.summary["coverage"] = [
@@ -1290,7 +1296,7 @@ def trace_candidates(db):
             reasons.add("pending")
         if not complete:
             reasons.add("incomplete")
-        if shape in ("decode_96", "decode_120", "mixed_full"):
+        if shape in _TRACE_SHAPES:
             keys[i] = shape, prev, nxt, interior
     for i, (shape, prev, nxt, interior) in keys.items():
         reasons = issues[i].copy()
@@ -1424,7 +1430,7 @@ def join(owner, a, windows):
         path, database, requests = Path(scratch) / "primary", Path(scratch) / "device", Path(output) / "requests"
         with closing(sqlite3.connect(database, uri=True)) as db:
             reader = Reader(owner, db, a, windows)
-            args = a.point, a.events_dir, 8, 6, windows, path
+            args = a.point, a.events_dir, a.ranks, a.verify_rows, windows, path
             if reader.ts:
                 primary = owner.tokenspeed_observer_join(
                     *args, credits=a.credit_db, replay=a.replay_window, forced=a.forced, device=reader
