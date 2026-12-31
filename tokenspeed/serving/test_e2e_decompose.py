@@ -1906,13 +1906,13 @@ def test_rank_permission_overrides_work():
         cal.use_permissions({1: "allow"})
     cal.use_permissions({1: "allow", 2: "defer", 4: "dummy", 5: "allow"})
     rows = [dict(k=k, scheduled=size, replay=replay, ready=t, n=0, tail=0)
-            for k, size, replay, t in [(1, 12, 0, 10), (2, 3, 2, 20), (3, 2, 0, 20), (4, 1, 0, 20)]]
+            for k, size, replay, t in [(1, 12, 0, 10), (2, 1, 0, 20), (3, 129, 128, 20), (4, 1, 0, 20)]]
     for r in rows:
         cal.add(r)
     assert cal.openings == [(10, 1), (20, 2), (50, 5)]
     cal.open(10, 1)
     assert cal.open(20, 2) == [rows[1]]
-    assert [r["placed"] for r in rows] == [[(1, 8)], [(2, 3)], [], []]
+    assert [r["placed"] for r in rows] == [[(1, 8)], [(2, 1)], [], []]
     cal.open(50, 5)
     assert rows[0]["placed"][-1] == (5, 3) and cal.audit()["unsupported"] == 1
 

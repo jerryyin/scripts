@@ -2241,11 +2241,10 @@ class RankCalendar:
             if self.partial and i not in self.deferred:
                 row = self.partial.popleft()
             elif self.waiting and self.waiting[0][0] <= t:
-                if i in self.deferred:
-                    # vLLM tests the waiting head before adding prefix replay.
-                    head = self.waiting[0][-1]
-                    if head["scheduled"] - head["replay"] > 1:
-                        break
+                # vLLM subtracts the replay window from the effective hit
+                # before applying the one-token exemption at the queue head.
+                if i in self.deferred and self.waiting[0][-1]["scheduled"] > 1:
+                    break
                 row = heapq.heappop(self.waiting)[-1]
             else:
                 break
