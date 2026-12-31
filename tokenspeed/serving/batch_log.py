@@ -328,7 +328,7 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            staging line) grouped into rebalances and chunks of --layers-per-chunk layers. Per rebalance: the window's
            forwards, observed (snapshot) and expected (commit) balancedness and their inverses (busiest/mean of the
            worst layer and of the layers' mean balancedness), moved slots (every rank's commit copy) and bytes
-           (--slot-bytes, Gluon Petit's DeepSeek V4.1 Flash slot by default), per chunk its P2P and local bytes; and
+           (per model from the updater, --slot-bytes for old logs), per chunk its P2P and local bytes; and
            the Snapshot, Commit and each ApplyChunk round (one blocking op a round after the Commit, the last the
            round of the 'applied' line) with its excess over the median of the same rank's rounds of the same kind and
            size (--size-tol) among --context-rounds on each side, per rank and max, summed over --span rounds around
@@ -960,7 +960,7 @@ def inverse(x):
 REBALANCE_COST_EVENTS = ("snapshot_cost", "chunk_cost", "chunk_balance")  # the updater's lines, each naming k
 
 
-def group_rebalances(events, layers_per_chunk=8):
+def group_rebalances(events, layers_per_chunk=8, slot_bytes=None):
     """The live-rebalancing events of a log (rebalance_events, log order) grouped into rebalances. Every rank writes
     its own copy of each Rust line, so a rebalance's window, snapshot and commit are the copies seen since the last
     'applied' line, and its 'applied' copies close it (the copies of one rebalance share k); a cost line naming the
@@ -968,7 +968,8 @@ def group_rebalances(events, layers_per_chunk=8):
     Returns (staging, rebalances): staging the startup lines; per rebalance k (the applied count; None while unfinished), per model the
     copies' window forwards, observed (snapshot) and expected (commit) balancedness with their inverses, the commit
     copies' moved slots (one per rank, unattributed), and the Python per-layer lines in chunks of layers_per_chunk
-    layers (layer // layers_per_chunk): their slot counts summed over the ranks' lines and their log times."""
+    layers (layer // layers_per_chunk): their slot counts summed over the ranks' lines and their log times.
+    Pass slot_bytes to include byte estimates with that fallback for logs without chunk costs."""
     staging = [e for e in events if e["event"] == "staging"]
     out, cur = [], None
 
@@ -994,10 +995,10 @@ def group_rebalances(events, layers_per_chunk=8):
         cur[e["event"]].append(e)
     if cur is not None:
         out.append(cur)
-    return staging, [summarize_rebalance(r, layers_per_chunk) for r in out]
+    return staging, [summarize_rebalance(r, layers_per_chunk, slot_bytes) for r in out]
 
 
-def summarize_rebalance(r, layers_per_chunk):
+def summarize_rebalance(r, layers_per_chunk, slot_bytes=None):
     """One group_rebalances group as its summary (see there). k is the 'applied' lines' count; a group without one
     whose cost lines (the updater's, each naming its rebalance index) all name one k takes that k, marked k_from
     "logged" (fixtures/eplb-cost: the updater's lines alone printed k None, r2c-eplb-prep)."""
@@ -1050,7 +1051,48 @@ def summarize_rebalance(r, layers_per_chunk):
     for c in res["chunks"]:
         del c["ts"]
     res["logged"] = summarize_rebalance_cost(r["snapshot_cost"], r["chunk_cost"], r["chunk_balance"])
+    if slot_bytes is not None:
+        _rebalance_bytes(res, r["chunk_cost"], layers_per_chunk, slot_bytes)
     return res
+
+
+def _rebalance_bytes(rb, costs, layers_per_chunk, fallback):
+    """Compute bytes for commit copies and unlabelled layer lines within one update. Unknown estimates are None."""
+    sizes = {}
+    seen = set()
+    for e in costs:
+        name, size = e["model"], e["slot_bytes"]
+        key = name, e["chunk"], e["rank"]
+        written = e["received"] + e["same_gpu"] + e["free_riders"]
+        if (e["k"] != rb["k"] or key in seen or size <= 0 or sizes.get(name, size) != size
+                or e["bytes_written"] != written * size or e["bytes_sent"] != e["sent"] * size):
+            size = None
+        sizes[name] = size
+        seen.add(key)
+    for name, model in rb["models"].items():
+        commit = model["commit"]
+        size = sizes.setdefault(name, None if costs else fallback)
+        commit["moved_bytes"] = commit["moved_slots"] * size if commit["copies"] and size is not None else None
+
+    # Layer lines have no model. Updater chunk numbers are per model, so match by layer range and counts.
+    unique = set(sizes.values()) or {fallback}
+    for c in rb["chunks"]:
+        received = sent = local = None
+        if len(unique) == 1 and None not in unique:
+            size, = unique
+            received = c["slots_in"] * size
+            sent = c["slots_out"] * size
+            local = (c["same_gpu"] + c["free_riders"]) * size
+        elif None not in unique:
+            rows = [e for e in costs if all(i // layers_per_chunk == c["chunk"] for i in e["layers"])]
+            if (set(c["layers"]).issubset(i for e in rows for i in e["layers"])
+                    and sum(e["received"] for e in rows) == c["slots_in"]
+                    and sum(e["sent"] for e in rows) == c["slots_out"]
+                    and all(sum(e[k] for e in rows) == c[k] for k in ("same_gpu", "free_riders"))):
+                received = sum(e["received"] * e["slot_bytes"] for e in rows)
+                sent = sum(e["bytes_sent"] for e in rows)
+                local = sum(e["bytes_written"] for e in rows) - received
+        c.update(bytes_received=received, bytes_sent=sent, bytes_local=local)
 
 
 def _series_summary(values):
@@ -1213,16 +1255,16 @@ def rebalance_table(log_lines, layers_per_chunk=8, slot_bytes=EPLB_SLOT_BYTES, t
     op a round), the last one the round holding the first 'applied' line; a chunk count that disagrees with those
     rounds is flagged (chunk_rounds_match false) and each chunk keeps its own rounds' cost; per op rebalance_cost, its
     sum over the ops (max over ranks of each op's span excess) and that sum's share of the rebalance interval
-    (interval forwards x the median round). Bytes: moved slots x slot_bytes (written into slots, every rank's commit
-    copy summed), per chunk the P2P bytes received (slots in) and sent (slots out) and the bytes the same-GPU copies and
-    free-riders write. window (start, end) keeps the rebalances whose commit falls inside. Net of the overlap shift
+    (interval forwards x the median round). Bytes: every commit copy's moved slots x the model's logged slot size
+    (slot_bytes without chunk costs), per chunk the P2P bytes received and sent and the bytes the same-GPU copies
+    and free-riders write. window (start, end) keeps the rebalances whose commit falls inside. Net of the overlap shift
     (rebalance_block_cost): per rebalance the snapshot's round and the commit's through the last chunk's as blocks,
     their summed excess (net_cost_ms) and the ops that ran after a prompt-carrying round; and over the window (the
     whole log without one) the host gaps as itl-budget counts them (decode-only rounds, timed at ROUND_LAG, of
     host_factor x their median or more), with how many lie in a kept rebalance's blocks."""
     lines = list(log_lines)
     events = parse_lines(lines)
-    staging, rebalances = group_rebalances(rebalance_events(lines), layers_per_chunk)
+    staging, rebalances = group_rebalances(rebalance_events(lines), layers_per_chunk, slot_bytes)
     rounds = dp_rounds(events, tol_s, lag=0)
     rounds_lag = dp_rounds(events, tol_s, lag=ROUND_LAG)  # the same rounds, timed as the step sees them
     starts = [r["ts"] for r in rounds]
@@ -1245,12 +1287,6 @@ def rebalance_table(log_lines, layers_per_chunk=8, slot_bytes=EPLB_SLOT_BYTES, t
             chunk_rounds = list(range(rb["commit_round"] + 1, rb["applied_round"] + 1))
         rb["chunk_rounds_match"] = bool(chunk_rounds) and (n == 0 or len(chunk_rounds) == n)
         rb["chunk_rounds"] = chunk_rounds
-        for c in rb["chunks"]:
-            c["bytes_received"] = c["slots_in"] * slot_bytes
-            c["bytes_sent"] = c["slots_out"] * slot_bytes
-            c["bytes_local"] = (c["same_gpu"] + c["free_riders"]) * slot_bytes
-        for m in rb["models"].values():
-            m["commit"]["moved_bytes"] = m["commit"]["moved_slots"] * slot_bytes
         ops.append(rb)
     exclude = set()
     for rb in ops:
@@ -1315,10 +1351,12 @@ def rebalance_totals(rebalances, window=None, slot_bytes=EPLB_SLOT_BYTES):
     commit, else the first model's) summed, in GB and their median, the net cost (rebalance_block_cost) summed over
     those that have one and its median, and with a window (start, end) the net cost's share of it. r3-final and
     r3-final2 (dsv41-mi355-dep8-rebuild-on-main) computed these for a profile window with an inline one-liner."""
-    slots = []
+    slots, moved = [], []
     for rb in rebalances:
         model = rb["models"].get("target") or next(iter(rb["models"].values()), None)
-        slots.append(model["commit"]["moved_slots"] if model else 0)
+        commit = model["commit"] if model else {"moved_slots": 0}
+        slots.append(commit["moved_slots"])
+        moved.append(commit.get("moved_bytes", commit["moved_slots"] * slot_bytes))
     nets = [rb["net_cost_ms"] for rb in rebalances if rb.get("net_cost_ms") is not None]
     span_ms = (window[1] - window[0]) * 1e3 if window is not None else None
     # the expert balance each plan met and left (r1-books2): the live plan's balance on the window's routes at the
@@ -1342,7 +1380,7 @@ def rebalance_totals(rebalances, window=None, slot_bytes=EPLB_SLOT_BYTES):
     return {"rebalances": len(rebalances), **balance,
             "first_k": rebalances[0]["k"] if rebalances else None,
             "last_k": rebalances[-1]["k"] if rebalances else None,
-            "moved_slots": sum(slots), "moved_gb": sum(slots) * slot_bytes / 1e9,
+            "moved_slots": sum(slots), "moved_gb": sum(moved) / 1e9 if None not in moved else None,
             "median_moved_slots": statistics.median(slots) if slots else None,
             "net_cost_ms": sum(nets), "net_rebalances": len(nets),
             "median_net_cost_ms": statistics.median(nets) if nets else None,
@@ -1483,6 +1521,9 @@ def _rb_fmt(x, fmt="%.3f"):
 
 def rebalance_markdown(res):
     """rebalance_table as two markdown tables: one row per rebalance and model, one per chunk."""
+    def gb(value):
+        return _rb_fmt(value / 1e9 if value is not None else None)
+
     rows = ["| rebalance | model | forward | sampled | routes | observed min / mean | 1/min / 1/mean | moved slots "
             "(per rank) | moved GB | expected min / mean | 1/min / 1/mean | snapshot ms | commit ms | chunks ms | "
             "cost ms | share | net cost ms | ops after a prompt round |", "|" + "---|" * 18]
@@ -1495,7 +1536,7 @@ def rebalance_markdown(res):
                 ",".join(map(str, rb["window"]["sampled_forwards"])), ",".join(map(str, s["routes"])),
                 f"{_rb_fmt(s['min'])} / {_rb_fmt(s['mean'])}",
                 f"{_rb_fmt(s['busiest_over_mean_worst'], '%.4f')} / {_rb_fmt(s['busiest_over_mean_of_mean'], '%.4f')}",
-                f"{c['moved_slots']} ({','.join(map(str, c['moved_per_copy']))})", _rb_fmt(c["moved_bytes"] / 1e9),
+                f"{c['moved_slots']} ({','.join(map(str, c['moved_per_copy']))})", gb(c["moved_bytes"]),
                 f"{_rb_fmt(c['min'])} / {_rb_fmt(c['mean'])}",
                 f"{_rb_fmt(c['busiest_over_mean_worst'], '%.4f')} / {_rb_fmt(c['busiest_over_mean_of_mean'], '%.4f')}",
                 _rb_fmt((rb["snapshot_cost"] or {}).get("max_excess_span_ms"), "%.1f"),
@@ -1515,8 +1556,8 @@ def rebalance_markdown(res):
             per = " ".join(f"{r}:{_rb_fmt(v['excess_ms'], '%.1f')}" for r, v in cost.get("per_rank", {}).items())
             rows.append("| " + " | ".join([
                 str(rb["k"]), str(c["chunk"]), ",".join(map(str, c["layers"])), str(c["lines"]), str(c["slots_in"]),
-                str(c["slots_out"]), str(c["same_gpu"]), str(c["free_riders"]), _rb_fmt(c["bytes_received"] / 1e9),
-                _rb_fmt(c["bytes_sent"] / 1e9), _rb_fmt(c["bytes_local"] / 1e9), str(cost.get("round", "-")),
+                str(c["slots_out"]), str(c["same_gpu"]), str(c["free_riders"]), gb(c["bytes_received"]),
+                gb(c["bytes_sent"]), gb(c["bytes_local"]), str(cost.get("round", "-")),
                 _rb_fmt(cost.get("ms"), "%.1f"), per or "-", _rb_fmt(cost.get("max_excess_ms"), "%.1f"),
                 _rb_fmt(cost.get("max_excess_span_ms"), "%.1f")]) + " |")
     if "net_cost_ms" in res:
@@ -1580,7 +1621,7 @@ def rebalance_main(argv):
         "per rank and its max. Needs every round logged (--decode-log-interval 1) for the round times."))
     ap.add_argument("log")
     ap.add_argument("--slot-bytes", type=int, default=EPLB_SLOT_BYTES,
-                    help=f"bytes of one expert slot (default {EPLB_SLOT_BYTES}: Gluon Petit's DeepSeek V4.1 Flash slot)")
+                    help=f"fallback bytes per slot without chunk costs (default {EPLB_SLOT_BYTES}, Gluon Petit)")
     ap.add_argument("--layers-per-chunk", type=int, default=8,
                     help="the server's --eplb-rebalance-layers-per-chunk (default 8: main's min(8, 40 layers))")
     ap.add_argument("--window", help="START,END: keep the rebalances whose commit falls inside (ISO 8601); the totals "

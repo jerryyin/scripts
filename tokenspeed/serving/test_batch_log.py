@@ -3910,6 +3910,63 @@ def test_rebalance_table_reads_the_logged_cost_beside_the_round_excess() -> None
     assert "busiest rank received" not in batch_log.rebalance_markdown(plain)
 
 
+def test_rebalance_slot_bytes_by_model_and_historical_fallback() -> None:
+    f = log_fixtures
+    lines = [f.eplb_commit(T, 4, .9, .95), f.eplb_commit(T, 3, .9, .95, "draft"),
+             f.eplb_layer(T, 0, 3, 2, 1, 0), f.eplb_layer(T, 0, 2, 3, 0, 1)]
+    costs = [f.eplb_cost_chunk(T, 1, 1, [0], 0, 3, 2, 1, 0, 10000000, 15, 7),
+             f.eplb_cost_chunk(T, 1, 1, [0], 0, 2, 3, 0, 1, 4000000, 12, 3, "draft")]
+    for records, target, draft, received, sent, local in (
+            (costs, 40000000, 12000000, 38000000, 32000000, 14000000),
+            ([], 28000000, 21000000, 35000000, 35000000, 14000000)):
+        table = batch_log.rebalance_table(lines + records + [f.eplb_applied(T, 1)], slot_bytes=7000000)
+        rb, = table["rebalances"]
+        assert rb["models"]["target"]["commit"]["moved_bytes"] == target
+        assert rb["models"]["draft"]["commit"]["moved_bytes"] == draft
+        assert table["totals"]["moved_gb"] == target / 1e9
+        chunk, = rb["chunks"]
+        assert (chunk["bytes_received"], chunk["bytes_sent"], chunk["bytes_local"]) == (received, sent, local)
+        assert received + local == target + draft
+    assert "| 0.038 | 0.032 | 0.014 |" in batch_log.rebalance_markdown(
+        batch_log.rebalance_table(lines + costs + [f.eplb_applied(T, 1)]))
+
+
+def test_rebalance_slot_bytes_per_update_and_layer_range() -> None:
+    f = log_fixtures
+    lines = [f.eplb_commit(T, 5, .9, .95), f.eplb_commit(T, 1, .9, .95, "draft"),
+             f.eplb_layer(T, 0, 3, 3, 0, 0), f.eplb_layer(T, 2, 3, 3, 0, 0),
+             f.eplb_cost_chunk(T, 1, 1, [0], 0, 2, 2, 0, 0, 10, 1),
+             f.eplb_cost_chunk(T, 1, 2, [2], 0, 3, 3, 0, 0, 10, 1),
+             f.eplb_cost_chunk(T, 1, 1, [0], 0, 1, 1, 0, 0, 5, 1, model="draft"), f.eplb_applied(T, 1),
+             f.eplb_commit(T + 1, 2, .9, .95), f.eplb_layer(T + 1, 0, 2, 2, 0, 0),
+             f.eplb_cost_chunk(T + 1, 2, 1, [0], 0, 2, 2, 0, 0, 12, 1), f.eplb_applied(T + 1, 2)]
+    table = batch_log.rebalance_table(lines, layers_per_chunk=2)
+    assert [[c["bytes_received"] for c in r["chunks"]] for r in table["rebalances"]] == [[25, 30], [24]]
+    assert table["totals"]["moved_gb"] == 74 / 1e9
+
+
+def test_rebalance_slot_bytes_partial_and_conflicting_records() -> None:
+    f = log_fixtures
+    lines = [f.eplb_commit(T, 2, .9, .95), f.eplb_commit(T, 1, .9, .95, "draft"),
+             f.eplb_layer(T, 0, 3, 3, 0, 0), f.eplb_cost_chunk(T, 1, 1, [0], 0, 1, 1, 0, 0, 5, 1, model="draft")]
+    target = f.eplb_cost_chunk(T, 1, 1, [0], 0, 2, 2, 0, 0, 10, 1)
+    for extra in ([], [target, f.eplb_cost_chunk(T, 1, 1, [0], 1, 1, 1, 0, 0, 8, 1)],
+                  [target, target.replace("10 a slot", "8 a slot")], [target.replace("wrote 20", "wrote 19")],
+                  [target.replace("rebalance 1", "rebalance 2")]):
+        table = batch_log.rebalance_table(lines + extra + [f.eplb_applied(T, 1)])
+        rb, = table["rebalances"]
+        assert rb["models"]["target"]["commit"]["moved_bytes"] is None
+        assert rb["models"]["draft"]["commit"]["moved_bytes"] == 5
+        assert table["totals"]["moved_gb"] is None
+        assert rb["chunks"][0]["bytes_received"] is None
+        assert "2 moved slots (- GB" in batch_log.rebalance_markdown(table)
+    # The model sizes are known, but the unnamed layer count cannot be split between them.
+    table = batch_log.rebalance_table(lines + [target, f.eplb_layer(T, 0, 1, 1, 0, 0), f.eplb_applied(T, 1)])
+    rb, = table["rebalances"]
+    assert rb["models"]["target"]["commit"]["moved_bytes"] == 20
+    assert rb["chunks"][0]["bytes_sent"] is None
+
+
 def test_rebalance_cost_lines_after_another_ranks_applied_copy_stay_in_their_rebalance() -> None:
     """The ranks write their lines at their own pace: in r3-place's l2 log rank 1's 'applied' copy came before other
     ranks' cost lines of the same rebalance, and each such line closed the group, so `rebalance` summed "135
