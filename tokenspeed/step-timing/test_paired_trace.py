@@ -290,3 +290,94 @@ def test_indexed_peers(tmp_path, monkeypatch, legacy):
             db.execute("update launch set i=? where dp=0 and dispatch=3", (value,))
             with pytest.raises(ValueError, match="non-integer launch index"):
                 list(device.trace_candidates(db))
+
+
+def ledger(args):
+    paired.run(kc, args)
+    out = args[-1]
+    doc = json.loads((out/"coverage.json").read_text())
+    with gzip.open(out/"links.jsonl.gz") as f:
+        row = next(r for r in map(json.loads, f) if r["dp"] == 0 and r["i"] == 2)
+    with gzip.open(out/"unlinked.jsonl.gz") as f:
+        residual = list(map(json.loads, f))
+    return doc, row, residual
+
+
+@pytest.mark.parametrize("engine", ["tokenspeed", "vllm"])
+def test_api_links_survive_bad_marker_order(tmp_path, engine):
+    args = fixture(tmp_path, engine)
+    with closing(sqlite3.connect(args[2]/"100.db")) as db:
+        db.executescript("""
+            update rocpd_hip_event set start=2113 where id=21;
+            update rocpd_hip_event set start=2183 where id=27;
+            update rocpd_graph_launch set queue_id=0 where id=23;
+            update rocpd_kernel_dispatch set graph_node_id=graph_node_id-1 where event_id=23;
+            update rocpd_memory_copy set queue_id=null where id=25;
+            insert into rocpd_event values(111,111,0),(112,112,0);
+            insert into rocpd_region values(111,1,2,2105,2108,8,111),(112,1,2,2160,2161,3,112);
+            insert into rocpd_kernel_dispatch values
+                (111,1,2,2191,2198,3,4,0,0,0,111,1,256,1,1,256,1,1,111),
+                (112,1,2,2241,2250,3,7,20,0,0,112,1,256,1,1,256,1,1,112);
+        """)
+    doc, row, residual = ledger(args)
+    assert not residual and doc["rejected_launches"] == {"marker_order": 1}
+    assert doc["kept"] == {"decode_120": 1}
+    assert doc["linked_centers"] == [[2, "decode_96"], [3, "mixed_full"], [4, "decode_120"]]
+    assert row["counts"]["unmarked"] == row["counts"]["memcpy_kernels"] == 1
+    assert row["counts"]["copy_without_queue"] == row["counts"]["inverted_pairs"] == 1
+    assert row["counts"]["start_in_api"] == 2 and row["counts"]["zero_summary_queue"] == 1
+    assert row["counts"]["graph_nodes_zero"] == 1 and row["counts"]["copy_bytes"] == 512
+    assert row["raw_union_ns"] == dict(kernel=37, copy=40, overlap=10, activity=67)
+    assert "device_ns" not in row and all("device_ns" not in m for m in row["ranges"])
+    replay = next(a for a in row["calls"] if a["corr"] == 23)
+    assert replay["host_generation"] == 7
+    assert [r["queue"] for r in replay["children"]] == [0, 4, 5]
+
+
+@pytest.mark.parametrize("change,reason", [
+    ("update rocpd_kernel_dispatch set graph_node_id=null where id=24", "graph_identity"),
+    ("update rocpd_kernel_dispatch set graph_node_id=-1 where id=24", "graph_identity"),
+    ("update rocpd_kernel_dispatch set graph_node_id=2 where id=24", "duplicate_node"),
+    ("update rocpd_graph_launch set graph_exec_id=0 where id=23", "graph_identity"),
+    ("update rocpd_graph_launch set kernel_dispatch_count=1 where id=23", "graph_count"),
+    ("update rocpd_kernel_dispatch set dispatch_id=24 where id=25", "duplicate_dispatch"),
+])
+def test_bad_graph_has_no_verified_children(tmp_path, change, reason):
+    args = fixture(tmp_path)
+    with closing(sqlite3.connect(args[2]/"100.db")) as db:
+        db.executescript(change)
+    doc, row, residual = ledger(args)
+    assert doc["rejected_launches"] == {reason: 1}
+    assert doc["linked_centers"] == [[4, "decode_120"]]
+    assert [(r["id"], r["reason"]) for r in residual] == [(24, reason), (25, reason)]
+    assert row["issues"][reason] == 1 and row["raw_union_ns"]["activity"] == 40
+
+
+def test_zero_node_and_unproven_queue(tmp_path):
+    args = fixture(tmp_path)
+    with closing(sqlite3.connect(args[2]/"100.db")) as db:
+        db.executescript("""
+            update rocpd_kernel_dispatch set graph_node_id=0 where id=24;
+            update rocpd_graph_launch set queue_id=0 where id=43;
+            update rocpd_hip_event set start=3113 where id=31;
+        """)
+    doc, row, residual = ledger(args)
+    assert not residual and row["counts"]["graph_nodes_zero"] == 1
+    assert doc["rejected_launches"] == {"graph_queue": 1, "marker_enqueue": 1}
+    assert len(doc["linked_centers"]) == 3
+
+
+def test_missing_copy_and_external_activity(tmp_path):
+    args = fixture(tmp_path)
+    with closing(sqlite3.connect(args[2]/"100.db")) as db:
+        db.executescript("""
+            update rocpd_memory_copy set event_id=null where id=25;
+            insert into rocpd_info_thread values(9,1,777);
+            insert into rocpd_event values(99,99,0);
+            insert into rocpd_region values(99,1,9,2135,2137,8,99);
+            insert into rocpd_kernel_dispatch values(99,1,9,2210,2225,3,8,21,0,0,99,1,256,1,1,256,1,1,99);
+        """)
+    doc, row, residual = ledger(args)
+    assert row["issues"] == {"memcpy_without_activity": 1}
+    assert {r["reason"] for r in residual} == {"other_thread", "orphan_activity"}
+    assert doc["trace"]["0"]["raw_union_ns"]["intersection_unlinked"] == 15

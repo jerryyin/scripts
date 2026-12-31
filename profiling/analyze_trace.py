@@ -418,6 +418,66 @@ def rocpd_calls(db, first, last):
     return list(calls.values())
 
 
+def rocpd_link_error(api):
+    """Validate one API's child identities independently of marker and activity timestamps."""
+    children = api["children"]
+    if type(api["corr"]) is not int or api["corr"] <= 0 or api["duplicate"]:
+        return "ambiguous_api"
+    if api["tid"] is None or any(r.get("tid") != api["tid"] for r in children):
+        return "activity_thread"
+    if any(r["duplicate_dispatch"] for r in children):
+        return "duplicate_dispatch"
+    work = [r for r in children if r["kind"] in ("kernel", "copy")]
+    graphs = [r for r in children if r["kind"] == "graph"]
+    if api["fn"].startswith("hipGraphLaunch"):
+        if len(graphs) != 1 or graphs[0].get("kernels") != sum(r["kind"] == "kernel" for r in work):
+            return "graph_count"
+        executable = graphs[0].get("exec_id")
+        if type(executable) is not int or executable <= 0:
+            return "graph_identity"
+        # SDK graph node IDs are zero-based, scoped to an invocation, not to the executable.
+        nodes = set()
+        for r in work:
+            node = r.get("node")
+            if r.get("exec_id") != executable or type(node) is not int or node < 0:
+                return "graph_identity"
+            if node in nodes:
+                return "duplicate_node"
+            nodes.add(node)
+    elif graphs:
+        return "unexpected_graph"
+    elif any(r.get("exec_id") or r.get("node") for r in work):
+        return "unlinked_graph"
+    if not work and re.search("LaunchKernel|ModuleLaunch|LaunchCooperative|^hipGraphLaunch", api["fn"]):
+        return "unmatched_launch_api"
+    for r in work:
+        if not r.get("name") or r.get("stream") is None:
+            return "missing_stream_or_name"
+        if r["kind"] == "kernel" and ("queue" not in r or "dispatch" not in r):
+            return "kernel_identity"
+        if r["kind"] == "copy" and not all(k in r for k in ("src", "dst", "bytes")):
+            return "copy_identity"
+
+
+def rocpd_residual(db, selected):
+    """Stream kernel and copy IDs outside the selected API set, including broken parent links."""
+    for r in db.execute("""select d.kind,d.id,d.tid,d.corr,d.start,d.end,d.dispatch,d.stream,d.queue,
+            a.id api_id,a.fn,a.tid api_tid,b.corr is not null ambiguous
+        from activity d left join repeated b on b.corr=d.corr
+        left join api a on b.corr is null and a.corr=d.corr and d.corr>0
+        where d.kind in ('kernel','copy') order by d.kind,d.id"""):
+        if r["ambiguous"]:
+            reason = "ambiguous_api"
+        elif r["api_id"] is None:
+            reason = "orphan_activity"
+        elif r["api_tid"] is None or r["api_tid"] != r["tid"]:
+            reason = "activity_thread"
+        else:
+            reason = selected.get(r["api_id"], "outside_selected_submissions")
+        if reason:
+            yield dict(r, reason=reason)
+
+
 def rocpd_overlap(db, agent, first, last):
     """Process-local activity intersecting [first,last), independently of dispatch ownership."""
     return [dict(r) for r in db.execute("""select kind,start,end,stream,queue from activity
