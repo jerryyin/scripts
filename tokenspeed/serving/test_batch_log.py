@@ -5133,6 +5133,16 @@ def test_service_prices_unmatched_rows_and_load_response():
     pair, = result["pairs"]
     assert pair["decode_ms"] == .6 and pair["mixed_ms"] == 0
     assert pair["fixed"] == pair["both"]
+    for samples in hours.values():
+        for r in samples:
+            r.update(g=(r["G"],), p=(r["P"],))
+    detail = batch_log.service_prices(hours, ["b"], rt, 1, 2, detail=True)
+    assert detail["pairs"][0]["shared_response"] == pair["fixed"]
+    assert detail["support"]["D"]["a"]["rank_g"] == [2]
+    assert detail["support"]["M"]["a"]["rounds"] == 0
+    detail = batch_log.service_prices(hours, ["b"], rt, 1, 2, detail=True, mixed_minimum=1)
+    assert detail["pairs"][0]["shared_response"] == pair["responsive"]
+    assert detail["support"]["M"]["b"]["rank_p"] == [1]
     assert abs(pair["responsive"]["gain"][0] - (100/.88 - 100)) < 1e-10
     assert abs(pair["fixed"]["residual"][1] - (51 - 50/.9)) < 1e-10
 
