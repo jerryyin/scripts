@@ -1705,11 +1705,16 @@ def test_service_clock_reserves_eligible_chunks_and_advances():
     assert result["advancing"] == 4 and result["excess_rows"] == result["prompt_excess"] == 0
 
 
+def _rank_limits(**changes):
+    from e2e_decompose import RankLimits
+    return RankLimits(**(dict(ranks=8, width=6, slots=160, budget=32768, chunk=8192, window=128) | changes))
+
+
 def test_rank_calendar():
     import pytest
     model = load("e2e_decompose.py").RankCalendar
     rounds = [(i, i*10, i*10+8, 0, 1, 1) for i in range(1, 7)]
-    cal = model(rounds, "T", slots=2, budget=15, chunk=8, window=0)
+    cal = model(rounds, "T", limits=_rank_limits(slots=2, budget=15, chunk=8, window=0))
     a, b, c = [dict(k=k, scheduled=x, ready=t, n=n, tail=1)
                for k, x, t, n in [(1, 8, 10, 2), (2, 13, 10, 1), (3, 2, 11, 0)]]
     for row in (c, b, a):
@@ -1722,10 +1727,12 @@ def test_rank_calendar():
     assert cal.audit()["rows"] == 6
     assert cal.audit()["peak"] == 2
     with pytest.raises(ValueError):
-        model(rounds, "T", width=5)
+        _rank_limits(width=5)
     with pytest.raises(ValueError):
-        model(rounds[::-1], "V")
-    sparse = model([rounds[0], rounds[2]], "V")
+        _rank_limits(ranks=7)
+    with pytest.raises(ValueError):
+        model(rounds[::-1], "V", limits=_rank_limits())
+    sparse = model([rounds[0], rounds[2]], "V", limits=_rank_limits())
     missing = dict(k=1, scheduled=2, ready=0, n=1, tail=0)
     sparse.add(missing)
     sparse.open(10, 1)
@@ -1738,7 +1745,7 @@ def test_rank_final_window_and_small_residual():
     # 8232 leaves a final window of 128. Only a strictly capped allocation
     # lets a later cold request use the remainder (as at rank 0, index 2642).
     for budget, cold in [(8191, []), (8192, []), (8193, [(1, 89)])]:
-        cal = model(rounds, "T", budget=budget)
+        cal = model(rounds, "T", limits=_rank_limits(budget=budget))
         a, b, c = [dict(k=k, scheduled=x, ready=0, n=0, tail=1, replay=y)
                    for k, x, y in [(1, 8232, 0), (2, 300, 128), (3, 600, 0)]]
         for row in (a, b, c):
@@ -1752,7 +1759,7 @@ def test_rank_final_window_and_small_residual():
     # Rank 0, 10654: a partial holds the last three positions. At 11776
     # a completed prompt leaves 26 and the first waiting hit cannot start.
     for budget, demand, expected in [(2690, 2815, []), (2690, 2664, [(1, 26)])]:
-        cal = model(rounds, "T", budget=budget)
+        cal = model(rounds, "T", limits=_rank_limits(budget=budget))
         for k, size, cost in [(1, demand, 128), (2, 2544, 128), (3, 2406, 0)]:
             cal.add(dict(k=k, scheduled=size, ready=0, n=0, tail=0, replay=cost))
         cal.open(1, 1)
@@ -1762,7 +1769,7 @@ def test_rank_final_window_and_small_residual():
 
 def test_rank_calendar_residents_return_in_submission_order():
     model = load("e2e_decompose.py").RankCalendar
-    cal = model([(i, i, i+2, 0, 1, 1) for i in (1, 2, 3)], "T", budget=15000)
+    cal = model([(i, i, i+2, 0, 1, 1) for i in (1, 2, 3)], "T", limits=_rank_limits(budget=15000))
     # As on rank 7, 4941 starts before 4940. It retains resident priority
     # only until both are resident.
     for k, size, cost in [(1, 8192, 0), (2, 6724, 0), (4940, 21442, 128), (4941, 50336, 0)]:
@@ -1807,12 +1814,12 @@ def test_rank_calendar_order_and_inversions():
     rank = dict(rounds=[[1, 1, None, 0, 0, 0], [2, 2, 3, 0, 32768, 5], [3, 3, 4, 0, 2190, 4]],
                 requests=requests, prompt_order=order)
     data = dict(engine="T", ranks=[rank])
-    audit = model.rank_check(data)[0]["audit"]
+    audit = model.rank_check(data, limits=_rank_limits())[0]["audit"]
     assert audit["same_order"] == 9 and audit["order_exact"] == 1
     assert audit["same"] == 3 and audit["same_release"] == 6
     assert audit["inversions"] == audit["predicted_inversions"] == audit["same_inverted_first"] == 1
     order[2], order[3] = order[3], order[2]
-    audit = model.rank_check(data)[0]["audit"]
+    audit = model.rank_check(data, limits=_rank_limits())[0]["audit"]
     assert audit["same_order"] == 7 and audit["order_exact"] == 0 and audit["same_chunks"] == 6
 
 
@@ -1824,15 +1831,65 @@ def test_rank_rounds_no_client_exports(tmp_path):
         "sent_end_ns=1800000001000000000, requests_end_ns=1800000002000000000)\n")
     (tmp_path/"server.stderr.log").write_text("".join(
         batch(1800000000+i, "Decode", d, running_req=d+1) for i in range(4) for d in range(8)))
-    data = model.rank_rounds(tmp_path, "T", 8, 6, 3)
+    data = model.rank_rounds(tmp_path, "T", _rank_limits(), 3)
     assert data["streams"][3] == [[0, 0, 2000000000, 4, 0, 0], [1, 1000000000, None, 4, 0, 0],
                                   [2, 2000000000, None, 4, 0, 0]]
 
 
 def test_rank_calendar_sparse_activity():
     model = load("e2e_decompose.py").RankCalendar
-    cal = model([(0, 1, 2, 0, 1, 1), (2, 5, 6, 1, 0, 0)], "V")
+    cal = model([(0, 1, 2, 0, 1, 1), (2, 5, 6, 1, 0, 0)], "V", limits=_rank_limits())
     cal.add(dict(k=0, scheduled=1, ready=0, n=1, tail=1))
     cal.open(1, 0)
     assert list(cal.activity()) == [(0, 1, (0, 1, 1), (0, 1, 1), 0), (2, 5, (1, 0, 0), (1, 0, 0), 1)]
     assert cal.audit()["no_pair"] == 1
+
+
+def _rank_inputs(root, engine):
+    from contextlib import closing
+    import sqlite3
+
+    ts = engine == "T"
+    database, links, credits = root/"device", root/"links", root/"credits"
+    summary = dict(engine="tokenspeed" if ts else "vllm", windows_ns=[], profile_ns=[1, 20],
+                   client_prefixes={}, counts={})
+    with closing(sqlite3.connect(database)) as db, closing(sqlite3.connect(credits)) as native, links.open("w") as f:
+        db.executescript("""
+            create table meta(name,value);
+            create table groups(i,window,complete,dispatch_wall_ns);
+            insert into groups values (1,'sending',1,10), (2,'drain',1,20);
+            create table admission(dp,k,credit,first_i,first_row,queue,rid,phase_index);
+            create table launch(dp,i,live,tokens,chunks,host,rows,dispatch);
+        """)
+        db.execute("insert into meta values('summary',?)", (json.dumps(summary),))
+        native.execute("create table attempts(credit, receive_mono_ns, phase_index)")
+        queue = dict(registered=2, release=[1]) if ts else dict(register=[1, 2])
+        host = dict(agreement=[3], commit=4) if ts else dict(schedule=3, update=[3, 4])
+        for dp in range(8):
+            native.execute("insert into attempts values(?,5,1)", (dp,))
+            db.execute("insert into admission values(?,1,?,1,0,?,?,1)", (dp, dp, json.dumps(queue), dp))
+            db.execute("insert into launch values(?,1,1,10,1,?,'[[1,10,\"prompt\"]]',1)", (dp, json.dumps(host)))
+            print(json.dumps(dict(dp=dp, key=1, rid=dp, labels=["profile"], client=None,
+                                  observation=dict(credit=dp, clocks=dict(receive=5, start=1)),
+                                  work=dict(prompt=10, cached=0, replay=0, scheduled=10, chunks=1, rows=0,
+                                            advancing=0, handed=0, cancelled=True),
+                                  service_ns=dict(first=3, last=4, finish=4, admit=2))), file=f)
+        db.commit()
+        native.commit()
+    return database, links, credits
+
+
+def test_rank_observations_use_configured_budget(tmp_path):
+    import pytest
+    model = load("e2e_decompose.py")
+    for engine in ("T", "V"):
+        root = tmp_path/engine
+        root.mkdir()
+        inputs = _rank_inputs(root, engine)
+        path = root/"calendar"
+        with pytest.raises(ValueError, match="rank budget"):
+            model.rank_observations(engine, *inputs, path, limits=_rank_limits(budget=9))
+        assert not path.exists()
+        result = model.rank_observations(engine, *inputs, path, limits=_rank_limits())
+        assert result["counts"]["observed_tokens"] == 80
+        assert json.loads(path.read_bytes())["ranks"][7]["rounds"] == [[1, 3, 4, 0, 10, 1]]
