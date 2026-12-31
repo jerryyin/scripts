@@ -1893,3 +1893,42 @@ def test_rank_observations_use_configured_budget(tmp_path):
         result = model.rank_observations(engine, *inputs, path, limits=_rank_limits())
         assert result["counts"]["observed_tokens"] == 80
         assert json.loads(path.read_bytes())["ranks"][7]["rounds"] == [[1, 3, 4, 0, 10, 1]]
+
+
+def test_rank_permission_overrides_work():
+    import pytest
+    from e2e_decompose import RankCalendar
+
+    rounds = [(1, 10, 20, 1, 0, 0), (2, 20, 30, 1, 2, 1), (4, None, None, 0, 0, 0), (5, 50, 60, 1, 0, 0)]
+    cal = RankCalendar(rounds, "V", limits=_rank_limits(chunk=3, budget=8))
+    assert cal.openings == [(20, 2)]
+    with pytest.raises(ValueError, match="incompatible"):
+        cal.use_permissions({1: "allow"})
+    cal.use_permissions({1: "allow", 2: "defer", 4: "dummy", 5: "allow"})
+    rows = [dict(k=k, scheduled=size, replay=replay, ready=t, n=0, tail=0)
+            for k, size, replay, t in [(1, 12, 0, 10), (2, 3, 2, 20), (3, 2, 0, 20), (4, 1, 0, 20)]]
+    for r in rows:
+        cal.add(r)
+    assert cal.openings == [(10, 1), (20, 2), (50, 5)]
+    cal.open(10, 1)
+    assert cal.open(20, 2) == [rows[1]]
+    assert [r["placed"] for r in rows] == [[(1, 8)], [(2, 3)], [], []]
+    cal.open(50, 5)
+    assert rows[0]["placed"][-1] == (5, 3) and cal.audit()["unsupported"] == 1
+
+
+def test_rank_tokenspeed_group_support():
+    import pytest
+    from e2e_decompose import tokenspeed_groups
+
+    partial = dict(ready=0, first=1, chunks=[[1, 8], [3, 2]])
+    ranks = [dict(rounds=[[1, 1, 2, 0, 0, 0], [2, 2, 3, 1, 0, 0], [3, 3, 4, 1, 0, 0]], requests=[])
+             for _ in range(8)]
+    ranks[6].update(requests=[partial], rounds=[[1, 1, 2, 0, 8, 1], [2, 2, 3, 1, 0, 0], [3, 3, 4, 1, 2, 1]])
+    data = dict(engine="T", ranks=ranks)
+    modes, audit = tokenspeed_groups(data, limits=_rank_limits())
+    assert modes[5] == {1: "group", 2: "unknown", 3: "group"}
+    assert audit["total"] == dict(empty=14, empty_with_demand=0, starts=1, continuations=1, continuation_only=1)
+    ranks[0]["rounds"][1][0] = 4
+    with pytest.raises(ValueError, match="unaligned"):
+        tokenspeed_groups(data, limits=_rank_limits())

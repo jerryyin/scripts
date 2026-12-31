@@ -2160,6 +2160,37 @@ def rank_observations(engine, database, links, credits, path, *, limits):
         return {k: v for k, v in result.items() if k != "ranks"}
 
 
+def tokenspeed_groups(data, *, limits):
+    """Return only proven shared openings. Zero extends on all peers leave the group vote unknown."""
+    ranks = data["ranks"]
+    if data["engine"] != "T" or len(ranks) != limits.ranks:
+        raise ValueError("need all TokenSpeed ranks")
+    groups = {}
+    for peers in zip(*(rank["rounds"] for rank in ranks), strict=True):
+        i = peers[0][0]
+        if any(row[0] != i for row in peers) or i in groups:
+            raise ValueError("unaligned TokenSpeed group")
+        groups[i] = "group" if any(row[5] for row in peers) else "unknown"
+    audits = []
+    for rank in ranks:
+        starts = collections.Counter(r["first"] for r in rank["requests"])
+        ready = sorted(r["ready"] for r in rank["requests"])
+        completed = sorted(r["chunks"][-1][0] for r in rank["requests"])
+        counts = collections.Counter()
+        for i, gate, _, _, _, chunks in rank["rounds"]:
+            if groups[i] == "unknown":
+                continue
+            pending = bisect.bisect_right(ready, gate) - bisect.bisect_left(completed, i)
+            counts.update(empty=int(not chunks), empty_with_demand=int(not chunks and pending > 0),
+                          starts=starts[i], continuations=chunks-starts[i],
+                          continuation_only=int(chunks > 0 and not starts[i]))
+        audits.append(counts)
+    total = collections.Counter()
+    for counts in audits:
+        total.update(counts)
+    return [groups] * limits.ranks, dict(groups=collections.Counter(groups.values()), ranks=audits, total=total)
+
+
 class RankCalendar:
     """One local stream of observed prompt opportunities with simulated admission, chunking and decode occupancy."""
 
@@ -2173,11 +2204,21 @@ class RankCalendar:
         if not rounds or any(a[0] >= b[0] or (a[1] and b[1] and a[1] > b[1]) for a, b in zip(rounds, rounds[1:])):
             raise ValueError("need strictly indexed dispatches in time order")
         self.waiting, self.partial, self.ends = [], collections.deque(), []
+        self.deferred = set()
         self.openings = [(t, i) for i, t, _, _, p, _ in rounds if p]
         self.changed = collections.Counter()
         self.used = {}
         self.requests = []
         self.counts = collections.Counter()
+
+    def use_permissions(self, modes):
+        """Replace work-derived gates on the same local indices for a conditional replay."""
+        valid = {"allow", "defer", "dummy"} if self.engine == "V" else {"group", "unknown"}
+        if modes.keys() != self.done.keys() or not set(modes.values()) <= valid:
+            raise ValueError("incompatible permission calendar")
+        self.deferred = {i for i, mode in modes.items() if mode == "defer"}
+        self.openings = [(t, i) for i, t, end, *_ in self.rounds
+                         if modes[i] not in ("dummy", "unknown") and t is not None and end is not None]
 
     def add(self, row):
         import heapq
@@ -2197,9 +2238,14 @@ class RankCalendar:
         selected, pending, complete = 0, [], []
         deferred = []
         while space > 0 and active+selected < self.limits.slots:
-            if self.partial:
+            if self.partial and i not in self.deferred:
                 row = self.partial.popleft()
             elif self.waiting and self.waiting[0][0] <= t:
+                if i in self.deferred:
+                    # vLLM tests the waiting head before adding prefix replay.
+                    head = self.waiting[0][-1]
+                    if head["scheduled"] - head["replay"] > 1:
+                        break
                 row = heapq.heappop(self.waiting)[-1]
             else:
                 break
@@ -2297,11 +2343,13 @@ class RankCalendar:
         return counts
 
 
-def rank_check(data, *, limits):
+def rank_check(data, *, limits, permissions=None):
     """Test selection given actual rank admission, hit, number of advances and trailing rows, without client scheduling."""
     out = []
-    for rank in data["ranks"]:
+    for dp, rank in enumerate(data["ranks"]):
         clock = RankCalendar(rank["rounds"], data["engine"], limits=limits)
+        if permissions is not None:
+            clock.use_permissions(permissions[dp])
         for r in rank["requests"]:
             clock.add(r)
         order = [] if "prompt_order" in rank else None
