@@ -264,9 +264,15 @@ def vllm(point):
         pid = core[0]["pid"]
         emit = sidecar(side, path / "device", "vllm", dp, pid, "core")
         methods = {}
+        finish = {}
+        base = 998 * NS
         for e in core:
             tag = e["phase"]
-            t = e["mono_ns"] = 998 * NS + e["seq"] * 1000
+            if tag == "send" and e["method"] == "execute_model":
+                finish[e["b"]] = {71: 999, 76: 1000, 81: 1001, 91: 1002, 101: 1003}[e["rpc"]] * NS
+            if tag == "result":
+                base = finish[e["b"]]
+            t = e["mono_ns"] = base + e["seq"] * 1000
             e["wall_ns"] = t
             if tag == "receive":
                 emit("arrival", t + 1, receive=e["seq"], wave=1, requested_rank=None)
@@ -294,7 +300,7 @@ def vllm(point):
                 e.update(start_ns=t - 2, end_ns=t - 1)
                 methods[e["rpc"]] = e["method"]
             elif tag == "result":
-                e.update(get_ns=[t - 20, t - 10], update_ns=t - 9, updated_ns=t - 1)
+                e.update(get_ns=[base, t - 10], update_ns=t - 9, updated_ns=t - 1)
                 for row in e["rows"]:
                     row[2] = row[1]
 
@@ -567,6 +573,18 @@ def test_wrong_peer_or_launch(tmp_path, capsys, bad):
     with pytest.raises(SystemExit):
         run(tmp_path, streams, "vllm", "--qualified-device-tail")
     assert not (tmp_path / "device.db").exists()
+
+
+def test_core_cannot_receive_before_conversion(tmp_path, capsys):
+    streams = vllm(tmp_path)
+    path = tmp_path / "events/events-0-1.jsonl"
+    rows = [json.loads(r) for r in path.read_text().splitlines()]
+    first = next(r for r in rows if r["phase"] == "result")
+    first["get_ns"] = [1001 * NS, 1001 * NS + 24]
+    write(path, rows)
+    with pytest.raises(SystemExit):
+        run(tmp_path, streams, "vllm", "--qualified-device-tail")
+    assert "sample conversion" in capsys.readouterr().err
 
 
 def test_explicit_unread_tail(tmp_path, capsys):

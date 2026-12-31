@@ -888,6 +888,14 @@ class Reader:
                     e["get_ns"] and ordered(*e["get_ns"], e["update_ns"], e["updated_ns"], e["mono_ns"]),
                     "missing or invalid output wait",
                 )
+                # The core can enter its wait before conversion and return before the worker logs its reply.
+                output = self.db.execute("select output from calls where rpc=?", (s["sample_rpc"],)).fetchone()
+                conversion = json.loads(output[0]) if output and output[0] else None
+                require(
+                    conversion
+                    and ordered(s["after"][3], conversion["start_ns"], conversion["end_ns"], e["get_ns"][1]),
+                    "missing or late sample conversion",
+                )
                 rows = []
                 for j, row in enumerate(actual):
                     key, _, n, prompt, drafts, _ = row
