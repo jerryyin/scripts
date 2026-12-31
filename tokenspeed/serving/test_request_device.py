@@ -892,3 +892,14 @@ def test_final_scrape(tmp_path, capsys, offset, logged, ok):
         with pytest.raises(SystemExit):
             run(tmp_path, streams, "vllm")
         assert "without a final warmup scrape" in capsys.readouterr().err
+
+
+def test_abort_queue():
+    e = dict(event="enqueue", seq=7, start_ns=10, anchor=stamp(20), abort=[3, None, 3])
+    assert list(reader._abort_rows(4, e)) == [
+        (4, 7, 0, "enqueue", 3, 10, 20),
+        (4, 7, 1, "enqueue", None, 10, 20),
+        (4, 7, 2, "enqueue", 3, 10, 20),
+    ]
+    with pytest.raises(ValueError, match="invalid abort interval"):
+        list(reader._abort_rows(4, dict(e, event="dequeue", start_ns=21)))
