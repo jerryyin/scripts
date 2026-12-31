@@ -1,0 +1,745 @@
+"""Small DP8 wire fixtures for batch_log request-work. No engine or accelerator imports."""
+
+import json
+import sqlite3
+from contextlib import closing
+
+import pytest
+
+from test_batch_log import _ts_fixture
+from test_vllm_steps import _observer_point, _write_observer_streams
+import batch_log
+import _request_device as reader
+
+
+REV = "a" * 40
+NS = 10**9
+
+
+def stamp(t):
+    return [t, t, t, t]
+
+
+def marker(name, t, **fields):
+    return dict(
+        name=name,
+        stream=1,
+        record_start_ns=[t, t],
+        record_end_ns=[t, t],
+        begin_ns=t,
+        return_ns=t,
+        duration_ms=1.0,
+        offset_ms=0.0,
+        **fields,
+    )
+
+
+def sidecar(streams, path, engine, rank, pid, role):
+    rows = streams[path / f"{role}-{rank}-{pid}.jsonl"] = []
+
+    def emit(tag, t, **data):
+        rows.append(
+            dict(v=1, event=tag, rank=rank, pid=pid, seq=len(rows) + 1, tid=pid, dropped=0, anchor=stamp(t), **data)
+        )
+        if engine == "vllm":
+            rows[-1]["role"] = role
+
+    extra = {} if engine == "vllm" else dict(role="null", dp_rank=rank, capacity=True)
+    emit("open", 1, revision=REV, engine=engine, peers=8, **extra)
+    return emit
+
+
+def credits(point, warm, requests):
+    rt = batch_log._load_request_times_module()
+    path = point / "aiperf/profile_export.jsonl"
+    exports = {r["metadata"]["x_request_id"]: r for r in map(json.loads, path.read_text().splitlines())}
+    kept = []
+    with closing(sqlite3.connect(point / "native")) as db:
+        rt._credit_schema(db)
+        db.execute("create table worker_prefixes(worker primary key,pid,last_seq,shutdown_mono_ns)")
+        for p, bounds in enumerate([warm, batch_log._profile_bounds(point)]):
+            for event, field, t in zip(("phase_start", "sending_stop", "phase_end"), ("start", "stop", "end"), bounds):
+                db.execute(
+                    "insert into events(phase_index,event,data) values(?,?,?)",
+                    (p, event, json.dumps({field + "_ns": t})),
+                )
+        for p, num, rid, cancelled in requests:
+            raw = 0 if p else None
+            phase = "profiling" if p else "warmup"
+            if rid in exports:
+                r = exports[rid]
+                r["metadata"].update(session_num=num, phase_index=raw, benchmark_phase=phase)
+                kept.append(r)
+                db.execute("insert into exports(phase_index,credit,request,included) values(?,?,?,?)", (p, num, rid, p))
+            db.execute(
+                """insert into attempts(phase_index,credit,request,content_count,cancelled,partial)
+                          values(?,?,?,0,?,?)""",
+                (p, num, rid, cancelled, cancelled),
+            )
+            events = dict(
+                issue=dict(phase=phase, raw_phase_index=raw, credit=num, issued_ns=1, corr=rid, turn=0, root=1, seq=1),
+                send=dict(header=rid, start_perf_ns=2, timestamp_ns=2),
+                http_end=dict(
+                    header=rid,
+                    end_perf_ns=3,
+                    first_chunk_perf_ns=None,
+                    last_chunk_perf_ns=None,
+                    ack_perf_ns=2,
+                    chunks=0,
+                    messages=0,
+                    status=200,
+                ),
+                content=dict(arrivals_perf_ns=[], partial=cancelled),
+                receive=dict(worker="w", output_tokens=None),
+            )
+            events["return"] = dict(output_tokens=None)
+            for name, fields in events.items():
+                db.execute(
+                    "insert into events(phase_index,credit,event,data) values(?,?,?,?)",
+                    (p, num, name, json.dumps(dict(event=name, mono_ns=4, **fields))),
+                )
+        db.commit()
+    write(path, kept)
+
+
+def write(path, rows):
+    path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+
+
+def ts(point):
+    streams = _ts_fixture(point)
+    path = point / "events/device"
+    path.mkdir()
+    xid = "12345678-1234-4321-8901-123456789abc"
+    credits(point, (7 * NS, 8 * NS, 9 * NS), [(0, 0, "peer", False), (1, 0, xid, False), (1, 1, "abort", True)])
+    for dp in range(8):
+        pid = 100 + dp
+        control = streams[point / f"events/control-{dp}-{pid}.jsonl"]
+        forward = streams[point / f"events/forward-{dp}-{pid}.jsonl"]
+        emit = sidecar(streams, path, "tokenspeed", dp, pid, "device")
+        if dp in (2, 3):
+            for e in control:
+                if e["index"] == 0:
+                    e["wall_ns"] = e["mono_ns"] = (8 if dp == 2 else 6) * NS
+        for e in control:
+            if e["event"] == "verify" and dp == 0 and e["index"] in (3, 4):
+                e["lengths"] = [2 if e["index"] == 3 else 0]
+        ids = [r["id"] for r in control if r["event"] == "admit"]
+        if ids:
+            emit("forward_admit", 5 * NS, phase="serve", admissions=ids, after_index=0)
+        for g in (1, 2, 3):
+            emit("capture", 10 * NS, graph=g, operations=[dict(name="layer", stream=1)])
+        for i in range(1, 6):
+            f = next(r["forward"] for r in forward if r["forward"] and r["forward"]["index"] == i)
+            a = next(r for r in control if r["event"] == "agreement" and r["index"] == i)
+            t = f["mono_ns"]
+            n = f["rows"]
+            widths = {}
+            ranges = []
+            label = "other_prompt"
+            if i == 4:
+                f["decode"][1] = 96
+                ranges.append(marker("decode", t + 1, graph=3, capacity=96, variant="default", live=n, query_rows=576))
+                label = "decode_96"
+            elif f["prefill"]:
+                ranges.extend(
+                    [
+                        marker("encoder", t + 1, graph=1, capacity=8, live_rows=4),
+                        marker("decoder", t + 1, graph=2, capacity=4, live_rows=1),
+                    ]
+                )
+            if n:
+                p = a["extends"][dp]
+                ranges.append(marker("output_d2h", t + 1))
+                before, after = ((4, 2) if i == 3 else (3, 0)) if not p else (1, 1)
+                widths = dict(
+                    acceptance=dict(
+                        pre_stop=[before],
+                        post_stop=[after],
+                        ended=[int(before != after)],
+                        extends=p,
+                        prefill_outputs=p,
+                        decode_width=6,
+                    )
+                )
+            submit = dict(
+                index=i,
+                live=n,
+                phase="serve",
+                execute_ns=t - 1 if n else None,
+                admissions=[1] * n,
+                before=stamp(t),
+                after=stamp(t + 2),
+                query_rows=576 if i == 4 else None,
+                selection=label,
+                agreement=[a[k] for k in ("tokens", "sizes", "extends")],
+            )
+            emit("submit", t + 2, **submit)
+            emit(
+                "result",
+                t + 6,
+                index=i,
+                error=None,
+                last_pending_ns=t + 3,
+                observed_ns=t + 5,
+                ranges=ranges or [marker("idle", t + 1)],
+                **widths,
+            )
+        if ids:
+            emit("forward_release", 16 * NS, phase="serve", admissions=ids, after_index=5)
+        emit("close", 16 * NS, dispatched=5, counts=dict(decode_96=1, other_prompt=4))
+    return streams
+
+
+def run(point, streams, engine="tokenspeed", *args):
+    for path, rows in streams.items():
+        write(path, rows)
+    return batch_log.request_work_main(
+        [
+            str(point),
+            "--engine",
+            engine,
+            "--ranks",
+            "8",
+            "--verify-rows",
+            "6",
+            "--events-dir",
+            str(point / "events"),
+            "--requests-out",
+            str(point / "requests"),
+            "--credit-db",
+            str(point / "native"),
+            "--device-db",
+            str(point / "device.db"),
+            "--served-revision",
+            REV,
+            "--forced",
+            "3.51",
+            "--replay-window",
+            "2",
+            "--grace-s",
+            "0.25",
+            *args,
+        ]
+    )
+
+
+def test_ts_join(tmp_path, capsys):
+    assert run(tmp_path, ts(tmp_path)) == 0
+    report = json.loads(capsys.readouterr().out)["device"]
+    assert report["counts"]["linked"] == 3
+    assert report["counts"]["cancelled"] == 1
+    assert report["counts"]["never_selected"] == 2
+    assert report["rows"]["verified_device_cut"] == 2 and report["rows"]["discarded_device_cut"] == 3
+    with closing(sqlite3.connect(tmp_path / "device.db")) as db:
+        selected = list(reader.ranges(db, tmp_path / "events", 3, 4))
+        assert len(selected) == 8 and selected[0][3]["acceptance"]["pre_stop"] == [4]
+        assert db.execute(
+            "select i,category,pre_stop,post_stop,retained from members where dp=0 order by i"
+        ).fetchall() == [
+            (1, "prompt", 1, 1, 0),
+            (2, "prompt", 1, 1, 1),
+            (3, "verified", 4, 2, 2),
+            (4, "discarded", 3, 0, 0),
+        ]
+        assert db.execute("select shape,previous,following from neighbors where i=4").fetchone() == ("decode_96", 3, 5)
+        assert db.execute(
+            "select dp,k,first_i,opportunities,upper_ns from admission where phase_index=1 and credit=0"
+        ).fetchone() == (0, 1, 1, 0, NS - 2)
+    rows = [json.loads(r) for r in (tmp_path / "requests").read_text().splitlines()]
+    assert rows[0]["client"]["phase_index"] == 0 and rows[0]["attempt"]["phase_index"] == 1
+
+
+def vllm(point):
+    streams = _observer_point(point, startup=True)
+    path = point / "events"
+    (path / "device").mkdir(parents=True)
+    xid = "12345678-1234-4321-8901-123456789abc"
+    credits(
+        point, (998 * NS, 999 * NS, 999900000000), [(0, 0, "warm", False), (1, 0, xid, False), (1, 1, "server-1", True)]
+    )
+    side = {}
+    for dp in range(8):
+        core, worker = streams[dp, "core"], streams[dp, "worker"]
+        pid = core[0]["pid"]
+        emit = sidecar(side, path / "device", "vllm", dp, pid, "core")
+        methods = {}
+        for e in core:
+            tag = e["phase"]
+            t = e["mono_ns"] = 998 * NS + e["seq"] * 1000
+            e["wall_ns"] = t
+            if tag == "receive":
+                emit("arrival", t + 1, receive=e["seq"], wave=1, requested_rank=None)
+                emit("dequeue", t + 5, receive=e["seq"], wave=1, start_ns=t - 40)
+                emit("enqueue", t + 6, receive=e["seq"], wave=1, start_ns=t + 2)
+                emit("handle", t + 7, receive=e["seq"], wave=1)
+            elif tag == "add":
+                emit("add", t + 1, key=e["seq"], start_ns=t - 5, max_tokens=6, status="WAITING", depths=[0, 1, 0, 0, 0])
+            elif tag == "schedule":
+                e["start_ns"] = t - 10
+                keys = [r[0] for r in e["rows"]]
+                emit(
+                    "plan",
+                    t + 1,
+                    b=e["seq"],
+                    depths=[0, len(keys), 0, 0, 0],
+                    after=[len(keys), 0, 0, 0, 0],
+                    waiting=[keys, [], []],
+                    running=[],
+                    deferred=[],
+                    choices=[],
+                    budget=32768,
+                )
+            elif tag == "send":
+                e.update(start_ns=t - 2, end_ns=t - 1)
+                methods[e["rpc"]] = e["method"]
+            elif tag == "result":
+                e.update(get_ns=[t - 20, t - 10], update_ns=t - 9, updated_ns=t - 1)
+                for row in e["rows"]:
+                    row[2] = row[1]
+
+        def close(e, reason, counts):
+            e["mono_ns"] = e["wall_ns"] = 1005 * NS
+            emit(
+                "close",
+                1005 * NS - 1,
+                primary_seq=e["seq"] - 1,
+                reason=reason,
+                unread=e["pending"],
+                primary_dropped=0,
+                pending_outputs=[],
+                interrupted=None,
+                submitted=sum(counts.values()),
+                results=sum(counts.values()),
+                counts=counts,
+            )
+
+        close(core[-1], "drained", {})
+        pid = worker[0]["pid"]
+        emit = sidecar(side, path / "device", "vllm", dp, pid, "worker")
+        desc = ["FULL", 96, 576, 6, 6, 1]
+        emit("capture", 10, graph=1, kind="manager", desc=desc, operations=[])
+        emit("clock", 998 * NS + 10000, before=stamp(998 * NS - 10000), after=stamp(998 * NS + 10000))
+        counts = {}
+        previous = None
+        t = 990 * NS
+
+        def begin(rpc, method):
+            emit("rpc", t, rpc=rpc, method=method, reply_rank=0)
+
+        def end(rpc, sample=False):
+            emit("produced", t + 1, rpc=rpc, failed=False)
+            emit("rpc_return", t + 2, rpc=rpc, start_ns=t)
+            if sample:
+                emit("get", t + 3, rpc=rpc)
+                output = next(r for r in worker if r["phase"] == "output" and r["rpc"] == rpc)
+                output.update(start_ns=t + 4, end_ns=t + 5)
+            emit("response", t + 6, rpc=rpc, status="SUCCESS", start_ns=t + 5)
+            emit("reply", t + 7, rpc=rpc, input_exception=False, start_ns=t + 2)
+
+        # The first clock is logged at the first successful read, after compile.
+        records = side[path / "device" / f"worker-{dp}-{pid}.jsonl"]
+        clock = records.pop()
+        for e in worker:
+            if e["phase"] != "dispatch":
+                continue
+            d, rpc = e["seq"], e["rpc"]
+            method = methods.get(rpc, "other")
+            dummy = e["dummy"]
+            startup = rpc == 7
+            empty = not dummy and not e["tokens"]
+            timer = None if empty else worker[d]
+            i = timer["i"] if timer else None
+            if startup:
+                t += 1000
+            else:
+                t = (999 if i == 0 else 1000 if i is None else 1000 + i) * NS
+            if rpc != previous:
+                if previous == 7:
+                    t0 = t
+                    t = 997 * NS
+                    end(7)
+                    t = t0
+                if clock and not startup:
+                    records.append(clock)
+                    clock = None
+                begin(rpc, method)
+            previous = rpc
+            e.update(mono_ns=t + 1, wall_ns=t + 1)
+            counts[method] = counts.get(method, 0) + 1
+            sample = timer.get("sample_rpc") if timer else None
+            kw = {}
+            ranges = [marker("iteration", t + 12)]
+            if timer:
+                timer.update(mono_ns=t + 15, wall_ns=t + 15)
+                kw["timer_ns"] = t + 14
+            if sample is not None:
+                kw.update(execute_return=stamp(t + 3), sample_entry=stamp(t + 11), sample_rpc=sample)
+                if not startup:
+                    t += 3
+                    end(rpc)
+                    t += 7
+                    begin(sample, "sample_tokens")
+                    t -= 10
+                ranges.append(marker("sample_tokens", t + 12))
+            votes, descriptors = [], []
+            if i is not None:
+                tokens = [3 if (i, x) in ((0, 2), (1, 0), (2, 1)) else 6 for x in range(8)]
+                n = tokens[dp]
+                timer["graph"] = ["FULL", 1, n, 96, 576]
+                votes = [[tokens, [2] * 8, [6] * 8, [6] * 8, [0] * 8, [1] * 8, [0] * 8]]
+                descriptors = [["target", 1, n, desc, [[576] * 8, 1, False, False]]]
+                ranges.append(marker("full", t + 12, graph=1, desc=desc))
+                pre = n == 3
+                drafts = 0 if pre else 5
+                kw.update(batch=[1, n, 96, 576, drafts, pre, not pre, True])
+                if not dummy:
+                    kw["inputs"] = dict(
+                        order=[0],
+                        slots=[17],
+                        computed=[0],
+                        prefill=[0 if pre else 8],
+                        lengths=[3 if dp else 8],
+                        scheduled=[n],
+                        drafts=[drafts],
+                        as_decode=None,
+                        offsets=[0] + [n] * 96,
+                        logits=[0, 1 + drafts],
+                    )
+            key = dict(dispatch=d, rpc=rpc, i=i)
+            emit(
+                "submit",
+                t + 18,
+                **key,
+                method=method,
+                before=stamp(t + 2),
+                after=stamp(t + 17),
+                dummy=dummy,
+                empty=empty,
+                votes=votes,
+                descriptors=descriptors,
+                **kw,
+            )
+            if sample is not None:
+                key["sample_rpc"] = sample
+            emit("result", t + 20, **key, ranges=ranges, observed_ns=t + 19, last_pending_ns=None, error=None)
+            if not startup:
+                t += 20
+                end(sample or rpc, sample is not None)
+        for e in worker:
+            if e["phase"] in ("device", "output"):
+                e["mono_ns"] = e["wall_ns"] = 1004 * NS + e["seq"]
+        close(worker[-1], "shutdown", counts)
+        for j, r in enumerate(records, 1):
+            r["seq"] = j
+    _write_observer_streams(path, streams)
+    return side
+
+
+def test_vllm_join(tmp_path, capsys):
+    assert run(tmp_path, vllm(tmp_path), "vllm") == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["primary"]["ranks"]["0"]["startup_timers"] == 2
+    assert report["device"]["counts"]["groups"] == 4
+    with closing(sqlite3.connect(tmp_path / "device.db")) as db:
+        sampled = list(reader.ranges(db, tmp_path / "events", 3, 4))
+        assert len(sampled) == 8 and sampled[0][3]["sample_rpc"] == 105
+        assert db.execute("select count(*) from launch where dp=0 and phase='startup'").fetchone() == (3,)
+        assert db.execute("select count(*) from launch where phase='empty'").fetchone() == (1,)
+        assert db.execute("select pre_stop,post_stop,retained from members where dp=0 and i=3").fetchone() == (4, 2, 2)
+        assert db.execute("select first_i,opportunities from admission where dp=0").fetchone() == (1, 0)
+
+
+def event(rows, name, pos=0):
+    return [e for e in rows if e["event"] == name][pos]
+
+
+@pytest.mark.parametrize(
+    "name,change,reason",
+    [
+        ("open", dict(capacity=False), "capacity"),
+        ("open", dict(role=None), "aggregate"),
+        ("open", dict(dp_rank=1), "rank"),
+        ("open", dict(revision="b" * 40), "revision"),
+        ("open", dict(peers=7), "peers"),
+        ("forward_admit", dict(after_index=1), "queue"),
+        ("forward_release", dict(admissions=[2]), "release"),
+        ("capture", dict(graph=4), "generation"),
+        ("capture", dict(operations=[dict(name="layer", error="capture_metadata")]), "capture"),
+        ("submit", dict(phase="startup"), "phase"),
+        ("submit", dict(admissions=[2]), "inactive"),
+        ("submit", dict(live=2), "launch"),
+        ("submit", dict(selection="mixed_full"), "selection"),
+        ("submit", dict(agreement=None), "agreement"),
+        ("submit", dict(execute_ns=None), "execution"),
+        ("submit", dict(anchor=[2, 1, 1, 1]), "bracket"),
+        ("submit", dict(seq=9), "sequence"),
+        ("submit", dict(dropped=1), "drops"),
+        ("result", dict(observed_ns=1), "bracket"),
+        ("result", dict(last_pending_ns=1), "poll"),
+        ("result", dict(error="marker_query"), "observer error"),
+        ("close", dict(counts={}), "histogram"),
+        ("close", dict(dispatched=4), "histogram"),
+    ],
+)
+def test_ts_refuse(tmp_path, capsys, name, change, reason):
+    streams = ts(tmp_path)
+    event(streams[tmp_path / "events/device/device-0-100.jsonl"], name).update(change)
+    with pytest.raises(SystemExit):
+        run(tmp_path, streams, "tokenspeed", "--qualified-device-tail")
+    assert reason in capsys.readouterr().err
+    assert not (tmp_path / "device.db").exists() and not (tmp_path / "requests").exists()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        dict(pre_stop=[1]),
+        dict(post_stop=[1]),
+        dict(ended=[0]),
+        dict(extends=1),
+        dict(prefill_outputs=1),
+        dict(decode_width=5),
+        dict(pre_stop=[7]),
+    ],
+)
+def test_stop_refuse(tmp_path, capsys, change):
+    streams = ts(tmp_path)
+    event(streams[tmp_path / "events/device/device-0-100.jsonl"], "result", 2)["acceptance"].update(change)
+    with pytest.raises(SystemExit):
+        run(tmp_path, streams)
+    assert "stop" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "role,name,change,reason",
+    [
+        ("worker", "rpc", dict(method="execute_model"), "execute RPC"),
+        ("worker", "result", dict(rpc=99), "result key"),
+        ("worker", "submit", dict(dispatch=99), "primary dispatch"),
+        ("worker", "clock", dict(before=stamp(90)), "anchor"),
+        ("worker", "response", dict(status="FAILURE"), "RPC failure"),
+        ("worker", "reply", dict(input_exception=True), "RPC failure"),
+        ("worker", "get", dict(rpc=None), "RPC order"),
+        ("worker", "capture", dict(desc=["FULL", 120, 720, 6, 6, 1]), "generation"),
+        ("worker", "close", dict(primary_seq=0), "closure"),
+        ("worker", "close", dict(pending_outputs=[1]), "closure"),
+        ("core", "close", dict(reason="exit"), "closure"),
+        ("core", "handle", dict(wave=8), "wave"),
+        ("core", "plan", dict(depths=[0] * 5), "plan population"),
+        ("core", "arrival", dict(receive=55), "missing arrival"),
+    ],
+)
+def test_v_refuse(tmp_path, capsys, role, name, change, reason):
+    streams = vllm(tmp_path)
+    pid = 1 if role == "core" else 2
+    event(streams[tmp_path / f"events/device/{role}-0-{pid}.jsonl"], name).update(change)
+    with pytest.raises(SystemExit):
+        run(tmp_path, streams, "vllm", "--qualified-device-tail")
+    assert reason in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("bad", ["votes", "sample", "offset", "graph", "missing", "close", "identity", "phase"])
+def test_wrong_peer_or_launch(tmp_path, capsys, bad):
+    streams = vllm(tmp_path)
+    path = tmp_path / "events/device/worker-1-12.jsonl"
+    rows = streams[path]
+    submit = event(rows, "submit", 2)
+    if bad == "votes":
+        submit["votes"][0][1][0] = 0
+    elif bad == "sample":
+        submit["sample_rpc"] += 1
+    elif bad == "offset":
+        submit["inputs"]["offsets"][1] += 1
+    elif bad == "graph":
+        event(rows, "result", 2)["ranges"].pop()
+    elif bad == "missing":
+        del streams[path]
+    elif bad == "close":
+        rows.pop()
+    else:
+        with closing(sqlite3.connect(tmp_path / "native")) as db:
+            if bad == "identity":
+                db.execute("update attempts set request='wrong' where phase_index=1 and credit=1")
+            else:
+                db.execute("update events set data='{\"stop_ns\":1}' where event='sending_stop'")
+            db.commit()
+    with pytest.raises(SystemExit):
+        run(tmp_path, streams, "vllm", "--qualified-device-tail")
+    assert not (tmp_path / "device.db").exists()
+
+
+def test_explicit_unread_tail(tmp_path, capsys):
+    streams = vllm(tmp_path)
+    path = tmp_path / "events/events-7-72.jsonl"
+    rows = [json.loads(r) for r in path.read_text().splitlines()]
+    assert rows.pop(-2)["i"] == 3
+    rows[-1]["seq"] -= 1
+    rows[-1]["pending"] = [3]
+    write(path, rows)
+    close = streams[tmp_path / "events/device/worker-7-72.jsonl"][-1]
+    close["primary_seq"] -= 1
+    close["unread"] = [3]
+    log = tmp_path / "server.stdout.log"
+    log.write_text("\n".join(log.read_text().splitlines()[:-1]))
+    with pytest.raises(SystemExit):
+        run(tmp_path, streams, "vllm")
+    assert "unread_primary_timers" in capsys.readouterr().err
+    assert run(tmp_path, streams, "vllm", "--qualified-device-tail") == 0
+    summary = json.loads(capsys.readouterr().out)["device"]
+    assert summary["qualified"] == dict(unread_primary_timers=1)
+    with closing(sqlite3.connect(tmp_path / "device.db")) as db:
+        assert db.execute("select complete from groups where i=3").fetchone() == (0,)
+        assert db.execute("select timer_pending,pending from launch where i=3 and dp=7").fetchone() == (1, 0)
+
+
+def test_pending_marker_and_worker_suffix(tmp_path, capsys):
+    streams = ts(tmp_path)
+    rows = streams[tmp_path / "events/device/device-2-102.jsonl"]
+    result = event(rows, "result", -1)
+    release = rows.pop(-2)
+    rows.insert(-2, release)
+    release["anchor"] = result["anchor"]
+    release["seq"], result["seq"] = result["seq"], release["seq"]
+    result.update(error="pending_at_close", observed_ns=None)
+    del result["acceptance"]
+    for r in result["ranges"]:
+        del r["offset_ms"], r["duration_ms"]
+    for r in rows[rows.index(result) :]:
+        r["dropped"] = 1
+    with closing(sqlite3.connect(tmp_path / "native")) as db:
+        db.execute("insert into worker_prefixes values('worker',91,8,42)")
+        db.commit()
+    with pytest.raises(SystemExit):
+        run(tmp_path, streams)
+    assert "pending_markers" in capsys.readouterr().err
+    assert run(tmp_path, streams, "tokenspeed", "--qualified-device-tail") == 0
+    summary = json.loads(capsys.readouterr().out)["device"]
+    assert summary["qualified"] == dict(pending_markers=1, client_worker_prefixes=1)
+    assert summary["counts"]["completed"] == 39 and summary["rows"]["unknown_pre_stop"] == 1
+    with closing(sqlite3.connect(tmp_path / "device.db")) as db:
+        assert db.execute("select pre_stop,post_stop,ended from members where i=5").fetchone() == (None, 1, None)
+
+
+def test_permutation_and_exact_shapes():
+    for n in (29822, 29824, 32768):
+        rows = [[9, 0, n - 6, True, 0, 0], [2, 50, 6, False, 5, 0]]
+        batch = dict(
+            batch=[2, n, 2, 32768, 5, True, False, False],
+            inputs=dict(
+                order=[1, 0],
+                slots=[2, 0],
+                computed=[50, 0],
+                prefill=[50, 0],
+                lengths=[50, 40000],
+                scheduled=[6, n - 6],
+                drafts=[5, 0],
+                as_decode=[False, False],
+                offsets=[0, 6, n],
+                logits=[0, 6, 7],
+            ),
+        )
+        assert reader.inputs(batch, rows, {2: 50, 9: 40000}) == rows[::-1]
+        batch["inputs"]["offsets"][-1] = n + 2
+        with pytest.raises(ValueError):
+            reader.inputs(batch, rows, {2: 50, 9: 40000})
+        label = reader.selection("serve", [[n] * 8, [2] * 8, [1] * 8], None, None)
+        assert label == ("mixed_full" if n == 32768 else "other_prompt")
+    assert reader.selection("serve", [[480] * 8, [80] * 8, [0] * 8], ["default", 120], 720) == "decode_120"
+    assert reader.selection("serve", [[480] * 8, [80] * 8, [0] * 8], ["default", 120], 576) == "other_width"
+
+
+def test_out_of_order_and_distinct_streams(tmp_path, capsys):
+    streams = ts(tmp_path)
+    rows = streams[tmp_path / "events/device/device-0-100.jsonl"]
+    r1, r2 = [event(rows, "result", i) for i in (0, 1)]
+    rows.remove(r1)
+    rows.insert(rows.index(r2) + 1, r1)
+    r1["anchor"] = r2["anchor"]
+    r1["observed_ns"] = r2["observed_ns"]
+    r1["ranges"].append(marker("fork_wait", r1["ranges"][0]["begin_ns"], peer=1))
+    r1["ranges"][-1]["stream"] = 2
+    for j, r in enumerate(rows, 1):
+        r["seq"] = j
+    assert run(tmp_path, streams) == 0
+    with closing(sqlite3.connect(tmp_path / "device.db")) as db:
+        assert db.execute("select result from launch where dp=0 and i=1").fetchone()[0] > r2["seq"]
+        assert db.execute("select hi_ns from launch where dp=0 and i=1").fetchone()[0] == r1["observed_ns"]
+
+
+@pytest.mark.parametrize("bad", ["offset", "clock", "error", "torn", "changed_shape", "pending_interrupted"])
+def test_invalid_markers_or_closure(tmp_path, capsys, bad):
+    streams = ts(tmp_path)
+    path = tmp_path / "events/device/device-0-100.jsonl"
+    rows = streams[path]
+    row = event(rows, "result")
+    if bad == "offset":
+        row["ranges"][0]["offset_ms"] = 1
+    if bad == "clock":
+        row["anchor"][1] += 1000001
+    if bad == "error":
+        row["ranges"][0]["duration_ms"] = -1
+    if bad == "changed_shape":
+        event(rows, "result", 3)["ranges"][0]["graph"] = 1
+    if bad == "pending_interrupted":
+        row.update(error="pending_at_close", dropped=1)
+    if bad == "torn":
+        write(path, streams.pop(path))
+        path.write_bytes(path.read_bytes()[:-1])
+    with pytest.raises(SystemExit):
+        run(tmp_path, streams, "tokenspeed", "--qualified-device-tail")
+    assert not (tmp_path / "requests").exists()
+
+
+def test_shape_counts_adjacent_groups(tmp_path):
+    from types import SimpleNamespace
+
+    with closing(sqlite3.connect(":memory:")) as db:
+        r = reader.Reader(
+            batch_log,
+            db,
+            SimpleNamespace(engine="tokenspeed", served_revision=REV),
+            [("sending", 1, 1000), ("grace", 1000, 2000)],
+        )
+        r.low = r.high = 0
+        for i, cap in enumerate((96, None, 120, 120), 1):
+            for dp in range(8):
+                live = 80 if cap else 2
+                n = 480 if cap else [29822, 29824, 32768, 400, 400, 400, 400, 400][dp]
+                rows = [[k + 1, 6, "verified", 3, 3, 3, 0, 0, k] for k in range(live)]
+                if not cap:
+                    rows[0] = [1, n - 6, "prompt", 1, 1, 1, 0, 0, 0]
+                host = dict(before=stamp(i), after=stamp(i + 1), dispatch_wall=i)
+                db.execute(
+                    """insert into launch values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (
+                        dp,
+                        i,
+                        i,
+                        "serve",
+                        "sending",
+                        1,
+                        2,
+                        i,
+                        i + 1,
+                        0,
+                        0,
+                        live,
+                        n,
+                        int(cap is None),
+                        cap,
+                        cap * 6 if cap else None,
+                        f"decode_{cap}" if cap else "mixed_full",
+                        "[]",
+                        json.dumps(host),
+                        json.dumps(rows),
+                    ),
+                )
+        r.reduce()
+        assert r.counts["local_29822"] == r.counts["local_29824"] == r.counts["local_32768"] == 1
+        assert db.execute("select shape,interior from neighbors order by i").fetchall() == [
+            ("decode_96", 0),
+            ("mixed_full", 1),
+            ("decode_120", 1),
+            ("decode_120", 0),
+        ]
