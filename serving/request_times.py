@@ -1626,18 +1626,61 @@ def service_replay(donor, corpus, calibration, gpus, forced, clock=None):
                 prediction=_feedback_summary(good, counts["manager"]["profiling_stop_ns"], gpus))
 
 
-def service_validation(point, corpus, gpus):
-    """Reduce a held-out client only after forecasting, including graph checks and score denominators."""
+def rank_choices(fit):
+    """Compare consecutive diagnostic visits to each repeated turn, without using a visit to predict itself."""
+    from collections import Counter
+
+    prior, sample = {}, {}
+    counts = Counter()
+    for credit, key, rank, length, hit, replay in fit["samples"]:
+        key = tuple(key)
+        if key in prior:
+            previous, dp, n, h, r = prior[key]
+            counts["repeats"] += 1
+            counts["rank"] += dp == rank
+            counts["length"] += n == length
+            counts["cost"] += n-h+r == length-hit+replay
+            counts["cost_l1"] += abs(n-h+r-(length-hit+replay))
+            if dp == rank and n == length:
+                counts["same_inputs"] += 1
+                counts["different_hit"] += hit != h
+                if not sample and hit != h:
+                    sample = dict(key=key, dp=dp, length=n, before=(previous, h, r), after=(credit, hit, replay))
+        prior[key] = credit, rank, length, hit, replay
+    return dict(counts=counts, example=sample)
+
+
+def rank_validation(point, gpus):
+    """Score the evaluation exports after predictions have been frozen. No corpus or fit needed."""
+    _, stop, good = _service_exports(point)
+    return _feedback_summary(good, stop, gpus)
+
+
+def _service_exports(point):
     from pathlib import Path
 
-    graph, lengths = _agentx_graph(corpus, _agentx_run(point))
     root = Path(point) / "aiperf"
     events = []
     load(root / "profile_export.jsonl", events=events)
     (_, stop), = _PROFILE_SEND.findall((root / "aiperf.log").read_text())
-    observed = _agentx_observed(events, graph, int(stop))
     good = [r for r in events if r["phase"] == "profiling" and not r["error"] and not r["cancelled"]]
-    return dict(graph=observed["counts"], measured=_feedback_summary(good, int(stop), gpus))
+    return events, int(stop), good
+
+
+def rank_errors(prediction, target, repeat=None):
+    """Report absolute residuals in original units and compare production predictions with partner spreads."""
+    keys = ("n", "inputs", "outputs", "span_s", "ttft_p50_s", "ttft_p90_s", "late", "p90_ms",
+            "total_tput_per_gpu", "intvty_p90")
+    return dict(delta={k: prediction[k]-target[k] for k in keys},
+                tests=service_errors(prediction, target, repeat) if repeat else None)
+
+
+def service_validation(point, corpus, gpus):
+    """Reduce a held-out client only after forecasting, including graph checks and score denominators."""
+    graph, lengths = _agentx_graph(corpus, _agentx_run(point))
+    events, stop, good = _service_exports(point)
+    observed = _agentx_observed(events, graph, stop)
+    return dict(graph=observed["counts"], measured=_feedback_summary(good, stop, gpus))
 
 
 def service_errors(prediction, target, repeat):

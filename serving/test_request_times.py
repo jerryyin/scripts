@@ -1168,3 +1168,12 @@ def test_cancelled_decode_without_local_gate():
     cal.open(10, 1)
     audit = model.audit()
     assert audit["unobserved_gate"] == audit["after_return_rows"] == 1
+
+
+def test_rank_transfers_are_one_visit_behind():
+    samples = [(1, ["x", 1], 3, 2000, 1024, 128), (2, ["y", 1], 2, 555, 0, 0),
+               (3, ["x", 1], 3, 2000, 0, 0), (4, ["x", 1], 0, 2000, 0, 0)]
+    result = request_times.rank_choices(dict(samples=samples))
+    assert result["counts"] == dict(repeats=2, rank=1, length=2, cost=1, cost_l1=896,
+                                    same_inputs=1, different_hit=1)
+    assert result["example"]["before"] == (1, 1024, 128)
