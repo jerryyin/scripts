@@ -59,9 +59,8 @@ no server, no TokenSpeed import.
 - RECIPE_SESSION_AFFINITY's port-only values correlation-id-min-load and correlation-id-p2c-tokens keep a session's
   pin but place a new session by load (--policy manual / power_of_two with SMG's assignment flags); amd-tracking's
   values give its records, and the port's refusal of any other value names all four.
-AMD_TRACKING_ROOT names the amd-tracking checkout (lightseekorg/amd-tracking e152d753a10439aa59da424e11bc0bcfea554f2e on
-users/jerryyin/dsv41-mi355-vs-inferencex-consolidated, the port's original since its session-affinity change; at the
-earlier 312e8f3099daeebd3105280acee3369d1f104b16 38 of the 47 tests fail); without it every test is skipped.
+Set AMD_TRACKING_ROOT to lightseekorg/amd-tracking at e152d753a10439aa59da424e11bc0bcfea554f2e
+for comparisons against the original recipes. Only the comparison class needs that checkout.
 """
 
 from __future__ import annotations
@@ -1686,6 +1685,28 @@ class LongPrefillThresholdVariantTest(unittest.TestCase):
             assert_refused(self, petit, env, says)
 
 
+def write_ep8_layout(recipe: Path, change: str) -> None:
+    """Write a DP8 EP8 Petit fixture with one layout change before recipe_main."""
+    layout = (PORT / "tokenspeed-dspark5-dp8ep8-petit.sh").read_text()
+    source = '$(dirname "${BASH_SOURCE[0]}")'
+    assert layout.count(source) == layout.count("recipe_main ") == 1
+    recipe.write_text(layout.replace(source, str(PORT)).replace("recipe_main ", f"{change}\nrecipe_main "))
+
+
+def check_disaggregation(test, gate, settings, flag, mode):
+    with tempfile.TemporaryDirectory() as tmp:
+        recipe = Path(tmp) / f"tokenspeed-dspark5-disagg-{mode}.sh"
+        write_ep8_layout(recipe, f"recipe_insert_after --ep-size --disaggregation-mode {mode}")
+        env = {**gate, **settings}
+        assert_refused(test, recipe, env, f"--disaggregation-mode {mode}: the server refuses {flag} with disaggregation")
+        test.assertEqual(print_argv(recipe, gate).returncode, 0)
+        recipe = Path(tmp) / "tokenspeed-dspark5-disagg-null.sh"
+        write_ep8_layout(recipe, "recipe_insert_after --ep-size --disaggregation-mode null")
+        argv = record(print_argv(recipe, env))["argv"]
+        test.assertIn(flag, argv)
+        test.assertEqual(argv[argv.index("--disaggregation-mode") + 1], "null")
+
+
 class PrefillChunkBalanceVariantTest(unittest.TestCase):
     """RECIPE_PREFILL_CHUNK_BALANCE (the port's own scheduler variant, candidate S1's switch; no amd-tracking needed):
     unset or default changes no byte of any layout's record, with the prefill gate or without; ALPHA or ALPHA:KEEP
@@ -1749,26 +1770,8 @@ class PrefillChunkBalanceVariantTest(unittest.TestCase):
                        {**self.GATE, "RECIPE_PREFILL_CHUNK_BALANCE": "1.5"}, "set the attention-DP prefill gate")
 
     def test_disaggregation_is_refused(self) -> None:
-        """No layout here sets --disaggregation-mode: a layout recipe of this test's own (dp8ep8-petit's with the mode
-        set) shows the refusal, and that null passes."""
-        layout = (PORT / "tokenspeed-dspark5-dp8ep8-petit.sh").read_text()
-        source = 'source "$(dirname "${BASH_SOURCE[0]}")/tokenspeed-dspark5-common.sh"'
-        self.assertIn(source, layout)
-        with tempfile.TemporaryDirectory() as tmp:
-            for mode, says in (("prefill", "--disaggregation-mode prefill: the server refuses --prefill-chunk-balance "
-                                "with disaggregation"), ("null", None)):
-                recipe = Path(tmp) / f"tokenspeed-dspark5-disagg-{mode}.sh"
-                recipe.write_text(layout.replace(source, f'source "{PORT}/tokenspeed-dspark5-common.sh"').replace(
-                    "RECIPE_LAYOUT_PREFILL_CHUNK=1024",
-                    f"recipe_insert_after --ep-size --disaggregation-mode {mode}\nRECIPE_LAYOUT_PREFILL_CHUNK=1024"))
-                env = {**self.GATE, "RECIPE_PREFILL_CHUNK_BALANCE": "1.5"}
-                if says:
-                    assert_refused(self, recipe, env, says)
-                    self.assertEqual(print_argv(recipe, self.GATE).returncode, 0)
-                else:
-                    got = record(print_argv(recipe, env))
-                    self.assertIn("--prefill-chunk-balance", got["argv"])
-                    self.assertEqual(got["argv"][got["argv"].index("--disaggregation-mode") + 1], "null")
+        check_disaggregation(self, self.GATE, {"RECIPE_PREFILL_CHUNK_BALANCE": "1.5"},
+                             "--prefill-chunk-balance", "prefill")
 
 
 class PrefillHoldVariantTest(unittest.TestCase):
@@ -1837,26 +1840,8 @@ class PrefillHoldVariantTest(unittest.TestCase):
                            "RECIPE_PREFILL_HOLD_MS=1000: the prefill hold is the attention-DP prefill gate's")
 
     def test_disaggregation_is_refused(self) -> None:
-        """No layout here sets --disaggregation-mode: a layout recipe of this test's own (dp8ep8-petit's with the mode
-        set) shows the refusal, and that null passes."""
-        layout = (PORT / "tokenspeed-dspark5-dp8ep8-petit.sh").read_text()
-        source = 'source "$(dirname "${BASH_SOURCE[0]}")/tokenspeed-dspark5-common.sh"'
-        self.assertIn(source, layout)
-        with tempfile.TemporaryDirectory() as tmp:
-            for mode, says in (("decode", "--disaggregation-mode decode: the server refuses --prefill-hold-ms "
-                                "with disaggregation"), ("null", None)):
-                recipe = Path(tmp) / f"tokenspeed-dspark5-disagg-{mode}.sh"
-                recipe.write_text(layout.replace(source, f'source "{PORT}/tokenspeed-dspark5-common.sh"').replace(
-                    "RECIPE_LAYOUT_PREFILL_CHUNK=1024",
-                    f"recipe_insert_after --ep-size --disaggregation-mode {mode}\nRECIPE_LAYOUT_PREFILL_CHUNK=1024"))
-                env = {**self.GATE, "RECIPE_PREFILL_HOLD_MS": "1000@1"}
-                if says:
-                    assert_refused(self, recipe, env, says)
-                    self.assertEqual(print_argv(recipe, self.GATE).returncode, 0)
-                else:
-                    got = record(print_argv(recipe, env))
-                    self.assertIn("--prefill-hold-ms", got["argv"])
-                    self.assertEqual(got["argv"][got["argv"].index("--disaggregation-mode") + 1], "null")
+        check_disaggregation(self, self.GATE, {"RECIPE_PREFILL_HOLD_MS": "1000@1"},
+                             "--prefill-hold-ms", "decode")
 
 
 class PrefillCostHoldVariantTest(unittest.TestCase):
@@ -1931,7 +1916,6 @@ class PrefillCostHoldVariantTest(unittest.TestCase):
 
     def test_layout_prerequisites(self) -> None:
         # Exercise layout flags that the stock recipe fixes or leaves at their defaults.
-        layout = self.recipe.read_text().replace('$(dirname "${BASH_SOURCE[0]}")', str(PORT))
         with tempfile.TemporaryDirectory() as tmp:
             recipe = Path(tmp) / self.recipe.name
             for change, reason in (
@@ -1943,7 +1927,7 @@ class PrefillCostHoldVariantTest(unittest.TestCase):
                 ("recipe_insert_after --ep-size --prefill-scheduling-policy short-prefill-first", "fused FIFO mixed batches"),
             ):
                 with self.subTest(change=change):
-                    recipe.write_text(layout.replace("recipe_main ", f"{change}\nrecipe_main "))
+                    write_ep8_layout(recipe, change)
                     assert_refused(self, recipe, {**self.gate, **self.learned}, reason)
 
 
