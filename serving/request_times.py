@@ -2153,6 +2153,21 @@ def _credit_attempt(db, p, key, records):
     db.execute("INSERT INTO attempts VALUES(" + ",".join("?" for _ in values) + ")", values)
 
 
+def credit_frontier(db):
+    """Count manager actions by phase, including turns that never acquired a credit."""
+    from collections import Counter
+
+    phases = [Counter(), Counter()]
+    for i, event, count in db.execute("""select phase_index,event,count(*) from credit.events
+             where phase_index is not null and credit is null group by phase_index,event"""):
+        phases[i][event] = count
+    for counts in phases:
+        counts["deferred_without_close"] = counts["deferred"] - counts["released"] - counts["abandoned"]
+        counts["original_arms"] = counts["arm"] - counts["shift_group"] - counts["shift_all"]
+        _require(counts["original_arms"] == counts["fire"] + counts["timer_cancel"], "timer balance")
+    return phases
+
+
 def credit_clocks(db, attempt):
     """Read a native HTTP attempt from an attached credit database. Return clocks in ns and observed gate delays."""
     i, credit = attempt["phase_index"], attempt["credit"]
@@ -2206,6 +2221,8 @@ def credit_clocks(db, attempt):
                           ("continuation", "submit"), ("arm", "fire")):
         if before in gates and (after in gates or after == "issue"):
             delays[before + "_to_" + after] = gates.get(after, issue["mono_ns"]) - gates[before]
+    if "fire_to_submit" in delays and "join_release" not in gates:
+        delays["fire_to_submit_without_join"] = delays["fire_to_submit"]
     if "continuation" in gates:
         prev = db.execute("""select receive_mono_ns from credit.attempts
                              where phase_index=? and corr=? and turn=?""", (i, issue["corr"], issue["turn"]-1)).fetchone()
