@@ -1487,8 +1487,11 @@ class RankForecast:
                     audit["cancelled"] += 1
                     audit["after_return_tokens"] += sum(v for i, v in r["placed"] if times[i] > r["returned"])
                     if "final" in r:
-                        audit["after_return_rows"] += sum(times.get(i, -1) > r["returned"]
-                                                          for i in range(r["final"]+1, r["release_index"]+1))
+                        for i in range(r["final"]+1, min(r["release_index"], cal.rounds[-1][0])+1):
+                            if times.get(i) is None:
+                                audit["unobserved_gate"] += 1
+                            elif times[i] > r["returned"]:
+                                audit["after_return_rows"] += 1
                 if "release_index" in r:
                     audit["beyond"] += max(0, r["release_index"]-cal.rounds[-1][0])
             audits.append(audit)

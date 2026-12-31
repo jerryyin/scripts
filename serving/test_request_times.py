@@ -1157,3 +1157,14 @@ def test_rank_forecast_callbacks(tmp_path):
     assert first["returned"] == second["credit"] == 12*sec
     assert second["cancelled"] and second["returned"] == 3630*sec+3_000_000
     assert model.audit()["after_return_tokens"] == 64
+
+
+def test_cancelled_decode_without_local_gate():
+    fit = dict(engine="V", counts={}, samples=[], delays={})
+    rounds = [[1, 10, 20, 0, 5, 1], [2, None, None, 0, 0, 0], [3, 30, 40, 1, 0, 0]]
+    model = request_times.RankForecast(fit, dict(engine="V", streams=[rounds]*8), 42)
+    cal = model.calendars[0]
+    cal.add(dict(k=0, scheduled=5, ready=1, cancelled=True, returned=15, n=2, tail=0, hit=0, replay=0))
+    cal.open(10, 1)
+    audit = model.audit()
+    assert audit["unobserved_gate"] == audit["after_return_rows"] == 1
