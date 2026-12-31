@@ -586,7 +586,7 @@ def test_agentx_missing_draw_across_wrap():
     assert not request_times._agentx_draws(draws, list("abcd"), 1, 1, {})["aligned"]
 
 
-def _credit_fixture(tmp_path, cancel="partial"):
+def _credit_fixture(tmp_path, cancel="partial", *, native=False):
     """One launch. The same worker gets credit zero in both phases."""
     w, tm = "worker_1234abcd", "timing_manager"
     streams = {"controller": [], tm: [], w: []}
@@ -718,6 +718,8 @@ def _credit_fixture(tmp_path, cancel="partial"):
     emit(tm, "arm", **timer, group="a")
     emit(tm, "shift_all", **timer, replacement=10, shift_s=0.1, target_s=0.1)
     timer.update(handle=10, when_s=None)
+    if native:
+        emit(tm, "arm", **timer, group="a")
     emit(tm, "fire", **timer)
     emit(tm, "submit", **child)
     emit(tm, "frontier", **child, paused=False, predecessors=[["A", 0, False]])
@@ -758,9 +760,12 @@ def _credit_fixture(tmp_path, cancel="partial"):
     if cancel == "partial":
         finish(last, cancelled=True, late=True)
     emit(tm, "worker_shutdown", worker=w)
-    for service, stream in streams.items():
+    for service, stream in reversed(streams.items()):
+        if native and service == "controller":
+            emit(service, "kill_request", child=w, child_pid=pids[w])
         emit(service, "shutdown", dropped=0)
-        emit(service, "end", previous=len(stream), dropped=0, perf_ns=now + 90)
+        if not native or service != w:
+            emit(service, "end", previous=len(stream), dropped=0, perf_ns=now + 90)
     paths = tmp_path / "credit-events"
     paths.mkdir()
     marks = {r["event"]: r for r in streams[tm] if r["phase_index"] == 1}
@@ -769,6 +774,16 @@ def _credit_fixture(tmp_path, cancel="partial"):
         "Sent cancellation requests for 1 in-flight credits across 1 workers\n"
         f"PhaseRecordsStats(phase=CreditPhase.PROFILING, phase_index=1, start_ns={marks['phase_start']['start_ns']}, "
         f"sent_end_ns={marks['sending_stop']['stop_ns']}, requests_end_ns={marks['phase_end']['end_ns']})\n")
+    if native:
+        for stream in streams.values():
+            for row in stream:
+                row["phase_index"] = 0 if row["phase"] == "profiling" else None
+        for row in exports:
+            md = row["metadata"]
+            md["phase_index"] = 0 if md["benchmark_phase"] == "profiling" else None
+        with (tmp_path / "aiperf.log").open("a") as log:
+            log.write(f"Registered Worker (id: '{w}')\n"
+                      "Service worker process (pid: 3) still alive after bus shutdown grace; killing\n")
     return streams, exports
 
 
@@ -972,3 +987,45 @@ def test_credit_events_timer_identity_with_reuse():
     assert request_times._credit_timer(live, dict(timer, event="arm", seq=13)) == 13
     assert request_times._credit_timer(live, dict(timer, event="fire", seq=14, loop_s=12)) == 13
     assert not live
+
+
+def test_credit_events_native_phase_and_roster(tmp_path):
+    import pytest
+
+    assert request_times._credit_phase("warmup", None) == 0
+    assert request_times._credit_phase("profiling", 0) == 1
+    assert request_times._credit_phase(None, None) is None
+    for pair in [("warmup", 0), ("profiling", None), ("profiling", False), ("profiling", 1)]:
+        with pytest.raises(ValueError, match="native phase"):
+            request_times._credit_phase(*pair)
+
+    path = tmp_path / "aiperf.log"
+    path.write_text("Registered Worker (id: 'worker_9e363326')\n"
+                    "PhaseRecordsStats(phase=CreditPhase.PROFILING, phase_index=0, profiling_index=0, "
+                    "phase_name='profiling', phase_kind='profiling', start_ns=1798673352944478173, "
+                    "sent_end_ns=1798676952945398241, requests_end_ns=1798676992946196432\n")
+    phases = [{}, dict(start_ns=1798673352944478173, stop_ns=1798676952945398241, end_ns=1798676992946196432)]
+    assert request_times._credit_log(path, phases, {"worker_9e363326"}, [], native=True) == 1
+    with pytest.raises(ValueError, match="roster"):
+        request_times._credit_log(path, phases, {"worker_9e363326", "worker_837931e9"}, [], native=True)
+
+
+def test_native_replacement_and_kill(tmp_path):
+    import pytest
+
+    for case in ("valid", "replacement arm", "invalid kill"):
+        root = tmp_path / case
+        root.mkdir()
+        streams, exports = _credit_fixture(root, native=True)
+        if case == "replacement arm":
+            next(r for r in streams["timing_manager"] if r["event"] == "arm" and r["handle"] == 10)["handle"] = 9
+        elif case == "invalid kill":
+            next(r for r in streams["controller"] if r["event"] == "kill_request")["child_pid"] = 4
+        args = _write_credit_fixture(root, streams, exports)
+        if case == "valid":
+            summary = request_times.credit_lifecycle(*args, native=True)
+            assert summary["prefix_only"]["worker_1234abcd"][0] == 3
+        else:
+            with pytest.raises(ValueError, match=case):
+                request_times.credit_lifecycle(*args, native=True)
+            assert not args[2].exists()
