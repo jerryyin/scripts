@@ -114,7 +114,7 @@ create table missing(dp,role,left_seq,event,k,primary key(dp,role,event,k)) with
 create table unsupported(dp,i,dispatch,submit,timer,primary key(dp,i)) without rowid;
 create table source(dp,role,seq,event,byte,mono,wall,primary key(dp,role,seq)) without rowid;
 create table graph(dp,g,seq,kind,descriptor,signature,primary key(dp,g)) without rowid;
-create table launch(dp,dispatch,i,phase,window,submit,result,lo_ns,hi_ns,pending,timer_pending,
+create table launch(dp,dispatch,i integer,phase,window,submit,result,lo_ns,hi_ns,pending,timer_pending,
                     live,tokens,chunks,capacity,padded,selection,graphs,host,rows,
                     primary key(dp,dispatch),unique(dp,i)) without rowid;
 create table admission(dp,k,rid,phase_index,credit,kind,queue,first_i,first_row,opportunities,
@@ -1258,14 +1258,22 @@ class Reader:
         db.execute("insert into meta values('summary',?)", (packed(self.summary),))
 
 
-def trace_candidates(db):
-    """Return each observed work key and a set of reasons to exclude its three-group neighborhood."""
-    issues, keys = {}, {}
-    rows = db.execute("""
+# Earlier launch tables have no affinity on i. Drop the INTEGER affinity on the
+# other side too so SQLite can probe by_index without coercing stored keys.
+_TRACE_GROUPS = """
         select g.i,g.shape,g.window,g.complete,g.previous,g.following,g.interior,
                count(l.dp),min(l.dp),max(l.dp),sum(l.pending),sum(l.timer_pending),
                max(l.phase='startup'),max(l.window!='sending')
-        from neighbors g left join launch l on g.i=l.i group by g.i order by g.i""")
+        from neighbors g left join launch l on +g.i=l.i group by g.i order by g.i"""
+
+
+def trace_candidates(db):
+    """Return each observed work key and a set of reasons to exclude its three-group neighborhood."""
+    issues, keys = {}, {}
+    for table in ("groups", "launch"):
+        require(db.execute(f"select 1 from {table} where typeof(i)!='integer' limit 1").fetchone() is None,
+                f"non-integer {table} index")
+    rows = db.execute(_TRACE_GROUPS)
     for i, shape, window, complete, prev, nxt, interior, n, low, high, pending, timer, startup, outside in rows:
         reasons = issues[i] = set()
         if (n, low, high) != (8, 0, 7):

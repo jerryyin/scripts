@@ -268,3 +268,25 @@ def test_wrong_width_cannot_keep_the_shape(tmp_path):
         db.commit()
     with pytest.raises(ValueError, match="inconsistent service work"):
         paired.run(kc, args)
+
+
+@pytest.mark.parametrize("legacy", [True, False])
+def test_indexed_peers(tmp_path, monkeypatch, legacy):
+    if legacy:
+        monkeypatch.setattr(device, "_SCHEMA", device._SCHEMA.replace("dispatch,i integer,phase", "dispatch,i,phase"))
+    database, *_ = fixture(tmp_path)
+    with closing(sqlite3.connect(database)) as db:
+        assert db.execute("select type from pragma_table_info('launch') where name='i'").fetchone()[0] == (
+            "" if legacy else "INTEGER")
+        plan = [r[-1] for r in db.execute("explain query plan " + device._TRACE_GROUPS)]
+        assert any("SEARCH l USING INDEX by_index (i=?)" in row for row in plan), plan
+        db.execute("update launch set timer_pending=1 where dp=1 and i=1")
+        db.execute("delete from launch where dp=6 and i=5")
+        old = device._TRACE_GROUPS.replace("+g.i=l.i", "g.i=l.i")
+        assert list(db.execute(device._TRACE_GROUPS)) == list(db.execute(old))
+        assert list(device.trace_candidates(db)) == [
+            (2, "decode_96", {"pending"}), (3, "mixed_full", set()), (4, "decode_120", {"missing_peer"})]
+        for value in (None, 1.5, b"3", "3" if legacy else "3a"):
+            db.execute("update launch set i=? where dp=0 and dispatch=3", (value,))
+            with pytest.raises(ValueError, match="non-integer launch index"):
+                list(device.trace_candidates(db))
