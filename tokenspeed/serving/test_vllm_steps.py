@@ -872,11 +872,63 @@ def _write_observer_streams(point, streams):
         path.write_text("".join(json.dumps(row) + "\n" for row in rows))
 
 
-def _join_events(point, streams):
+def _join_events(point, streams, *options):
     _write_observer_streams(point, streams)
     return batch_log.request_work_main([str(point), "--engine", "vllm", "--ranks", "8", "--verify-rows", "6",
                                         "--events-dir", str(point), "--requests-out",
-                                        str(point / "requests"), "--batches-out", str(point / "batches")])
+                                        str(point / "requests"), "--batches-out", str(point / "batches"), *options])
+
+
+def _drained_prefix(point):
+    streams = _observer_point(point, startup=True)
+    streams[0, "core"][-1].update(phase="finish", rows=[], reason="FINISHED_ABORTED")
+    profile = point / "aiperf/profile_export.jsonl"
+    profile.write_text("".join(profile.read_text().splitlines(True)[:2]))
+    return streams
+
+
+def test_observer_qualified_prefix(tmp_path, capsys):
+    import pytest
+    streams = _drained_prefix(tmp_path)
+    with pytest.raises(SystemExit):
+        _join_events(tmp_path, streams)
+    assert "missing close" in capsys.readouterr().err
+    assert _join_events(tmp_path, streams, "--qualified-prefix") == 0
+    got = json.loads(capsys.readouterr().out)
+    assert got["counts"]["uncertified_cores"] == 1
+    assert not got["ranks"]["0"]["core_close"] and got["ranks"]["1"]["core_close"]
+    assert got["coverage"]["sending"]["dummies"] == 20
+    req = json.loads((tmp_path / "requests").read_text().splitlines()[0])
+    assert req["spans"] == [[2, 4]] and req["draws"] == [3, 4]
+    assert req["handed"] == req["kept"] == [3, 2]
+    assert req["chunks"][0][:3] == [1, 5, 3]
+
+
+def test_observer_prefix_requires_independent_closure_and_unique_links(tmp_path, capsys):
+    import pytest
+    for i, (role, phase, changes, message) in enumerate([
+        ("worker", "close", None, "missing close"),
+        ("core", "finish", None, "missing close"),
+        ("core", "finish", dict(wall_ns=1004000000000), "missing close"),
+        ("core", "finish", dict(dropped=1), "drops"),
+        ("core", "result", dict(seq=55), "sequence"),
+        ("core", "add", dict(previous=1), "ambiguous receive"),
+        ("core", "receive", dict(external="warm"), "ambiguous client"),
+        ("core", "result", dict(rows=[]), "result membership"),
+    ]):
+        point = tmp_path / str(i)
+        point.mkdir()
+        streams = _drained_prefix(point)
+        rows = streams[0, role]
+        row = next(r for r in rows if r["phase"] == phase)
+        if changes is None:
+            rows.remove(row)
+        else:
+            row.update(changes)
+        with pytest.raises(SystemExit):
+            _join_events(point, streams, "--qualified-prefix")
+        assert message in capsys.readouterr().err
+        assert not (point / "requests").exists()
 
 
 def test_observer_indexed_exposure(tmp_path, capsys):
