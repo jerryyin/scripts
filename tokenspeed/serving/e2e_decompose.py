@@ -2106,7 +2106,7 @@ def rank_observations(engine, database, links, credits, path, *, limits):
                 rank["prompt_order"] = []
             else:
                 first = min(r["first"] for r in req.values())
-            cancel = min(r["receipt"] for r in req.values() if r["cancel"])
+            cancel = min((r["receipt"] for r in req.values() if r["cancel"]), default=math.inf)
             for i, live, tokens, chunks, host, rows in db.execute(
                     "select i,live,tokens,chunks,host,rows from launch where dp=? and i between ? and ? order by dispatch",
                     (d, first, last_profile)):

@@ -1845,7 +1845,7 @@ def test_rank_calendar_sparse_activity():
     assert cal.audit()["no_pair"] == 1
 
 
-def _rank_inputs(root, engine):
+def _rank_inputs(root, engine, cancel_at):
     from contextlib import closing
     import sqlite3
 
@@ -1857,23 +1857,27 @@ def _rank_inputs(root, engine):
         db.executescript("""
             create table meta(name,value);
             create table groups(i,window,complete,dispatch_wall_ns);
-            insert into groups values (1,'sending',1,10), (2,'drain',1,20);
+            insert into groups values (1,'sending',1,10), (2,'grace',1,15), (3,'drain',1,20);
             create table admission(dp,k,credit,first_i,first_row,queue,rid,phase_index);
             create table launch(dp,i,live,tokens,chunks,host,rows,dispatch);
         """)
         db.execute("insert into meta values('summary',?)", (json.dumps(summary),))
         native.execute("create table attempts(credit, receive_mono_ns, phase_index)")
-        queue = dict(registered=2, release=[1]) if ts else dict(register=[1, 2])
+        queue = dict(registered=2, release=[2]) if ts else dict(register=[1, 2])
         host = dict(agreement=[3], commit=4) if ts else dict(schedule=3, update=[3, 4])
+        decode = dict(agreement=[5], commit=6) if ts else dict(schedule=5, update=[5, 6])
+        rows = [[1, 6, "verified" if ts else "handed"]]
         for dp in range(8):
-            native.execute("insert into attempts values(?,5,1)", (dp,))
+            receipt = cancel_at.get(dp, 7)
+            native.execute("insert into attempts values(?,?,1)", (dp, receipt))
             db.execute("insert into admission values(?,1,?,1,0,?,?,1)", (dp, dp, json.dumps(queue), dp))
             db.execute("insert into launch values(?,1,1,10,1,?,'[[1,10,\"prompt\"]]',1)", (dp, json.dumps(host)))
+            db.execute("insert into launch values(?,2,1,6,0,?,?,2)", (dp, json.dumps(decode), json.dumps(rows)))
             print(json.dumps(dict(dp=dp, key=1, rid=dp, labels=["profile"], client=None,
-                                  observation=dict(credit=dp, clocks=dict(receive=5, start=1)),
-                                  work=dict(prompt=10, cached=0, replay=0, scheduled=10, chunks=1, rows=0,
-                                            advancing=0, handed=0, cancelled=True),
-                                  service_ns=dict(first=3, last=4, finish=4, admit=2))), file=f)
+                                  observation=dict(credit=dp, clocks=dict(receive=receipt, start=1)),
+                                  work=dict(prompt=10, cached=0, replay=0, scheduled=10, chunks=1, rows=1,
+                                            advancing=1, handed=1, cancelled=dp in cancel_at),
+                                  service_ns=dict(first=3, last=6, finish=6, admit=2))), file=f)
         db.commit()
         native.commit()
     return database, links, credits
@@ -1885,14 +1889,75 @@ def test_rank_observations_use_configured_budget(tmp_path):
     for engine in ("T", "V"):
         root = tmp_path/engine
         root.mkdir()
-        inputs = _rank_inputs(root, engine)
+        inputs = _rank_inputs(root, engine, dict.fromkeys(range(8), 5))
         path = root/"calendar"
         with pytest.raises(ValueError, match="rank budget"):
             model.rank_observations(engine, *inputs, path, limits=_rank_limits(budget=9))
         assert not path.exists()
         result = model.rank_observations(engine, *inputs, path, limits=_rank_limits())
         assert result["counts"]["observed_tokens"] == 80
-        assert json.loads(path.read_bytes())["ranks"][7]["rounds"] == [[1, 3, 4, 0, 10, 1]]
+        assert json.loads(path.read_bytes())["ranks"][7]["rounds"] == [[1, 3, 4, 0, 10, 1], [2, 5, 6, 1, 0, 0]]
+
+
+def _check_rank_returns(tmp_path, engine):
+    from e2e_decompose import rank_observations
+
+    # The prompt starts at 3 and decode at 5. Neither counts at equality.
+    for name, cancel_at, tokens, rows in [
+        ("all", dict.fromkeys(range(8), 2), 80, 8),
+        ("none", {}, 0, 0),
+        ("mixed", {1: 2, 3: 3, 5: 5}, 10, 2),
+    ]:
+        root = tmp_path/name
+        root.mkdir()
+        path = root/"calendar"
+        inputs = _rank_inputs(root, engine, cancel_at)
+        counts = rank_observations(engine, *inputs, path, limits=_rank_limits())["counts"]
+        assert counts["requests"] == counts["observed_chunks"] == counts["observed_rows"] == 8
+        assert counts["observed_tokens"] == counts["scheduled"] == 80
+        assert counts["cancelled"] == counts["late_finish"] == len(cancel_at)
+        assert (counts["after_return_tokens"], counts["after_return_rows"]) == (tokens, rows)
+        ranks = json.loads(path.read_bytes())["ranks"]
+        assert len(ranks) == 8
+        for dp, rank in enumerate(ranks):
+            request, = rank["requests"]
+            assert request["cancel"] == (dp in cancel_at)
+            assert request["chunks"] == [[1, 10]]
+            assert rank["rounds"] == [[1, 3, 4, 0, 10, 1], [2, 5, 6, 1, 0, 0]]
+            if engine == "T":
+                assert rank["prompt_order"] == [[1, 1, 10]]
+
+
+def test_rank_observations_tokenspeed_returns(tmp_path):
+    _check_rank_returns(tmp_path, "T")
+
+
+def test_rank_observations_vllm_returns(tmp_path):
+    _check_rank_returns(tmp_path, "V")
+
+
+def test_rank_observations_invalid_launch(tmp_path):
+    from contextlib import closing
+    import sqlite3
+    import pytest
+    from e2e_decompose import rank_observations
+
+    for engine in ("T", "V"):
+        for name, cancel_at in [("all", dict.fromkeys(range(8), 5)), ("none", {})]:
+            for sql, message in [
+                ("""update launch set host='{"agreement":[null]}' where i=2""", "missing schedule"),
+                ("update admission set first_row=1", "invalid first use"),
+            ]:
+                root = tmp_path/engine/name/message
+                root.mkdir(parents=True)
+                inputs = _rank_inputs(root, engine, cancel_at)
+                path = root/"calendar"
+                with closing(sqlite3.connect(inputs[0])) as db:
+                    db.execute(sql)
+                    db.commit()
+                with pytest.raises(ValueError, match=message):
+                    rank_observations(engine, *inputs, path, limits=_rank_limits())
+                assert not path.exists()
 
 
 def test_rank_permission_overrides_work():
