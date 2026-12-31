@@ -1397,3 +1397,77 @@ def join(owner, a, windows):
         os.link(database, a.device_db)
         os.link(requests, a.requests_out)
         return dict(device=reader.summary, primary=primary)
+
+
+def _transitions(db, dp, records, window):
+    active, waiting, selected = set(), set(), set()
+    for e in records:
+        tag, seq = e["phase"], e["seq"]
+        changes = []
+        if tag == "add":
+            changes.append(("add", seq, e["prompt"], None))
+        elif tag == "schedule":
+            for k in e["preempted"]:
+                changes.append(("preempt", k, None, None))
+            for k, retries, replay, cache in e["admitted"]:
+                changes.append(("select", k, replay, packed(cache)))
+            for k, ctx, n, prompt, *_ in e["rows"]:
+                if prompt:
+                    changes.append(("later" if k in selected else "first", k, n, ctx))
+                    selected.add(k)
+        elif tag == "finish":
+            changes.extend(("release", k, None, e["reason"]) for k, _ in e["rows"])
+        elif tag == "result":
+            changes.extend(("release", row[0], None, row[6]) for row in e["rows"] if row[6])
+            changes.extend(("release", k, None, reason) for k, _, _, reason in e["extra"] if reason)
+        for j, (action, k, n, detail) in enumerate(changes):
+            if action == "add":
+                require(k not in active | waiting, "duplicate add")
+                waiting.add(k)
+            elif action == "select":
+                waiting.remove(k)
+                active.add(k)
+            elif action == "preempt":
+                active.remove(k)
+                waiting.add(k)
+            elif action == "release":
+                (active if k in active else waiting).remove(k)
+                selected.discard(k)
+            else:
+                require(k in active, "chunk without selection")
+            db.execute("insert into transition values(?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (dp, seq, j, e["mono_ns"], e["wall_ns"], window(e["wall_ns"]), k, action, n, detail,
+                        len(waiting), len(active)))
+    require(not active and not waiting and not selected, "unreleased population")
+
+
+def vllm_population(owner, events, db, windows):
+    """Index primary transitions and observed plan occupancy. Use with a verified request-work read of the same streams."""
+    db.executescript("""
+        create table transition(dp,seq,pos,mono,wall,window,k,action,n,detail,waiting,active,
+                                primary key(dp,seq,pos)) without rowid;
+        create index by_request on transition(dp,k,seq);
+        create table plan(dp,b,seq,window,hold,capacity,slots,budget,running,waiting,kv,async_kv,deferred,
+                          after_running,after_waiting,allocations,failed,primary key(dp,b)) without rowid;
+        create table policy(dp,seq,window,rpc,reason,hold,primary key(dp,seq)) without rowid;
+    """)
+
+    def window(wall):
+        return owner._observer_window(windows, wall)
+
+    for dp in range(8):
+        path, = (events / "device").glob(f"core-{dp}-*.jsonl")
+        primary = events / path.name.replace("core-", "events-")
+        _transitions(db, dp, owner._observer_events(primary, dp, "core", Counter()), window)
+        with path.open("rb") as stream:
+            for e in map(json.loads, stream):
+                when = window(e["anchor"][1])
+                if e["event"] == "plan":
+                    allocations = [choice[-1] for choice in e["choices"] if choice[0] == "slots"]
+                    db.execute("insert into plan values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                               (dp, e["b"], e["seq"], when, e["hold"], e["capacity"], e["slots"], e["budget"],
+                                *e["depths"], *e["after"][:2], len(allocations), allocations.count(False)))
+                elif e["event"] == "hold":
+                    db.execute("insert into policy values(?,?,?,?,?,?)",
+                               (dp, e["seq"], when, e["rpc"], e["reason"], e["hold"]))
+    db.commit()
