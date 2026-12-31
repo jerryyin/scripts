@@ -294,7 +294,12 @@ Run separately on each engine after a [paired capture](../../profiling/README.md
 
 ```bash
 set -euo pipefail
-python3 "$TK/tokenspeed/step-timing/kernel_components.py" --paired-device "$DEVICE_DB" "$EVENTS" "$CAPTURE" "$OUT"
+case "$ENGINE" in
+    tokenspeed) parts=parts-ts-dp8ep8.json ;;
+    vllm) parts=parts-vllm-dep8-ee51a202.json ;;
+    *) exit 2 ;;
+esac
+python3 "$TK/tokenspeed/step-timing/kernel_components.py" --parts "$TK/tokenspeed/step-timing/$parts" --paired-device "$DEVICE_DB" "$EVENTS" "$CAPTURE" "$OUT"
 ```
 
 * `coverage.json` is written last. Check `device` for the original windows, phase and shape denominators, pending, startup and qualified tails. Each `centers` row gives index, work key and exclusion reasons. `candidates` counts the three keys before filtering windows and neighbors. `kept` counts fully supported centers. Missing keys have zero support. `rejected_centers` counts each reason once per center and reasons can overlap. `failures` gives the first failed profiler check per attempted index and rank, counted in `rejected_launches`. `trace` includes all indexed kernels, event barriers, graphs, copies, orphan activities, duplicate correlations and launch or memcpy APIs with no recorded kernel or copy, across that process's whole capture. An API without a device child can be a host copy. A missing or damaged primary join is fatal upstream.

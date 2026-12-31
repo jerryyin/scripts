@@ -15,6 +15,8 @@ sys.path.insert(0, str(Path(__file__).parent))
 import kernel_components as kc
 import _paired_trace as paired
 
+PARTS = {"tokenspeed": Path(__file__).with_name("parts-ts-dp8ep8.json"),
+         "vllm": Path(__file__).with_name("parts-vllm-dep8-ee51a202.json")}
 device = kc._load_owner("tokenspeed/serving", "_request_device")
 
 # Only consumed fields of RocPD. Native PID and TID deliberately differ from their SQLite keys.
@@ -77,8 +79,8 @@ def fixture(root, engine="tokenspeed"):
     role = "device" if ts else "worker"
     with closing(sqlite3.connect(database)) as db:
         batch = kc._load_owner("tokenspeed/serving", "batch_log")
-        reader = device.Reader(batch, db, SimpleNamespace(engine=engine, served_revision="a"*40),
-                               [("sending", 1000, 9000)])
+        options = SimpleNamespace(engine=engine, served_revision="a"*40, device_local_tokens=(29822, 29824, 32768))
+        reader = device.Reader(batch, db, options, [("sending", 1000, 9000)])
         reader.low, reader.high = 499, 500
         for dp in range(8):
             pid = dp + 100
@@ -126,9 +128,10 @@ def fixture(root, engine="tokenspeed"):
 @pytest.mark.parametrize("engine", ["tokenspeed", "vllm"])
 def test_triples(tmp_path, engine):
     args = fixture(tmp_path, engine)
-    subprocess.run([sys.executable, kc.__file__, "--paired-device", *args], check=True)
+    subprocess.run([sys.executable, kc.__file__, "--parts", PARTS[engine], "--paired-device", *args], check=True)
     out = args[-1]
     doc = json.loads((out/"coverage.json").read_text())
+    assert doc["parts"] == PARTS[engine].name
     assert doc["kept"] == {"decode_96": 1, "mixed_full": 1, "decode_120": 1}
     assert doc["groups"] == [1, 2, 3, 4, 5]
     with gzip.open(out/"launches.jsonl.gz") as f:
@@ -174,7 +177,7 @@ def test_bad_child(tmp_path, change, reason):
     with closing(sqlite3.connect(args[2]/"100.db")) as db:
         db.execute(change)
         db.commit()
-    paired.run(kc, args)
+    paired.run(kc, args, PARTS["tokenspeed"])
     doc = json.loads((args[-1]/"coverage.json").read_text())
     assert doc["rejected_launches"] == {reason: 1}
     assert doc["rejected_centers"] == {reason: 2}
@@ -200,12 +203,12 @@ def test_work_refusals(tmp_path, change, reason):
 def test_clocks_and_missing_pid(tmp_path):
     args = fixture(tmp_path)
     (args[2]/"100.db").rename(tmp_path/"unrelated.db")
-    paired.run(kc, args)
+    paired.run(kc, args, PARTS["tokenspeed"])
     doc = json.loads((args[-1]/"coverage.json").read_text())
     assert doc["kept"] == {} and doc["rejected_launches"] == {"missing_trace_peer": 5}
     (args[2]/"after.json").write_text("[10000,10200,10500,10001]")
     with pytest.raises(ValueError, match="clock brackets"):
-        paired.run(kc, [*args[:3], tmp_path/"again"])
+        paired.run(kc, [*args[:3], tmp_path/"again"], PARTS["tokenspeed"])
 
 
 def test_foreign_thread_overlap_is_not_launch_work(tmp_path):
@@ -217,7 +220,7 @@ def test_foreign_thread_overlap_is_not_launch_work(tmp_path):
             insert into rocpd_region values(99,1,9,2135,2137,8,99);
             insert into rocpd_kernel_dispatch values(99,1,9,2191,2211,3,8,21,0,0,99,1,238592,1,1,256,1,1,99);
         """)
-    paired.run(kc, args)
+    paired.run(kc, args, PARTS["tokenspeed"])
     with gzip.open(args[-1]/"launches.jsonl.gz") as f:
         r = list(map(json.loads, f))[8]
     assert r["other_thread_children"] == 1
@@ -230,7 +233,7 @@ def test_ambiguous_host_and_completion_boundary(tmp_path):
         db.execute("update launch set host=json_set(host,'$.after[0]',2020) where dp=0 and i=1")
         db.execute("update meta set value=json_set(value,'$.windows_ns[0][2]',5750)")
         db.commit()
-    paired.run(kc, args)
+    paired.run(kc, args, PARTS["tokenspeed"])
     doc = json.loads((args[-1]/"coverage.json").read_text())
     assert doc["rejected_launches"] == {"overlapping_submissions": 2, "phase_crossing": 8}
     assert doc["kept"] == {}
@@ -242,7 +245,13 @@ def test_duplicate_process(tmp_path):
         db.execute("update rocpd_info_process set pid=100")
         db.commit()
     with pytest.raises(ValueError, match="duplicate profiler PID"):
-        paired.run(kc, args)
+        paired.run(kc, args, PARTS["tokenspeed"])
+
+
+def test_paired_needs_parts():
+    result = subprocess.run([sys.executable, kc.__file__, "--paired-device", "db", "events", "trace", "out"],
+                            capture_output=True, text=True)
+    assert result.returncode == 2 and "--paired-device requires --parts" in result.stderr
 
 
 def test_legacy_fields():
@@ -258,7 +267,7 @@ def test_disagreeing_wall_brackets(tmp_path):
     args = fixture(tmp_path)
     (args[2]/"after.json").write_text("[10000,10100,10502,10001]")
     with pytest.raises(ValueError, match="Unix/monotonic"):
-        paired.run(kc, args)
+        paired.run(kc, args, PARTS["tokenspeed"])
 
 
 def test_wrong_width_cannot_keep_the_shape(tmp_path):
@@ -267,7 +276,7 @@ def test_wrong_width_cannot_keep_the_shape(tmp_path):
         db.execute("update launch set rows=json_set(rows,'$[0][1]',5,'$[1][1]',7) where dp=0 and i=2")
         db.commit()
     with pytest.raises(ValueError, match="inconsistent service work"):
-        paired.run(kc, args)
+        paired.run(kc, args, PARTS["tokenspeed"])
 
 
 @pytest.mark.parametrize("legacy", [True, False])
@@ -292,8 +301,8 @@ def test_indexed_peers(tmp_path, monkeypatch, legacy):
                 list(device.trace_candidates(db))
 
 
-def ledger(args):
-    paired.run(kc, args)
+def ledger(args, engine="tokenspeed"):
+    paired.run(kc, args, PARTS[engine])
     out = args[-1]
     doc = json.loads((out/"coverage.json").read_text())
     with gzip.open(out/"links.jsonl.gz") as f:
@@ -319,7 +328,7 @@ def test_api_links_survive_bad_marker_order(tmp_path, engine):
                 (111,1,2,2191,2198,3,4,0,0,0,111,1,256,1,1,256,1,1,111),
                 (112,1,2,2241,2250,3,7,20,0,0,112,1,256,1,1,256,1,1,112);
         """)
-    doc, row, residual = ledger(args)
+    doc, row, residual = ledger(args, engine)
     assert not residual and doc["rejected_launches"] == {"marker_order": 1}
     assert doc["kept"] == {"decode_120": 1}
     assert doc["linked_centers"] == [[2, "decode_96"], [3, "mixed_full"], [4, "decode_120"]]
@@ -424,7 +433,7 @@ def test_breakable_host_links(tmp_path, segments, second, issue):
             insert into rocpd_graph_launch values(60,1,2,2140,2142,3,4,{second},1,60);
             update rocpd_kernel_dispatch set event_id=60,graph_exec_id={second} where id=25;
         """)
-    doc, row, residual = ledger(args)
+    doc, row, residual = ledger(args, "vllm")
     assert not residual and row["issues"] == ({issue: 1} if issue else {})
     assert doc["linked_shapes"].get("decode_96", 0) == int(not issue)
     assert doc["rejected_launches"] == {"repeated_replay": 1}

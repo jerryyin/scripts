@@ -15310,6 +15310,8 @@ def request_work_main(argv):
     ap.add_argument("--events-dir", type=Path, help="join closed TOKENSPEED_REQUEST_EVENTS_DIR or STEP_RECORD_EVENTS_DIR streams")
     ap.add_argument("--credit-db", type=Path, help="request_times.py lifecycle SQLite file")
     ap.add_argument("--device-db", type=Path, help="index paired admission and stream events into a new SQLite file")
+    ap.add_argument("--device-local-tokens", type=int, nargs="+", metavar="N",
+                    help="with --device-db: exact local token counts to tally across indexed launches")
     ap.add_argument("--served-revision", help="full served toolkit (vLLM) or engine (TokenSpeed) commit")
     ap.add_argument("--qualified-device-segments", action="store_true",
                     help="isolate exactly reconciled vLLM admission and paired-RPC writer gaps")
@@ -15340,7 +15342,9 @@ def request_work_main(argv):
                 or a.link_requests or a.membership or a.ranks != 8 or a.verify_rows != 6
                 or not re.fullmatch("[0-9a-f]{40}", a.served_revision or "")):
             ap.error("--device-db needs --events-dir, --credit-db, --requests-out, --served-revision, DP8 and width 6 alone")
-    elif a.served_revision or a.qualified_device_tail:
+        if not a.device_local_tokens or min(a.device_local_tokens) < 1:
+            ap.error("--device-db requires positive --device-local-tokens")
+    elif a.served_revision or a.qualified_device_tail or a.device_local_tokens:
         ap.error("device options require --device-db")
     elif a.credit_db and not a.link_requests and (not a.events_dir or a.engine != "tokenspeed"):
         ap.error("--credit-db requires TokenSpeed --events-dir")

@@ -391,14 +391,13 @@ def readonly(path):
     return closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro&immutable=1", uri=True))
 
 
-def reduce_pair(owner, db, events, capture, spool, links, unlinked):
+def reduce_pair(owner, db, events, capture, spool, links, unlinked, parts):
     device = owner._load_owner("tokenspeed/serving", "_request_device")
     analyze = owner.ANALYZE_TRACE
     db.row_factory = sqlite3.Row
     summary = json.loads(db.execute("select value from meta where name='summary'").fetchone()[0])
-    role, parts = {"tokenspeed": ("device", "parts-ts-dp8ep8.json"),
-                   "vllm": ("worker", "parts-vllm-dep8-ee51a202.json")}[summary["engine"]]
-    spec = owner.read_parts(Path(__file__).with_name(parts))
+    role = {"tokenspeed": "device", "vllm": "worker"}[summary["engine"]]
+    spec = owner.read_parts(parts)
     rules = owner.load_parts(spec)
     [sending] = [w[1:] for w in summary["windows_ns"] if w[0] == "sending"]
     clock = analyze.trace_clock(capture)
@@ -489,7 +488,7 @@ def reduce_pair(owner, db, events, capture, spool, links, unlinked):
             hits[shape] += 1
         centers.append([i, shape, sorted(reasons)])
     linked_groups = sorted({j for i, shape in linked_centers for j in (i-1, i, i+1)})
-    return dict(device=summary, extra_pids=sorted(paths.keys() - set(pids)), parts=parts,
+    return dict(device=summary, extra_pids=sorted(paths.keys() - set(pids)), parts=Path(parts).name,
                 clock=clock, unix_offset_ns=offsets, trace=traces, candidates=totals, kept=hits,
                 linked_groups=linked_groups, linked_shapes=Counter(shape for i, shape in linked_centers),
                 linked_counts=sum((t["links"] for t in traces.values()), Counter()),
@@ -499,14 +498,14 @@ def reduce_pair(owner, db, events, capture, spool, links, unlinked):
                 link_issues=[[i, dp, reasons] for (i, dp), reasons in sorted(diagnostics.items()) if reasons]), positions
 
 
-def run(owner, args):
+def run(owner, args, parts):
     """Write one gzip member per unique rank and group, then publish the coverage manifest last."""
     database, events, capture, out = map(Path, args)
     out.mkdir()
     with readonly(database) as db, tempfile.TemporaryFile() as spool:
         with gzip.GzipFile(out / "links.jsonl.gz", "xb", compresslevel=1, mtime=0) as links, \
                 gzip.GzipFile(out / "unlinked.jsonl.gz", "xb", compresslevel=1, mtime=0) as unlinked:
-            manifest, positions = reduce_pair(owner, db, events, capture, spool, links, unlinked)
+            manifest, positions = reduce_pair(owner, db, events, capture, spool, links, unlinked, parts)
         with (out / "launches.jsonl.gz").open("xb") as f:
             for i in manifest["groups"]:
                 for dp in range(8):
