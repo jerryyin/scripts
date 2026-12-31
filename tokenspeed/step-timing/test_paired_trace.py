@@ -396,3 +396,37 @@ def test_earlier_enqueue_cannot_hide_an_inverted_pair(tmp_path):
     assert doc["trace"]["0"]["marker_offset_ns"] == row["marker_offset_ns"]
     assert doc["linked_groups"] == [1, 2, 3, 4, 5]
     assert doc["linked_counts"]["kernel"] == 80 and doc["linked_counts"]["copy"] == 40
+
+
+@pytest.mark.parametrize("segments,second,issue", [
+    (2, 77, None), (3, 77, "missing_replay"), (1, 77, "repeated_replay"), (2, 66, "repeated_replay"),
+])
+def test_breakable_host_links(tmp_path, segments, second, issue):
+    args = fixture(tmp_path, "vllm")
+    path = args[1]/"device"/"worker-0-100.jsonl"
+    records = list(map(json.loads, path.read_bytes().splitlines()))
+    records.insert(0, dict(event="capture", role="worker", pid=100, rank=0, seq=1, anchor=stamp(101),
+                           graph=7, kind="breakable", segments=segments, breaks=segments-1))
+    with closing(sqlite3.connect(args[0])) as db, path.open("wb") as f:
+        db.execute("insert into source values(0,'worker',1,'capture',0,101,601)")
+        db.execute("insert into graph values(0,7,1,'breakable','null',null)")
+        for r in records:
+            if r["seq"] == 5:
+                r["ranges"][1]["name"] = "replay"
+            db.execute("update source set byte=? where dp=0 and seq=?", (f.tell(), r["seq"]))
+            f.write((json.dumps(r)+"\n").encode())
+        db.commit()
+    with closing(sqlite3.connect(args[2]/"100.db")) as db:
+        db.executescript(f"""
+            update rocpd_graph_launch set kernel_dispatch_count=1 where id=23;
+            insert into rocpd_event values(60,60,0);
+            insert into rocpd_region values(60,1,2,2140,2142,2,60);
+            insert into rocpd_graph_launch values(60,1,2,2140,2142,3,4,{second},1,60);
+            update rocpd_kernel_dispatch set event_id=60,graph_exec_id={second} where id=25;
+        """)
+    doc, row, residual = ledger(args)
+    assert not residual and row["issues"] == ({issue: 1} if issue else {})
+    assert doc["linked_shapes"].get("decode_96", 0) == int(not issue)
+    assert doc["rejected_launches"] == {"repeated_replay": 1}
+    if not issue:
+        assert [a["host_generation"] for a in row["calls"] if a["fn"] == "hipGraphLaunch"] == [7, 7]
