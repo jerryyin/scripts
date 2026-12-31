@@ -215,7 +215,8 @@ def summarize(label, rows, out=print):
     rec.update(request_time_mean_s=st.mean(lat), ttft_mean_s=st.mean(ttft), output_tokens_mean=st.mean(osl))
     # decode time per token by output-length bucket
     tot_dec = tot_tok = 0
-    all_tok = sum(r['osl'] - 1 for r in rows if r['osl'] and r['osl'] > 1 and r['ttft'] is not None)
+    dec_rows = [r for r in rows if r["osl"] and r["osl"] > 1 and r["ttft"] is not None]
+    all_tok = sum(r["osl"] - 1 for r in dec_rows)
     bins = []
     for lo, hi in BUCKETS:
         sel = [r for r in rows if r["osl"] and lo <= r["osl"] < hi and r["ttft"] is not None]
@@ -238,22 +239,22 @@ def summarize(label, rows, out=print):
         dec = sum(b["decode_ms"] for b in big); tok = sum(b["decode_tokens"] for b in big)
         rec["bins_1000_plus"] = {"requests": sum(b["requests"] for b in big), "token_share": tok / all_tok,
                                  "pooled_ms_per_token": dec / tok}
-    busy = (sum(lat) + sum(gaps)) / span
-    pause = sum(gaps) / len(rows)
+    gap_s = sum(gaps)
+    busy = (sum(lat) + gap_s) / span
+    pause = gap_s / len(rows)
     rec["requests_per_s"] = len(rows) / span
     rec["session_rule"] = {"rule": SESSION_RULE, "busy_sessions": busy, "pause_per_request_s": pause,
                            "cycle_s": st.mean(lat) + pause}
     # --json only: what THROUGHPUT_SPLIT_RULE reads (every term over all rows, so they add up exactly)
     n = len(rows)
     isl = [r["isl"] for r in rows if r["isl"] is not None]
-    dec_rows = [r for r in rows if r["osl"] and r["osl"] > 1 and r["ttft"] is not None]
+    ttft_part_s = sum((r["ttft"] or 0.0) for r in rows) / 1e3 / n
     rec["throughput_terms"] = {
         "input_tokens_mean": sum(isl) / n, "output_tokens_mean": sum(r["osl"] or 0 for r in rows) / n,
-        "rows_with_isl": len(isl), "ttft_part_s": sum((r["ttft"] or 0.0) for r in rows) / 1e3 / n,
-        "decode_part_s": st.mean(lat) - sum((r["ttft"] or 0.0) for r in rows) / 1e3 / n,
-        "decode_tokens_per_request": sum(r["osl"] - 1 for r in dec_rows) / n,
-        "pooled_ms_per_token": (sum(r["lat"] - r["ttft"] for r in dec_rows) / sum(r["osl"] - 1 for r in dec_rows)
-                                if dec_rows else None)}
+        "rows_with_isl": len(isl), "ttft_part_s": ttft_part_s,
+        "decode_part_s": st.mean(lat) - ttft_part_s,
+        "decode_tokens_per_request": all_tok / n,
+        "pooled_ms_per_token": sum(r["lat"] - r["ttft"] for r in dec_rows) / all_tok if dec_rows else None}
     return rec
 
 
