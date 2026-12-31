@@ -452,6 +452,9 @@ def test_vllm_join(tmp_path, capsys):
         assert len(sampled) == 8 and sampled[0][3]["sample_rpc"] == 105
         assert db.execute("select count(*) from launch where dp=0 and phase='startup'").fetchone() == (3,)
         assert db.execute("select count(*) from launch where phase='empty'").fetchone() == (1,)
+        assert db.execute("select distinct phase from launch where i is null order by phase").fetchall() == [
+            ("empty",), ("startup",)]
+        assert list(reader.trace_candidates(db)) == [(3, "decode_96", {"missing_adjacent", "noninterior"})]
         assert db.execute("select pre_stop,post_stop,retained from members where dp=0 and i=3").fetchone() == (4, 2, 2)
         assert db.execute("select first_i,opportunities from admission where dp=0").fetchone() == (1, 0)
 

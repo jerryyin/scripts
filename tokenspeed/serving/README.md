@@ -1048,4 +1048,4 @@ For uninstrumented hours use `rank_rounds(point, engine, 8, 6, 3640)`. Only the 
 
 For a stricter support test, `service_prices(..., rank_vectors=True)` matches the complete sorted list of local (decode rows, prompt inputs) pairs in both classes. Use `mixed_minimum=1` for any shared shape. This still leaves context, cache state and operation choice uncontrolled. Zero support means no price on the missing work.
 
-The paired trace reader accepts finalized request-work databases with either the original untyped launch index or the integer declaration. Group and launch indices must be stored as integers. The reader checks both before using the index on (i, dp) to look up peers. No migration or temporary replacement view is needed.
+The paired trace reader accepts finalized request-work databases with either the original untyped launch index or the integer declaration. Group and launch indices must be stored as integers. Only unindexed startup and empty dispatches can have a null launch index. They cannot match a group. The reader checks both before using the index on (i, dp) to look up peers. No migration or temporary replacement view is needed.
