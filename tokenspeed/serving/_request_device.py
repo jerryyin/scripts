@@ -109,6 +109,9 @@ pragma journal_mode=off;
 pragma temp_store=file;
 pragma cache_size=-32768;
 create table meta(name text primary key, value text);
+create table gap(dp,role,left_seq,right_seq,lo,hi,primary key(dp,role,left_seq)) without rowid;
+create table missing(dp,role,left_seq,event,k,primary key(dp,role,event,k)) without rowid;
+create table unsupported(dp,i,dispatch,submit,timer,primary key(dp,i)) without rowid;
 create table source(dp,role,seq,event,byte,mono,wall,primary key(dp,role,seq)) without rowid;
 create table graph(dp,g,seq,kind,descriptor,signature,primary key(dp,g)) without rowid;
 create table launch(dp,dispatch,i,phase,window,submit,result,lo_ns,hi_ns,pending,timer_pending,
@@ -156,6 +159,9 @@ class Reader:
         )
         self.low = self.high = None
         self.files = set()
+        self.segments = not self.ts and getattr(options, "qualified_device_segments", False)
+        self.excluded = set()
+        self.holes = []
 
     def qualify(self, why, n=1):
         if n:
@@ -185,7 +191,8 @@ class Reader:
         require(pid > 0 and pid not in self.files, "reused process identity")
         self.files.add(pid)
         stats = self.summary["streams"][f"{dp}/{role}"] = Counter(pid=pid)
-        last = raw = losses = byte = 0
+        last = raw = losses = skipped = byte = 0
+        self.holes = []
         closed = False
         with path.open("rb") as f:
             for seq, line in enumerate(f, 1):
@@ -193,6 +200,20 @@ class Reader:
                     e = json.loads(line)
                     tag, a = e["event"], e["anchor"]
                     width = self.check_anchor(a)
+                    if self.segments and e["seq"] != seq + skipped:
+                        n = e["seq"] - seq - skipped
+                        require(seq > 1 and n > 0 and not losses and tag != "close", "invalid gap boundary")
+                        left = seq + skipped - 1
+                        self.holes.append([left, last, a[0], n])
+                        self.db.execute("insert into gap values(?,?,?,?,?,?)", (dp, role, left, e["seq"], last, a[0]))
+                        skipped += n
+                        stats["missing"] += n
+                        lost = self.summary["qualified"]
+                        lost[role + "_missing"] = lost.get(role + "_missing", 0) + n
+                        if role == "worker":
+                            e["_break"] = (previous["event"], previous.get("rpc"))
+                    seq += skipped
+                    previous = e
                     require(
                         all(type(e[k]) is int for k in ("v", "rank", "pid", "seq"))
                         and not closed
@@ -215,7 +236,7 @@ class Reader:
                         losses += 1
                     else:
                         require(e.get("error") is None, f"observer error {e.get('error')}")
-                    require(type(e["dropped"]) is int and e["dropped"] == losses, "unexplained drops")
+                    require(type(e["dropped"]) is int and e["dropped"] == losses + skipped, "unexplained drops")
                     self.db.execute("insert into source values(?,?,?,?,?,?,?)", (dp, role, seq, tag, byte, a[0], a[1]))
                     byte += len(line)
                     if tag == "open":
@@ -597,22 +618,40 @@ class Reader:
                 self.stage("output", e["rpc"], e)
             elif tag == "device":
                 self.stage("timer", e["i"], [e["start_ns"], e["end_ns"]])
+        self.absent = {}
+        self.lost_calls = {}
         self.worker(e, stats, clock)
+        self.check_holes()
         self.core(core)
+        self.check_holes()
         require(not db.execute("select 1 from core limit 1").fetchone(), "unmatched primary or sidecar key")
-        require(
-            not db.execute("""select 1 from calls where produced is null or response is null or returned is null
-                or reply is null or (method!='other' and sent is null) or (method='sample_tokens')!=(got is not null)
-                limit 1""").fetchone(),
-            "unmatched RPC, output, response or reply",
-        )
+        for rpc, method, *fields in db.execute("""select rpc,method,entry,produced,returned,response,reply,got,sent
+                from calls where entry is null or produced is null or response is null or returned is null
+                or reply is null or (method!='other' and sent is null) or (method='sample_tokens')!=(got is not null)"""):
+            absent = {k for k, v in zip(("rpc", "produced", "rpc_return", "response", "reply", "get"), fields)
+                      if v is None and (k != "get" or method == "sample_tokens")}
+            require(fields[-1] and (method == "sample_tokens" or fields[5] is None)
+                    and self.lost_calls.pop(rpc, None) == absent, "unmatched RPC, output, response or reply")
+        require(not self.lost_calls, "unexpected RPC evidence in gap")
         db.execute("insert into rpc select ?,* from calls", (dp,))
+
+    def missing(self, role, tag, key, stamp):
+        hits = [g for g in self.holes if g[1] <= stamp <= g[2]]
+        require(len(hits) == 1 and hits[0][3] > 0, f"missing {tag} outside a unique gap for {key}")
+        hits[0][3] -= 1
+        self.db.execute("insert into missing values(?,?,?,?,?)", (self.dp, role, hits[0][0], tag, key))
+
+    def check_holes(self):
+        require(not any(g[3] for g in self.holes), "unreconciled sequence gap")
 
     def stage(self, event, k, data):
         self.db.execute("insert into core values(?,?,?)", (event, k, packed(data)))
 
-    def take(self, event, k):
+    def take(self, event, k, stamp=None):
         row = self.db.execute("delete from core where event=? and k=? returning data", (event, k)).fetchone()
+        if row is None and self.segments and stamp is not None:
+            self.missing("core", event, k, stamp)
+            return None
         require(row, f"rank {self.dp}: missing {event} for {k}")
         return json.loads(row[0])
 
@@ -631,6 +670,70 @@ class Reader:
             f"invalid {role} closure",
         )
 
+    def paired_gap(self, e, pending, counts, last_rpc):
+        """Only accept response-to-submit gaps bracketed by consecutive live execute/sample pairs."""
+        db = self.db
+        _, lo, hi, _ = self.holes[-1]
+        tag, first = e["_break"]
+        right = e["rpc"]
+        require(tag == "response" and e["event"] == "submit" and first + 1 == last_rpc
+                and e.get("sample_rpc") == right + 1 and right > first and len(pending) == 2
+                and e["method"] == "execute_model" and not e["empty"], "unbounded worker gap")
+        before, edge = (x[0] for x in pending.values())
+        require(edge["rpc"] == first and edge["sample_rpc"] == first + 1
+                and before["i"] + 1 == edge["i"] and before["sample_rpc"] < first,
+                "unresolved pending set at gap")
+        for submit, timer, dispatch, _ in pending.values():
+            self.unsupported(dispatch, timer, submit["seq"], lo)
+        pending.clear()
+        calls = {"rpc", "produced", "rpc_return", "response", "reply"}
+
+        def absent(rpc, tags, stamp):
+            require(rpc not in self.lost_calls, "overlapping gap calls")
+            self.lost_calls[rpc] = tags
+            for name in tags:
+                self.missing("worker", name, rpc, stamp)
+            if "get" in tags:
+                output = self.take("output", rpc)
+                require(ordered(lo, output["start_ns"], output["end_ns"], output["mono_ns"], hi),
+                        "conversion outside gap")
+                db.execute("update calls set output=? where rpc=?", (packed(output), rpc))
+
+        absent(first, {"reply"}, lo)
+        absent(first + 1, {"get", "response", "reply"}, lo)
+        last = edge["dispatch"]
+        index = edge["i"]
+        for rpc in range(first + 2, right + 1, 2):
+            pair = db.execute("select d,data,timer from dispatch where d>? order by d limit 1", (last,)).fetchone()
+            require(pair and pair[2], "missing dispatch in gap")
+            d, dispatch, timer = pair[0], json.loads(pair[1]), json.loads(pair[2])
+            index += 1
+            require(dispatch["rpc"] == rpc and timer["sample_rpc"] == rpc + 1 and timer["i"] == index
+                    and ordered(lo, dispatch["mono_ns"], timer["mono_ns"], hi), "unanchored gap dispatch")
+            db.executemany("insert into calls(rpc,method) values(?,?)",
+                           [(rpc, "execute_model"), (rpc + 1, "sample_tokens")])
+            absent(rpc, calls, dispatch["mono_ns"])
+            if rpc == right:
+                require(d == e["dispatch"] and e["i"] == index, "wrong gap successor")
+                absent(rpc + 1, {"rpc"}, timer["mono_ns"])
+                self.excluded.add(index)
+                return last
+            absent(rpc + 1, calls | {"get"}, timer["mono_ns"])
+            self.missing("worker", "submit", d, timer["mono_ns"])
+            self.unsupported(dispatch, timer, None, timer["mono_ns"])
+            db.execute("delete from dispatch where d=?", (d,))
+            counts["execute_model"] += 1
+            self.absent[rpc] = timer
+            last = d
+        raise ValueError("unpaired gap")
+
+    def unsupported(self, dispatch, timer, seq, stamp):
+        i, d = timer["i"], dispatch["seq"]
+        self.missing("worker", "result", d, stamp)
+        require(not dispatch["dummy"] and timer.get("sample_rpc") and i is not None, "unsupported gap method")
+        self.excluded.add(i)
+        self.db.execute("insert into unsupported values(?,?,?,?,?)", (self.dp, i, d, seq, packed(self.take("timer", i))))
+
     def worker(self, primary, stats, clock):
         db = self.db
         pending, counts = {}, Counter()
@@ -638,6 +741,9 @@ class Reader:
         nclock = 0
         for e in self.stream("worker", primary["pid"]):
             tag, rpc, now = e["event"], e.get("rpc"), e["anchor"][0]
+            if "_break" in e:
+                last_dispatch = self.paired_gap(e, pending, counts, last_rpc)
+                last_rpc = e["sample_rpc"]
             if tag == "rpc":
                 require(
                     type(rpc) is int
@@ -663,8 +769,8 @@ class Reader:
                 require(
                     db.execute(
                         f"""update calls set {column}=? where rpc=? and {column} is null
-                                       and {parent[column]}<=?""",
-                        (now, rpc, now),
+                                       and ({parent[column]}<=? or ({parent[column]} is null and ?))""",
+                        (now, rpc, now, tag == "produced" and self.lost_calls.get(rpc) == {"rpc"}),
                     ).rowcount,
                     "RPC order",
                 )
@@ -703,8 +809,8 @@ class Reader:
                 )
                 require(
                     db.execute(
-                        "select 1 from calls where rpc=? and method=? and entry<=?",
-                        (rpc, e["method"], dispatch["mono_ns"]),
+                        "select 1 from calls where rpc=? and method=? and (entry<=? or (entry is null and ?))",
+                        (rpc, e["method"], dispatch["mono_ns"], "_break" in e),
                     ).fetchone(),
                     "wrong execute RPC",
                 )
@@ -849,8 +955,9 @@ class Reader:
                 prompts[k] = e["prompt"]
                 first[k] = schedules, e["mono_ns"]
             elif tag == "schedule":
-                plan = self.take("plan", k)
-                self.v_plan(plan, e, prompts)
+                plan = self.take("plan", k, e["mono_ns"])
+                if plan:
+                    self.v_plan(plan, e, prompts)
                 for key, _, _, prompt, *_ in e["rows"]:
                     if key in first:
                         require(prompt, "first schedule is not prompt")
@@ -859,7 +966,7 @@ class Reader:
                 if e["rows"]:
                     # Resolve prompt lengths now. An abort can retire a key before its result arrives.
                     sizes = {row[0]: prompts[row[0]] for row in e["rows"]}
-                    batches[k] = [e, plan["seq"], sizes]
+                    batches[k] = [e, plan and plan["seq"], sizes]
                 schedules += 1
             elif tag == "send":
                 rpc, method, b = e["rpc"], e["method"], e["b"]
@@ -867,22 +974,25 @@ class Reader:
                     ordered(e["start_ns"], e["end_ns"], e["mono_ns"])
                     and self.db.execute(
                         """update calls set sent=? where rpc=? and method=? and sent is null
-                                               and entry>=?""",
-                        (packed(e), rpc, method, e["start_ns"]),
+                                               and (entry>=? or (entry is null and ?))""",
+                        (packed(e), rpc, method, e["start_ns"], "rpc" in self.lost_calls.get(rpc, ())),
                     ).rowcount,
                     "send and RPC mismatch",
                 )
                 if method == "sample_tokens":
                     require(batches[b][-1]["sample_rpc"] == rpc, "sample schedule mismatch")
                 else:
-                    s = self.take("submit", rpc)
+                    s = self.absent.pop(rpc) if rpc in self.absent else self.take("submit", rpc)
                     if b is not None:
                         batches[b].append(s)
                     else:
                         require(s["dummy"] or s["empty"], "unkeyed execution")
             elif tag == "result" and e["b"] is not None:
                 schedule, seq, sizes, s = batches.pop(e["b"])
-                actual = inputs(s, schedule["rows"], sizes)
+                missing = s["phase"] == "timer" if "phase" in s else False
+                actual = schedule["rows"] if missing else inputs(s, schedule["rows"], sizes)
+                if seq is None:
+                    self.excluded.add(s["i"])
                 outputs = {r[0]: r for r in e["rows"]}
                 require(
                     e["get_ns"] and ordered(*e["get_ns"], e["update_ns"], e["updated_ns"], e["mono_ns"]),
@@ -893,7 +1003,8 @@ class Reader:
                 conversion = json.loads(output[0]) if output and output[0] else None
                 require(
                     conversion
-                    and ordered(s["after"][3], conversion["start_ns"], conversion["end_ns"], e["get_ns"][1]),
+                    and ordered(s["mono_ns"] if missing else s["after"][3], conversion["start_ns"],
+                                conversion["end_ns"], e["get_ns"][1]),
                     "missing or late sample conversion",
                 )
                 rows = []
@@ -912,7 +1023,9 @@ class Reader:
                             "delete from core where event='first' and k=? returning data", (key,)
                         ).fetchone()
                         if rec:
-                            self.prompt(key, s["i"], j, *json.loads(rec[0]))
+                            self.prompt(key, s["i"], None if missing else j, *json.loads(rec[0]))
+                    if missing:
+                        continue
                     category = "prompt" if prompt else "no_handoff" if emitted is None else "handed"
                     rows.append([key, n, category, raw, after, emitted, None, None, s["inputs"]["order"][j]])
                     stats = self.summary["rows"]
@@ -947,13 +1060,26 @@ class Reader:
                     first.pop(key, None)
             elif tag == "close":
                 self.v_close(close, e, Counter(), "core")
-        require(not batches, "unmatched schedules")
+        require(not batches and not self.absent, "unmatched schedules")
 
     def v_add(self, e):
         k, rx = e["seq"], e["receive"]
         start = self.take("receive", rx)
-        arrival, put, get, handle = (self.take(t, rx) for t in ("arrival", "enqueue", "dequeue", "handle"))
-        add = self.take("add", k)
+        arrival = self.take("arrival", rx, start)
+        put = self.take("enqueue", rx, arrival["anchor"][3] if arrival else start)
+        get = self.take("dequeue", rx, e["mono_ns"])
+        handle = self.take("handle", rx, e["mono_ns"])
+        add = self.take("add", k, e["mono_ns"])
+        if not all((arrival, put, get, handle, add)):
+            require((get is None) == (handle is None) == (add is None)
+                    and ((arrival and put) or (not put and get))
+                    and len({r["wave"] for r in (arrival, put, get, handle) if r}) == 1
+                    and ordered(start, *([arrival["anchor"][0]] if arrival else []),
+                                *([put["start_ns"], put["anchor"][0]] if put else []),
+                                *([get["anchor"][0], handle["anchor"][0], add["start_ns"]] if get else []),
+                                e["mono_ns"], *([add["anchor"][0]] if add else [])), "ambiguous partial queue")
+            self.queue(k, dict(receive=start, partial=True, records=[arrival, put, get, handle, add]))
+            return
         require(
             put["wave"] == get["wave"] == handle["wave"] == arrival["wave"]
             and ordered(
@@ -1096,6 +1222,10 @@ class Reader:
             not db.execute("select 1 from launch where i is not null and live>0 and rows is null limit 1").fetchone(),
             "unresolved service membership",
         )
+        if self.segments:
+            self.summary["excluded_indices"] = sorted(self.excluded)
+            require(not db.execute("select i from unsupported group by i having count(*)!=8").fetchone(),
+                    "asymmetric missing device peers")
         self.summary["offset_bounds_ns"] = [self.low, self.high]
         self.summary["offset_disagreement_ns"] = max(0, self.low - self.high)
         rows = db.execute("""select i,dp,window,live,tokens,chunks,capacity,padded,pending,timer_pending,
@@ -1126,7 +1256,7 @@ class Reader:
             wall = min(r[13] if self.ts else r[14] for r in group)
             if self.ts and window != "startup" and any(self.window(r[13]) != window for r in group):
                 window = "crossing"
-            complete = window != "crossing" and not any(r[8] or r[9] for r in group)
+            complete = i not in self.excluded and window != "crossing" and not any(r[8] or r[9] for r in group)
             db.execute(
                 "insert into groups values(?,?,?,?,?,?,?,?)",
                 (i, window, kind, shape, complete, min(r[10] for r in group), max(r[11] for r in group), wall),

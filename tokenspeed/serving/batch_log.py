@@ -15249,6 +15249,8 @@ def request_work_main(argv):
     ap.add_argument("--credit-db", type=Path, help="request_times.py lifecycle SQLite file")
     ap.add_argument("--device-db", type=Path, help="index paired admission and stream events into a new SQLite file")
     ap.add_argument("--served-revision", help="full served toolkit (vLLM) or engine (TokenSpeed) commit")
+    ap.add_argument("--qualified-device-segments", action="store_true",
+                    help="isolate exactly reconciled vLLM admission and paired-RPC writer gaps")
     ap.add_argument("--qualified-device-tail", action="store_true",
                     help="retain declared pending timers, pending markers and native worker shutdown prefixes")
     ap.add_argument("--link-requests", type=Path, help="join keyed observer JSONL to native credits")
@@ -15269,6 +15271,8 @@ def request_work_main(argv):
         ap.error("--prior-requests requires TokenSpeed --link-requests")
     if a.link_requests and (not a.credit_db or not a.requests_out or a.events_dir or a.membership or a.batches_out):
         ap.error("--link-requests needs --credit-db and --requests-out alone")
+    if a.qualified_device_segments and (not a.device_db or a.engine != "vllm"):
+        ap.error("--qualified-device-segments requires vLLM --device-db")
     if a.device_db:
         if (not a.events_dir or not a.credit_db or not a.requests_out or a.batches_out or a.qualified_prefix
                 or a.link_requests or a.membership or a.ranks != 8 or a.verify_rows != 6

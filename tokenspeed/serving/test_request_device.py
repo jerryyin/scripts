@@ -761,3 +761,47 @@ def test_shape_counts_adjacent_groups(tmp_path):
             ("decode_120", 1),
             ("decode_120", 0),
         ]
+
+
+def drop_block(rows, first, count):
+    del rows[first:first + count]
+    for r in rows[first:]:
+        r["dropped"] += count
+
+
+def test_plan_gap_needs_independent_qualification(tmp_path, capsys):
+    streams = vllm(tmp_path)
+    rows = streams[tmp_path / "events/device/core-0-1.jsonl"]
+    plan = event(rows, "plan")
+    drop_block(rows, rows.index(plan), 1)
+    with pytest.raises(SystemExit):
+        run(tmp_path, streams, "vllm", "--qualified-device-tail")
+    assert "sequence" in capsys.readouterr().err
+    assert run(tmp_path, streams, "vllm", "--qualified-device-segments") == 0
+    with closing(sqlite3.connect(tmp_path / "device.db")) as db:
+        assert db.execute("select event,k from missing").fetchall() == [("plan", plan["b"])]
+        assert db.execute("select complete from groups where i=1").fetchone() == (0,)
+        assert db.execute("select count(*) from admission where credit is not null").fetchone() == (3,)
+
+
+@pytest.mark.parametrize("damage", ["unexplained", "wrong_time", "bad_count", "worker"])
+def test_segments_refuse_unreconciled_gaps(tmp_path, capsys, damage):
+    streams = vllm(tmp_path)
+    rows = streams[tmp_path / "events/device/core-0-1.jsonl"]
+    if damage == "worker":
+        rows = streams[tmp_path / "events/device/worker-0-2.jsonl"]
+        drop_block(rows, rows.index(event(rows, "result")), 1)
+    else:
+        j = rows.index(event(rows, "plan"))
+        drop_block(rows, j, 1)
+        if damage == "unexplained":
+            for r in rows[j:]:
+                r["seq"] += 1
+                r["dropped"] += 1
+        elif damage == "wrong_time":
+            rows[j - 1]["anchor"] = rows[j]["anchor"]
+        else:
+            rows[j]["dropped"] = 0
+    with pytest.raises(SystemExit):
+        run(tmp_path, streams, "vllm", "--qualified-device-segments")
+    assert not (tmp_path / "device.db").exists()
