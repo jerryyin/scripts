@@ -1689,3 +1689,17 @@ def test_service_clock_overlap_and_excess():
     assert clock.assign(2_000_000_001, 2_100_000_000, 1) is None
     a = clock.audit()
     assert (a["excess_rows"], a["prompt_excess"], a["advancing"], a["untimed_rows"]) == (2, 1, 4, 2)
+
+
+def test_service_clock_reserves_eligible_chunks_and_advances():
+    e = load("e2e_decompose.py")
+    rows = [dict(t=i, G=1, P=1, chunks=2, kind="M", ms=1000) for i in range(6)]
+    clock = e.ServiceClock(rows, 0, 0, reserve=True)
+    sec = 10**9
+    assert clock.assign(1, 1, 2) == (2*sec, 4*sec)
+    assert clock.assign(1, 1, 2) == (4*sec, 6*sec)
+    assert clock.assign(1, 1, 0) == (2*sec, 2*sec)
+    assert clock.assign(1, 1, 0) == (3*sec, 3*sec)
+    assert clock.assign(0, 6*sec, 1) is None
+    result = clock.audit()
+    assert result["advancing"] == 4 and result["excess_rows"] == result["prompt_excess"] == 0
