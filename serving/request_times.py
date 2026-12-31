@@ -1271,6 +1271,8 @@ def _agentx_forecast(run, graph, bank, router_factory=_OfflineRouter):
             from contextlib import nullcontext
             with _observe_manager(router) if isinstance(router, _ServiceRouter) else nullcontext():
                 loop.run_until_complete(orchestrator._execute_phases())
+            if isinstance(router, _SubstitutionRouter) and hasattr(router.clock, "issue_failure"):
+                raise RuntimeError("lost replay issue") from router.clock.issue_failure
             if errors:
                 raise RuntimeError(errors[0])
         return router.sent, lanes, primers, router.branches
@@ -1554,6 +1556,348 @@ class _RankRouter(_ServiceRouter):
         await super().publish_phase_complete(stats, branch_stats=branch_stats)
 
 
+class _LaneTurns:
+    """Index plays by lane and first issued root, retaining the warmup origin of a resumed play."""
+
+    def __init__(self):
+        self.plays = defaultdict(dict)
+        self.seen = set()
+
+    def identify(self, phase, lane, root, key):
+        plays = self.plays[phase, lane]
+        play = plays.setdefault(root, len(plays))
+        origin = self.plays["warmup", lane].get(root)
+        identity = phase, lane, play, origin, tuple(key)
+        _require(identity not in self.seen, "ambiguous lane play and source turn")
+        self.seen.add(identity)
+        return identity
+
+
+def rank_reference(point, data, credits, links):
+    """Join a diagnostic lifecycle to launches and exports, using only available completion pairs."""
+    from contextlib import closing
+    import orjson
+    import sqlite3
+
+    db = sqlite3.connect(credits.resolve(strict=True).as_uri()+"?mode=ro&immutable=1", uri=True)
+    phases = ("warmup", "profiling")
+    with closing(db):
+        starts = {p: orjson.loads(raw) for p, raw in db.execute(
+            "select phase_index,data from events where event='phase_start' and credit is null")}
+        attempts = {(p, c): dict(lane=lane, root=root, sess=corr, key=(orjson.loads(raw)["dataset"], turn),
+                                  credit=issue-starts[p]["start_ns"], returned=end-starts[p]["start_perf_ns"],
+                                  cancelled=bool(cancelled), line=line)
+                    for p, c, lane, root, corr, turn, issue, end, cancelled, line, raw in db.execute(
+                        "select phase_index,credit,lifecycle.lane,root,corr,turn,issued_ns,receive_mono_ns,cancelled,"
+                        "export_line,data from lifecycle join events using(phase_index,credit,root,corr,turn) "
+                        "where event='issue'")}
+        shifts = dict(db.execute("select event,count(*) from events where phase_index=1 and "
+                                 "event in ('shift_all','shift_group') group by event"))
+    _require(len(attempts) == data["coverage"]["attempts"], "incomplete native issue join")
+    for _, r in _json_lines(links):
+        if "warmup" in r["labels"] or "warmup_error" in r["labels"]:
+            w = r["work"]
+            attempts[0, r["observation"]["credit"]].update(rank=r["dp"], scheduled=w["scheduled"],
+                                                          n=w["advancing"], tail=w["rows"]-w["advancing"])
+    zero = starts[1]["start_perf_ns"]
+    streams = []
+    for d, rank in enumerate(data["ranks"]):
+        stream = [[i, t-zero if t else None, u-zero if u else None, g, p, c]
+                  for i, t, u, g, p, c in rank["rounds"]]
+        streams.append(stream)
+        done = {i: u for i, _, u, *_ in stream}
+        for r in rank["requests"]:
+            a = attempts[1, r["credit"]]
+            _require(a["cancelled"] == bool(r["cancel"]) and a["returned"] == r["receipt"]-zero,
+                     "receipt mismatch")
+            final = r["chunks"][-1][0]
+            a.update(rank=d, ready=r["ready"]-zero, start=r["start"]-zero, k=r["k"], isl=r["length"],
+                     hit=r["hit"], replay=r["replay"], scheduled=r["scheduled"], n=r["n"], tail=r["tail"],
+                     service=(done.get(final), done.get(final+r["n"])), first=r["first"])
+    events = []
+    load(point/"aiperf/profile_export.jsonl", events=events)
+    index = _LaneTurns()
+    by_id = {}
+    for (p, c), a in sorted(attempts.items()):
+        phase = phases[p]
+        _require(a["lane"] is not None and "rank" in a, "missing lane or rank")
+        identity = index.identify(phase, a["lane"], a["root"], a["key"])
+        a.update(identity=identity, seq=c)
+        by_id[identity] = a
+        if a["cancelled"]:
+            _require(a["line"] is None, "exported cancellation")
+            continue
+        x = events[a["line"]-1]
+        origin = starts[p]["start_ns"]
+        _require((phase, a["key"], a["root"], a["sess"], a["credit"]) ==
+                 (x["phase"], x["key"], x["root"], x["sess"], x["credit"]-origin), "wrong export")
+        a.update(start=x["start"]-origin, end=x["end"]-origin, error=x["error"], osl=x["osl"])
+        if p:
+            _require(not x["error"] and x["isl"] == a["isl"], "unsupported profile export")
+            a["content"] = a["start"]+round(x["ttft"]*1e6)
+            first, last = a["service"]
+            if first is not None and last is not None:
+                a["delivery"] = a["content"]-first, a["end"]-last, a["returned"]-a["end"]
+        else:
+            a["isl"] = x["isl"]
+    return dict(engine=data["engine"], streams=streams, turns=by_id, shifts=shifts)
+
+
+def _placement_sample(pool, length, draw):
+    """Sample a diagnostic hit and replay for a turn. Respect page boundaries and never reuse a whole prompt."""
+    if not pool:
+        return 0, 0
+    _, seen, hit, replay = pool[draw % len(pool)]
+    if hit >= length or replay > hit or seen <= hit:
+        return 0, 0
+    return hit, replay
+
+
+class RankSubstitution(RankForecast):
+    """One clock and calibration. Passing a reference enables conditional, identity-matched inputs."""
+
+    def __init__(self, calibration, calendar, seed, *, reference=None, omit=(), variant="base"):
+        import random
+
+        super().__init__(calibration, calendar, seed)
+        self.omit = set(omit)
+        self.variant = variant
+        self.reference = reference
+        self.identities = _LaneTurns()
+        self.choice = random.Random(seed)
+        self.destinations = [r[2] for r in calibration["samples"]]
+        _require(set(omit) <= {"warm", "arrival", "rank", "prompt", "advance", "release",
+                               "cancel", "opening", "clock", "delivery", "callback", "length"}, "unknown omission")
+        _require(variant in ("base", "balanced", "cold", "mean", "no_tail", "immediate", "open",
+                             "no_callback", "no_delivery", "median_warm"), "unknown variant")
+        _require(reference is not None or not omit, "missing reference")
+        if reference is not None:
+            _require(reference["engine"] == self.engine, "wrong reference engine")
+        for cal in self.calendars:
+            if "opening" in self.omit or variant == "open":
+                cal.openings = [(t, i) for i, t, end, *_ in cal.rounds if t is not None and end is not None]
+            if "clock" in self.omit:
+                delay = round(st.median(end-t for _, t, end, *_ in cal.rounds if t is not None and end is not None))
+                cal.done = {i: t+delay if t is not None and end is not None else None
+                            for i, t, end, *_ in cal.rounds}
+
+    def identify(self, phase, lane, root, key):
+        identity = self.identities.identify(phase, lane, root, key)
+        return identity, self.reference["turns"].get(identity) if self.reference else None
+
+    def place(self, row, forced):
+        a, now = row.get("observed"), row["credit"]
+        def given(name):
+            return a is not None and name not in self.omit
+        if given("length"):
+            row.update(isl=a["isl"])
+            if not a["cancelled"]:
+                row.update(limit=a["osl"], osl=a["osl"], error=False)
+        length = row["isl"]
+        lag = 0 if self.variant == "immediate" else self.delays["admission"]
+        if given("arrival"):
+            row.update(start=now+a["start"]-a["credit"])
+            ready = now+a["ready"]-a["credit"]
+        else:
+            ready = row["start"]+lag
+        if row["sess"] not in self.placement:
+            dp = self.choice.choice(self.destinations)
+            self.placement[row["sess"]] = len(self.placement) % 8 if self.variant == "balanced" else dp
+        rank = a["rank"] if given("rank") else self.placement[row["sess"]]
+        pool = self.by_key.get(row["key"])
+        hit, replay = _placement_sample(pool, length, self.choice.getrandbits(32))
+        if not pool:
+            self.totals["cold_default"] += 1
+        if self.variant == "cold":
+            hit = replay = 0
+        if given("prompt"):
+            hit, replay = a["hit"], a["replay"]
+            _require(hit < length, "length substitution invalidates supplied reuse")
+        n, last, cut, extra = _draw_verifies(self.rng, row["limit"], forced, self.engine)
+        if self.variant == "mean":
+            n = max(int(row["limit"] > 1), round((row["limit"]-1)/forced))
+        tail = 0 if self.variant == "no_tail" else int(extra > 0)
+        if given("advance") and (not a["cancelled"] or given("cancel")):
+            n = a["n"]
+        if given("release") and (not a["cancelled"] or given("cancel")):
+            tail = a["tail"]
+        row.update(ready=ready, rank=rank, hit=hit, replay=replay, scheduled=length-hit+replay,
+                   n=n, last_width=last, cut=cut, extra_draw=extra, tail=tail)
+        self.calendars[rank].add(row)
+
+    def deliver(self, row):
+        a = row.get("observed")
+        d = self.delays
+        first, last = row["pair"]
+        f, l, callback = d["service_to_first"], d["service_to_last"]+d["last_to_export_end"], d["profiling"]
+        if self.variant == "no_delivery":
+            f = l = 0
+        if self.variant == "no_callback":
+            callback = 0
+        if a and not a["cancelled"]:
+            if "delivery" in a:
+                if "delivery" not in self.omit:
+                    f, l = a["delivery"][:2]
+                if "callback" not in self.omit:
+                    callback = a["delivery"][2]
+            elif "delivery" not in self.omit:
+                self.totals["unsupported_delivery"] += 1
+                return False
+        content = first+f
+        end = last+l if row["n"] or (a and "delivery" in a and "delivery" not in self.omit) else content
+        if content < row["start"] or end < content or end+callback < end:
+            self.totals["invalid_order"] += 1
+            return False
+        length = row["limit"]
+        row.update(content=content, end=end, receive=end+callback, steps=row["n"],
+                   ttft=(content-row["start"])/1e6, itl=(end-content)/(length-1)/1e6 if length > 1 else None)
+        return True
+
+    def frozen(self, lengths, forced, gpus):
+        """Hold issue times fixed. The recorded cancellation mask censors partial answers unless removed."""
+        _require(self.reference is not None, "need lifecycle for fixed issues")
+        rows = []
+        for a in self.reference["turns"].values():
+            if a["identity"][0] != "profiling":
+                continue
+            cap = lengths[a["key"]][1] if a["cancelled"] else a["osl"]
+            row = dict(observed=a, identity=a["identity"], key=a["key"], k=a["k"] if "rank" not in self.omit else a["seq"],
+                       credit=a["credit"], start=a["credit"] if "arrival" in self.omit else a["start"],
+                       isl=a["isl"], limit=cap, osl=cap, root=a["root"], sess=a["sess"],
+                       cancelled=a["cancelled"] and "cancel" not in self.omit, returned=a["returned"], end=None)
+            self.place(row, forced)
+            rows.append(row)
+        for cal in self.calendars:
+            for t, i in cal.openings:
+                for row in cal.open(t, i):
+                    if row["cancelled"] or "pair" not in row or not self.deliver(row):
+                        continue
+                    row["returned"] = row["receive"]
+                    if row["end"] > 3630_000_000_000:
+                        row["cancelled"] = True
+        good = [r for r in rows if not r["cancelled"] and r["end"] is not None]
+        return dict(prediction=_feedback_summary(good, 3600_000_000_000, gpus),
+                    audit=self.compare(rows), clock=self.audit())
+
+    def compare(self, rows, warm=None):
+        from collections import Counter
+
+        result = {}
+        for phase, simulated in (("warmup", warm), ("profiling", rows)):
+            if simulated is None:
+                continue
+            observed = [r for r in self.reference["turns"].values() if r["identity"][0] == phase]
+            prefix = next((i for i, (a, b) in enumerate(zip(observed, simulated))
+                           if a["identity"] != b["identity"]), min(len(observed), len(simulated)))
+            def edge(xs):
+                if prefix == len(xs):
+                    return None
+                r = xs[prefix]
+                return [r["identity"][1], r["key"][1], r["credit"]]
+            stats = Counter()
+            for r in simulated:
+                a = r["observed"]
+                if a is None:
+                    continue
+                stats.update(matched=1, lag_l1=abs(r["credit"]-a["credit"]))
+                if phase == "profiling":
+                    stats.update(rank=int(a["rank"] == r["rank"]), work=int(a["scheduled"] == r["scheduled"]),
+                                 same_n=int(a["n"] == r["n"]), same_tail=int(a["tail"] == r["tail"]),
+                                 work_l1=abs(a["scheduled"]-r["scheduled"]))
+                if not a["cancelled"] and not r["cancelled"] and r["end"] is not None:
+                    stats.update(paired=1, response_l1=abs((r["end"]-r["start"])-(a["end"]-a["start"])),
+                                 return_l1=abs((r["returned"]-r["credit"])-(a["returned"]-a["credit"])))
+            cuts = {}
+            for sec in ((None,) if phase == "warmup" else (60, 1800, 3600, 3640)):
+                def totals(xs):
+                    batch = [r for r in xs if sec is None or r["credit"] < sec*10**9]
+                    lane = Counter(r["identity"][1] for r in batch)
+                    prompt, decode, ranks = Counter(), Counter(), Counter()
+                    for r in batch:
+                        if phase == "warmup" and "observed" in r:
+                            # Only project the known warmup work for supported turns.
+                            r = r["observed"]
+                        if r is not None and "rank" in r:
+                            d = r["rank"]
+                            ranks[d] += 1
+                            prompt[d] += r["scheduled"]
+                            decode[d] += r["n"]+r["tail"]
+                    return lane, [list(map(x.__getitem__, range(8))) for x in (ranks, prompt, decode)]
+                actual, aw = totals(observed)
+                model, mw = totals(simulated)
+                cuts[str(sec)] = dict(issued=[sum(actual.values()), sum(model.values())],
+                                      lane_extra=sum((model-actual).values()), lane_missing=sum((actual-model).values()),
+                                      equal_lanes=sum(actual[i] == model[i] for i in range(1024)),
+                                      observed=aw, generated=mw)
+            result[phase] = dict(prefix=prefix, actual=edge(observed), simulated=edge(simulated), counts=stats, cuts=cuts)
+        activity = defaultdict(Counter)
+        for rank, cal in enumerate(self.calendars):
+            for i, gate, (g, p, c), (n, tokens, chunks), _ in cal.activity():
+                cut = next((t for t in (60, 1800, 3600) if gate is not None and gate < t*10**9),
+                           3640 if gate is not None else 0)
+                activity[str(cut)].update(local=1, g=g, p=p, c=c, rows=n, tokens=tokens, chunks=chunks,
+                                          same=int((g, p, c) == (n, tokens, chunks)))
+                if (g, p, c) != (n, tokens, chunks) and gate is not None:
+                    first = [gate, rank, i, g, p, c, n, tokens, chunks]
+                    result["first_local"] = min(first, result.get("first_local", first))
+        result["activity"] = activity
+        result["shifts"] = self.reference["shifts"]
+        return result
+
+
+class _SubstitutionRouter(_RankRouter):
+    """Match structural identities without relying on global issue order or passing a target to a forecast."""
+
+    def record_lane(self, root, lane):
+        _require(self.lanes.setdefault(root, lane) == lane, "tree changed lanes")
+
+    async def send_credit(self, credit):
+        try:
+            await self._issue(credit)
+        except Exception as exc:
+            # Some manager tasks turn a router exception into a failed child.
+            self.clock.issue_failure = exc
+            raise
+
+    async def _issue(self, credit):
+        key = credit.conversation_id, credit.turn_index
+        root = credit.effective_root_correlation_id
+        lane = self.lanes[root]
+        identity, a = self.clock.identify(self.phase, lane, root, key)
+        now = self.now()
+        lag, duration, isl, osl, _, _ = self.bank.draw(self.phase, key)
+        row = dict(key=key, k=credit.id, credit=now, start=now+lag, isl=isl, osl=osl,
+                   root=root, sess=credit.x_correlation_id, identity=identity, observed=a,
+                   error=osl is None, cancelled=False, end=None, receive=None)
+        handle = None
+        if self.phase == "warmup":
+            if self.clock.variant == "median_warm":
+                duration = round(lag+self.bank.defaults[self.phase][1]*1e6)
+            row.update(end=now+duration, receive=now+duration+self.fit.delays["warmup"])
+            if a and "warm" not in self.clock.omit:
+                row.update(start=now+a["start"]-a["credit"], end=now+a["end"]-a["credit"],
+                           receive=now+a["returned"]-a["credit"], isl=a["isl"], osl=a["osl"], error=a["error"])
+            handle = self.loop.call_at(self.origin+row["receive"]/1e9, self._return, credit)
+        else:
+            if osl is None:
+                row["isl"], osl = self.bank.lengths[key]
+            row["limit"] = osl
+            self.clock.place(row, self.forced)
+        self.sent[self.phase].append(row)
+        self.pending[credit.id] = credit, row, handle
+
+    def _open(self, cal, t, i):
+        for row in cal.open(t, i):
+            if row["cancelled"] or "pair" not in row:
+                continue
+            if not self.clock.deliver(row):
+                continue
+            _require(self.now() <= row["receive"], "return before opening")
+            credit, _, _ = self.pending[row["k"]]
+            handle = self.loop.call_at(self.origin+row["receive"]/1e9, self._return, credit)
+            self.pending[credit.id] = credit, row, handle
+
+
 def _observe_manager(router):
     """Count actual handle replacements and pending predecessor submissions in the installed scheduler."""
     from contextlib import ExitStack
@@ -1563,6 +1907,16 @@ def _observe_manager(router):
 
     stack = ExitStack()
     counts = router.counts
+    if isinstance(router, _SubstitutionRouter):
+        from aiperf.timing.strategies.agentic_replay import AgenticReplayStrategy
+        assign = AgenticReplayStrategy._mint_marker_for_session
+        router.lanes = {}
+
+        def attach(strategy, root_correlation_id, conversation_id, trajectory_index):
+            router.record_lane(root_correlation_id, trajectory_index)
+            return assign(strategy, root_correlation_id, conversation_id, trajectory_index)
+
+        stack.enter_context(patch.object(AgenticReplayStrategy, "_mint_marker_for_session", attach))
 
     def observe(method, name):
         def shift(scheduler, *args, **kwargs):
@@ -1573,6 +1927,8 @@ def _observe_manager(router):
             result = method(scheduler, *args, **kwargs)
             if result > 0 and router.phase == "profiling":
                 counts[name] += before
+                counts[name+"_calls"] += 1
+                counts[name+"_ns"] += round(result*1e9)
             return result
         return shift
 
@@ -1593,12 +1949,12 @@ def _observe_manager(router):
     return stack
 
 
-def service_replay(donor, corpus, calibration, gpus, forced, clock=None):
-    """Run one donor on the installed scheduler. No evaluation point or result is needed."""
+def service_replay(donor, corpus, calibration, gpus, forced, clock=None, *, graph_lengths=None):
+    """Replay a donor. Optional graph_lengths must come from _agentx_graph for this corpus and run."""
     from pathlib import Path
 
     run = _agentx_run(donor)
-    graph, lengths = _agentx_graph(corpus, run)
+    graph, lengths = _agentx_graph(corpus, run) if graph_lengths is None else graph_lengths
     events = []
     load(Path(donor) / "aiperf/profile_export.jsonl", events=events)
     bank = _ResponseBank(events, lengths, invalid_returns=True)
@@ -1608,6 +1964,8 @@ def service_replay(donor, corpus, calibration, gpus, forced, clock=None):
 
     def factory(bank, loop):
         router_class = _RankRouter if isinstance(clock, RankForecast) else _ServiceRouter
+        if isinstance(clock, RankSubstitution):
+            router_class = _SubstitutionRouter
         router = router_class(bank, loop, calibration, clock, forced)
         counts["manager"] = router.counts
         return router
@@ -1622,6 +1980,10 @@ def service_replay(donor, corpus, calibration, gpus, forced, clock=None):
                   branches=branches["profiling"], defaults=bank.defaults, fallback=dict(bank.misses))
     if clock is not None:
         counts.update(clock=clock.audit(), successful_steps=sum(r["steps"] for r in good))
+    if isinstance(clock, RankSubstitution):
+        _require(not counts["branches"].get("children_errored"), "unexpected failed child")
+    if isinstance(clock, RankSubstitution) and clock.reference:
+        counts["matching"] = clock.compare(rows, sent["warmup"])
     return dict(counts=counts, delays=calibration.delays, calibration=calibration.counts,
                 prediction=_feedback_summary(good, counts["manager"]["profiling_stop_ns"], gpus))
 
