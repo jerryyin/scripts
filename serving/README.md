@@ -248,3 +248,21 @@ result = rt.service_replay(donor, corpus, fit, 8, 3.51, clock)
 ```
 
 Each call needs a fresh clock. The fitted delays are medians in ns. Observed advancing rows cycle by output length in link order. Only unseen lengths use rounded (outputs minus one) / forced, at least one step for multi-token replies. The donor supplies issue-to-start and time to first content by visit, including warmup, with the same phase median fallback as --agentx-replay. Invalid content returns its credit and contributes no score. Profile requests past the clock remain pending until cancellation. Counts include attempted work even on cancelled requests. Check clock.excess_rows and prompt_excess before interpreting a forecast. A positive count rules out the placement as a feasible reconstruction. Neither clock enforces batch capacity or simulates admission. Call service_validation(point, corpus, gpus) separately after prediction. service_errors(prediction, target, repeat) accepts the prediction and two measured dictionaries and tests each relative error against one relative sample standard deviation.
+
+### Offline service with rank queues
+
+Use the authenticated device and link pair described in tokenspeed/serving. Run in a separate process with PYTHONHASHSEED=0, NumPy, orjson and agentx-harness 1.0.14, and put serving and tokenspeed/serving on PYTHONPATH. First run rank_check on each instrumented diagnostic. Check the predicted first opening, chunks and occupancy against observation before interpreting a forecast.
+
+```python
+import request_times as rt
+import e2e_decompose as ed
+
+fit = rt.rank_fit(diagnostic_data, links)
+calendar = ed.rank_rounds(round_point, engine, 8, 6, 3640)
+model = rt.RankForecast(fit, calendar, seed=42)
+result = rt.service_replay(donor, corpus, model, 8, 3.51, model)
+```
+
+A fresh model uses the observed local openings and timing proxies for up to 3600 seconds of sending, 30 of grace and 10 of cancellation. A donor clock is independent of the held-out hour. A target clock conditions on its realized server work. Score separately after the forecasts. Neither clock predicts a change in service time as the simulated load changes. Only the configured rank capacity is enforced. Extra and vacant rows quantify disagreement with recorded occupancy.
+
+Warmup uses donor replies. The installed timing manager drives both phases. The donor supplies profile issue-to-start and lengths by turn. An invalid reply takes work at corpus lengths but returns no scored usage. Admission and callback lags are pooled diagnostic medians. Sample diagnostic destination and hit by turn in credit order, cycling repeats, and keep a simulated correlation on its first rank. No match uses a cold turn and round-robin assignment. Count affinity overrides and length changes. This assumes transferable cache hits, with no gateway or eviction model. Verify in independent floor/ceil draws, stop at the cap and count an extra speculative dispatch on T and on V when more than one token remained for the last advance. The virtual cancellation returns a credit without scored output. The continued-service sensitivity permits outstanding work through the clock suffix, including after return, without assuming a particular server abort time. Inspect unfinished work and advances beyond the observed clock separately. No delivery is reconstructed from server work.
