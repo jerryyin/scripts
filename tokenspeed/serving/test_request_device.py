@@ -999,7 +999,8 @@ def test_hold_history_consensus_join(tmp_path):
     path = stream / "core-5-100.jsonl"
     e = dict(rank=5, pid=100, role="core", event="hold", seq=7, anchor=stamp(12), start_ns=11, rpc=42)
     path.write_text(json.dumps(e) + "\n")
-    summary = dict(streams={"5/core": {"pid": 100}})
+    summary = dict(streams={"5/core": {"pid": 100}}, revision=REV)
+    limits = SimpleNamespace(ranks=8)
     send = dict(phase="send", method="execute_dummy_batch", rpc=42)
     sync = dict(phase="consensus", mono_ns=10, running=False, rpc=42)
     with closing(sqlite3.connect(":memory:")) as db:
@@ -1008,7 +1009,7 @@ def test_hold_history_consensus_join(tmp_path):
 
         def joined(*primary):
             owner = SimpleNamespace(_observer_events=lambda *args: iter(primary))
-            return list(reader._policy_records(owner, db, tmp_path, summary, 5))
+            return list(reader._policy_records(owner, db, tmp_path, summary, 5, limits=limits))
 
         assert joined(send, sync) == [dict(e, running=False, dummy=True)]
         with pytest.raises(ValueError, match="wrong primary"):
@@ -1020,14 +1021,16 @@ def test_hold_history_consensus_join(tmp_path):
         with pytest.raises(ValueError, match="missing hold"):
             joined(send, sync, sync)
 
+        db.execute("update source set event='open'")
+        opened = dict(e, event="open", revision=REV, peers=8)
+        path.write_text(json.dumps(opened) + "\n")
+        assert joined() == [opened]
+        path.write_text(json.dumps(dict(opened, peers=7)) + "\n")
+        with pytest.raises(ValueError, match="wrong policy recording"):
+            joined()
 
-def test_ordered_cache(tmp_path):
-    import subprocess
-    from pathlib import Path
 
-    binary = tmp_path / "reader"
-    subprocess.run(["g++", "-std=c++17", "-O2", Path(reader.__file__).with_name("_request_cache.cpp"),
-                    "-o", binary], check=True)
+def _cache_journal():
     events = [
         "0 empty 1 9 9999 1 256 0 160 160 32768 0 6 4 8192 0 0",
         "0 group 0 1 64 4 3 1 128 0 1 1 0",
@@ -1046,10 +1049,21 @@ def test_ordered_cache(tmp_path):
                    "0 evict 1", "0 remove 1", "0 refs 1 0", "3 submit 257 999 256", "3 page 256 1 2",
                    "3 end 257 5 6", "3 lookup 999 256", "3 missing 256 256 2", "3 hit 0 0 0",
                    "3 admit 0 0 257 2", "0 close"])
-    raw = "".join(f"{i} {v}\n" for i, v in enumerate(events, 1))
+    return "".join(f"{i} {v}\n" for i, v in enumerate(events, 1))
 
-    def run(data):
-        return subprocess.run([binary, "9"], input=data, text=True, capture_output=True)
+
+def test_ordered_cache(tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    binary = tmp_path / "reader"
+    subprocess.run(["g++", "-std=c++17", "-O2", Path(reader.__file__).with_name("_request_cache.cpp"),
+                    "-o", binary], check=True)
+    raw = _cache_journal()
+    args = ("9", "160", "32768", "6", "8192", "128", "2")
+
+    def run(data, expected=args):
+        return subprocess.run([binary, *expected], input=data, text=True, capture_output=True)
 
     result = run(raw)
     assert result.returncode == 0, result.stderr
@@ -1060,6 +1074,18 @@ def test_ordered_cache(tmp_path):
     for invalid in (raw[:-1], raw.replace("refs 1 1", "refs 1 3"), raw.replace("hit 256", "hit 0"),
                     raw.replace("missing 256 256 2", "missing 256 256 0"), raw.replace("page 256 1 2", "page 256 1 3")):
         assert run(invalid).returncode == 2
+
+    for invalid in (args[:1], (*args[:-1], "0"), (*args[:-1], "2x")):
+        assert run(raw, invalid).returncode == 2
+    for i in range(len(args)):
+        wrong = (*args[:i], str(int(args[i])+1), *args[i+1:])
+        assert run(raw, wrong).returncode == 2
+    for old, new in (("160 160", "160 161"), ("256 0 160", "128 0 160"), ("group 1 0 128", "group 1 0 64"),
+                     ("8192 0 0", "8192 1 0"), ("admit 256 128", "admit 256 64")):
+        assert run(raw.replace(old, new)).returncode == 2
+    other = (raw.replace("160 160 32768 0 6 4 8192", "80 80 4096 0 4 4 1024")
+             .replace("0 160 0", "0 80 0").replace("1 128 0 1", "1 64 0 1").replace("admit 256 128", "admit 256 64"))
+    assert run(other, ("9", "80", "4096", "4", "1024", "64", "2")).returncode == 0
 
 
 def test_cache_dispatch_and_final_bit():
@@ -1077,16 +1103,35 @@ def test_cache_dispatch_and_final_bit():
     peer = dict(plans=[[0, 0, 160, 0, 0], [0, 0, 160, 1, 0], [0, 0, 160, 2, 0]])
     data = dict(engine="T", ranks=[dict(rounds=[[1, 1, 1, 0, 0, 0], [2, 2, 2, 0, 0, c]]) for c in (1, 0)])
     from types import SimpleNamespace
-    modes, audit = ed.journal_permissions([rank, peer], data, limits=SimpleNamespace(ranks=2))
+    limits = SimpleNamespace(ranks=2)
+    modes, audit = ed.journal_permissions([rank, peer], data, limits=limits)
     assert modes == [{1: "unknown", 2: "group"}, {1: "unknown", 2: "unknown"}]
     assert audit["groups"]["unindexed"] == audit["groups"]["unknown_pending"] == audit["total"]["local_veto"] == 1
     for r in (rank, peer):
         r["counts"] = dict(parents=10, max_active_bound=9)
-    _, audit = ed.journal_permissions([rank, peer], data, limits=SimpleNamespace(ranks=2), hold_us=1)
+    _, audit = ed.journal_permissions([rank, peer], data, limits=limits, hold_us=1)
     assert audit["groups"]["closed"] == audit["groups"]["unindexed_closed"] == 1
     peer["plans"][2][1] = 1
     with pytest.raises(ValueError, match="fresh demand"):
-        ed.journal_permissions([rank, peer], data, limits=SimpleNamespace(ranks=2))
+        ed.journal_permissions([rank, peer], data, limits=limits)
+    peer["counts"]["max_active_bound"] = 10
+    _, audit = ed.journal_permissions([rank, peer], data, limits=limits)
+    assert audit["groups"]["unknown_pending"] == audit["total"]["veto_demand"] == 1
+    assert not audit["groups"]["closed"]
+
+
+def test_local_permission_hold_boundary():
+    from types import SimpleNamespace
+    from e2e_decompose import journal_permissions
+
+    cache = [dict(plans=[[1, 1, 1, 1, 1], [0, 0, 1, 2, 0], [1, 1, 1, 3, 0]])]
+    rounds = [[1, 1, 2, 0, 1, 1], [2, 1069000000, 1069000001, 1, 0, 0], [3, 1069000002, 1069000003, 1, 0, 0]]
+    data = dict(engine="T", ranks=[dict(rounds=rounds)])
+    for gate, key in [(1069000000, "early_open"), (1069000001, "late_open")]:
+        rounds[1][1] = gate
+        modes, audit = journal_permissions(cache, data, limits=SimpleNamespace(ranks=1), hold_us=1069000)
+        assert modes == [{1: "group", 2: "unknown", 3: "group"}]
+        assert audit["groups"][key] == audit["total"]["allowed_empty"] == 1
 
 
 def test_cache_work_keeps_replay_and_cancellations():

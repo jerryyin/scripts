@@ -92,7 +92,18 @@ static U number(const char*& s, const char* end) {
 }
 
 int main(int argc, char** argv) {
-    check(argc == 2, "supply scheduler PID");
+    check(argc == 8, "supply PID slots budget width chunk window0 window3");
+    auto positive = [](std::string_view arg) {
+        int value;
+        auto end = arg.data() + arg.size();
+        auto r = std::from_chars(arg.data(), end, value);
+        check(r.ec == std::errc{} && r.ptr == end && value > 0, "expected positive integer");
+        return value;
+    };
+    const U pid = positive(argv[1]), slots = positive(argv[2]), budget = positive(argv[3]);
+    const U width = positive(argv[4]), chunk = positive(argv[5]);
+    const int windows[] = {positive(argv[6]), 0, 0, positive(argv[7])};
+    const int replay = std::max(windows[0], windows[3]);
     std::ios::sync_with_stdio(false);
     std::cin.tie(nullptr);
     std::unordered_map<Tag, Page, Hash> pages;
@@ -151,16 +162,16 @@ int main(int argc, char** argv) {
         check(s == end, "field count");
         ++counts[std::string(e)];
         if (seq == 1) {
-            check(!id && e=="empty" && a[0]==1 && a[1]==std::stoull(argv[1]) && a[4]==256 &&
-                  !a[5] && a[6]==160 && a[7]==160 && a[8]==32768 && !a[9] && a[10]==6 &&
-                  a[11]==4 && a[12]==8192 && !a[13] && !a[14], "unsupported opening");
+            check(!id && e=="empty" && a[0]==1 && a[1]==pid && a[4]==256 &&
+                  !a[5] && a[6]==slots && a[7]==slots && a[8]==budget && !a[9] && a[10]==width &&
+                  a[11]==4 && a[12]==chunk && !a[13] && !a[14], "unsupported opening");
             owners.resize(a[3]+1);
             counts["parents"] = a[3];
         } else if (seq <= 5) {
-            static const U kinds[]={1,0,0,1}, sizes[]={64,128,64,2}, windows[]={128,0,0,2};
+            static const U kinds[]={1,0,0,1}, sizes[]={64,128,64,2};
             U g = seq-2;
             check(!id && e=="group" && a[0]==g && a[1]==kinds[g] && a[2]==sizes[g] &&
-                  a[3] && a[4] && a[5]==1 && a[6]==windows[g] && !a[7] && a[8]==kinds[g] &&
+                  a[3] && a[4] && a[5]==1 && a[6]==U(windows[g]) && !a[7] && a[8]==kinds[g] &&
                   a[9]==1 && !a[10], "unsupported group");
         } else if (e=="empty" || e=="group") {
             check(false,"duplicate metadata");
@@ -279,7 +290,7 @@ int main(int argc, char** argv) {
             auto& r = requests.at(id);
             auto& p = r.lookup;
             check(!probing && r.looked && !r.admitted && U(p.hit)==a[0] &&
-                  a[1]==U(std::min(128,p.hit)), "claim or replay");
+                  a[1]==U(std::min(replay,p.hit)), "claim or replay");
             r.admitted = true;
             std::cout << "a " << id << ' ' << r.equal << ' ' << r.estimate << ' ' << p.hit << ' '
                       << p.prior << ' ' << p.ready << ' ' << p.ever << ' ' << p.full << ' '

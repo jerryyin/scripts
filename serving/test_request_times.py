@@ -1037,6 +1037,9 @@ def test_native_replacement_and_kill(tmp_path):
             next(r for r in streams["controller"] if r["event"] == "kill_request")["child_pid"] = 4
         args = _write_credit_fixture(root, streams, exports)
         if case == "valid":
+            with pytest.raises(ValueError, match="kill_request: unexpected event or observation loss"):
+                request_times.credit_lifecycle(*args)
+            assert not args[2].exists()
             summary = request_times.credit_lifecycle(*args, native=True)
             assert summary["prefix_only"]["worker_1234abcd"][0] == 3
         else:
@@ -1311,3 +1314,59 @@ def test_generation_identity_scope():
     assert counts["changed_with_removal"] == 0
     request_times._generation_match(counts, (0, "n", "y", dict(a, equal=2, ever=256)), (0, "m", "x", b))
     assert counts["changed_with_removal"] == 1 and counts["changed_equal_wire"] == 1
+
+
+def _generation_inputs(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    credits, service = tmp_path/"credits", tmp_path/"service"
+    claims, lanes = {}, {}
+    with closing(sqlite3.connect(credits)) as db, closing(sqlite3.connect(service)) as work:
+        request_times._credit_schema(db)
+        db.execute("""insert into events(event,data) values('start','{"generation":1}')""")
+        work.execute("create table admission(dp,k,phase_index,credit,first_i,first_row,queue)")
+        for seq, (event, phase, root) in enumerate([("handoff", 0, "a"), ("resume", 1, "a"),
+                                                   ("lane_release", 1, "a"), ("recycle", 1, "b")], 1):
+            request_times._credit_tree(db, lanes, dict(event=event, phase_index=phase, root=root, lane=5, seq=seq))
+        for k, (phase, credit, root) in enumerate([(0, 0, "a"), (1, 0, "a"), (1, 1, "b")], 1):
+            db.execute("insert into attempts(phase_index,credit,root,cancelled,partial) values(?,?,?,?,0)",
+                       (phase, credit, root, credit))
+            mint = dict(lane=5, mint_index=int(root == "b"), trace_pass=0, branch=None, base="t",
+                        minted_marker=root, issued_marker=root)
+            issue = dict(generation=mint, corr=root, parent=None, dataset="A", turn=0)
+            sent = dict(generation=dict(messages="m", marker=root, trace="t", kind="main", outer=0, inner=None,
+                                        cap=7, planned_cap=7, history=1, reset=False, last_reset=None,
+                                        before="a", after="b", wire_edge="c"))
+            for event, data in (("issue", issue), ("send", sent)):
+                db.execute("insert into events(phase_index,credit,event,data) values(?,?,?,?)",
+                           (phase, credit, event, json.dumps(data)))
+            work.execute("insert into admission values(0,?,?,?,?,0,?)",
+                         (k, phase, credit, k, json.dumps(dict(admit=[k-1], release=[k]))))
+            claims[k] = dict(first=k, pos=0, length=257, equal=1, hit=256*phase, prior=0, ready=0, ever=0,
+                             estimate=0, full=256, one=256, two=256, pinned=0)
+        db.commit()
+        work.commit()
+    return credits, service, [dict(claims=claims)]
+
+
+def test_generation_cache_lane_reuse(tmp_path):
+    from dataclasses import replace
+    import pytest
+
+    inputs = _generation_inputs(tmp_path)
+    limits = _limits()
+    summary, caps = request_times.generation_cache(*inputs, limits=limits)
+    assert summary["lanes"] == [1, 1] and summary["mints"] == 2
+    assert caps == {("A", 0): (0, 7)}
+    totals = summary["totals"]
+    assert totals["warmup_initial"]["claims"] == totals["profile_carried"]["claims"] == 1
+    assert totals["profile_recycled"]["claims"] == totals["profile"]["reused"] == 1
+    assert totals["profile"]["replay"] == 256
+    assert summary["repeats"]["across_source"]["changed_equal_wire"] == 1
+    assert summary["repeats"]["profile_turn"]["marker"] == 0
+    shorter, _ = request_times.generation_cache(*inputs, limits=replace(limits, window=64))
+    assert shorter["totals"]["profile"]["replay"] == 128
+    inputs[2][0]["claims"][3]["first"] = 4
+    with pytest.raises(ValueError, match="outside live queue"):
+        request_times.generation_cache(*inputs, limits=limits)
