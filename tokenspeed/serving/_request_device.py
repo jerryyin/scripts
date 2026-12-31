@@ -1765,3 +1765,32 @@ def tokenspeed_cache(owner, events, directory, *, limits):
             require(i == index+1, "active plan index")
             index = i
     return ranks
+
+
+def cache_work(cache, links, *, limits):
+    """Check all observed prompt inputs and price one-at-a-time prefix substitutions on those same requests."""
+    import orjson
+
+    seen = set()
+    counts = {}
+    for line in links:
+        r = orjson.loads(line)
+        d, k = r["dp"], r["key"]
+        require((d, k) not in seen, "duplicate service link")
+        seen.add((d, k))
+        row = cache[d]["claims"][k]
+        w = r["work"]
+        size, hit = row["length"], row["hit"]
+        require((size, hit, min(hit, limits.window)) == (w["prompt"], w["cached"], w["replay"]),
+                "claim and terminal service disagree")
+        phase = "profile" if "profile" in r["labels"] else "warmup" if r["attempt"] else "outside"
+        for variant in ("hit", "estimate", "prior", "ready", "ever", "one", "two", "full"):
+            h = row[variant]
+            replay = min(h, limits.window)
+            delta = size - h + replay - w["scheduled"]
+            require(variant != "hit" or delta == 0, "scheduled work differs from prediction")
+            a = counts.setdefault(phase, {}).setdefault(variant, Counter())
+            a.update(n=1, prefix=h, replay=replay, inputs=size-h+replay, more=int(delta>0), less=int(delta<0),
+                     excess=max(0, delta), shortfall=max(0, -delta), invalid=int(h>=size))
+    require(len(seen) == sum(len(r["claims"]) for r in cache), "incomplete service links")
+    return counts
