@@ -15309,9 +15309,11 @@ def request_work_main(argv):
     ap.add_argument("--endpoint")
     ap.add_argument("--events-dir", type=Path, help="join closed TOKENSPEED_REQUEST_EVENTS_DIR or STEP_RECORD_EVENTS_DIR streams")
     ap.add_argument("--credit-db", type=Path, help="request_times.py lifecycle SQLite file")
-    ap.add_argument("--device-db", type=Path, help="index paired admission and stream events into a new SQLite file")
-    ap.add_argument("--device-local-tokens", type=int, nargs="+", metavar="N",
-                    help="with --device-db: exact local token counts to tally across indexed launches")
+    ap.add_argument("--device-db", type=Path,
+                    help="index paired admission and stream events into a new SQLite file, requires "
+                         "--device-local-tokens N [N ...] for exact local token counts to tally across indexed launches")
+    # Document the companion above to keep the usage printed on existing refusals stable.
+    ap.add_argument("--device-local-tokens", type=int, nargs="+", metavar="N", help=argparse.SUPPRESS)
     ap.add_argument("--served-revision", help="full served toolkit (vLLM) or engine (TokenSpeed) commit")
     ap.add_argument("--qualified-device-segments", action="store_true",
                     help="isolate exactly reconciled vLLM admission and paired-RPC writer gaps")
