@@ -8342,7 +8342,7 @@ def _index_groups(by_dp, groups, ranks):
             "nearest_changed_rounds": rounds, "example": example}
 
 
-def _vllm_dp_rows(steps, start, end, index_ranks=None):
+def _vllm_dp_rows(steps, start, end, index_ranks=None, *, prefix_after=None):
     by_dp = collections.defaultdict(list)
     for st in steps:
         if start <= st["start"] < end:
@@ -8350,6 +8350,19 @@ def _vllm_dp_rows(steps, start, end, index_ranks=None):
     for v in by_dp.values():
         v.sort(key=lambda s: s["start"])
     dps = sorted(by_dp)
+    if prefix_after is not None:
+        if index_ranks is None or not dps or dps != list(range(index_ranks)):
+            raise ValueError("expected one timer stream for every DP rank")
+        common = min(map(len, by_dp.values()))
+        excluded = []
+        for d in dps:
+            stream = by_dp[d]
+            tail = stream[common:]
+            if tail and (len(tail) != 1 or tail[0]["start"] < prefix_after
+                         or tail[0]["i"] != stream[common - 1]["i"] + 1):
+                raise ValueError(f"rank {d}: expected only a terminal index after sending")
+            excluded.extend(tail)
+            del stream[common:]
     groups = []
     if dps:
         keys = {d: [s["start"] for s in by_dp[d]] for d in dps}
@@ -8365,6 +8378,8 @@ def _vllm_dp_rows(steps, start, end, index_ranks=None):
             groups.append(g)
     if index_ranks is not None:
         audit = _index_groups(by_dp, groups, index_ranks)
+        if prefix_after is not None:
+            audit["excluded"] = excluded
     rows = []
     for g in groups:
         kinds = {d: vllm_step_kind(s) for d, s in g.items()}
@@ -8804,15 +8819,15 @@ def _timer_round(group, width):
                        longest=max(s["gpu_ms"] for s in group))
 
 
-def indexed_vllm_groups(steps, start, end, ranks):
+def indexed_vllm_groups(steps, start, end, ranks, *, prefix_after=None):
     """Return complete timer groups in index order (one step per rank) and the nearest-start audit."""
-    by_dp, dps, _, audit = _vllm_dp_rows(steps, start, end, index_ranks=ranks)
+    by_dp, dps, _, audit = _vllm_dp_rows(steps, start, end, index_ranks=ranks, prefix_after=prefix_after)
     return zip(*(by_dp[d] for d in dps)), audit
 
 
-def _timer_work(steps, start, end, ranks, width):
+def _timer_work(steps, start, end, ranks, width, *, prefix_after=None):
     # A sending boundary can split an index. Validate the full streams before slicing.
-    groups, audit = indexed_vllm_groups(steps, start, end, ranks)
+    groups, audit = indexed_vllm_groups(steps, start, end, ranks, prefix_after=prefix_after)
     return [_timer_round(group, width) for group in groups], audit
 
 
@@ -9115,7 +9130,7 @@ def _profile_bounds(point):
     return tuple(map(int, marks[0]))
 
 
-def joint_point(point, engine, ranks, width, tol, audit=False):
+def joint_point(point, engine, ranks, width, tol, audit=False, *, common_prefix=False):
     """Read the sending and drain boundaries and the complete dispatch or indexed event stream of one point."""
     marks = _profile_bounds(point)
     start, stop, end = (ns / 1e9 for ns in marks)
@@ -9130,9 +9145,11 @@ def joint_point(point, engine, ranks, width, tol, audit=False):
         holds = []
         with (point / "server.stdout.log").open(errors="replace") as fh:
             steps, anchors, _ = parse_vllm_steps(fh, holds)
-        rows, indices = _timer_work(steps, start, end, ranks, width)
+        rows, indices = _timer_work(steps, start, end, ranks, width, prefix_after=stop if common_prefix else None)
         summary = ("index", indices["first"], indices["last"], indices["nearest_wrong_pairs"],
                    indices["nearest_changed_rounds"], len(anchors), max(x["sync_us"] for x in anchors))
+        if common_prefix:
+            summary += ({"excluded": indices["excluded"]},)
     else:
         raise ValueError(engine)
     return tuple(map(str, marks)), rows, holds, summary
@@ -9150,6 +9167,8 @@ def joint_work_main(argv):
     ap.add_argument("--verify-rows", type=int, required=True)
     ap.add_argument("--peer-tol-ms", type=float, default=20)
     ap.add_argument("--hold-ms", type=float, required=True, help="threshold for prompt-spacing counts")
+    ap.add_argument("--common-prefix", action="store_true",
+                    help="audit and omit one unmatched terminal vLLM index after sending")
     ap.add_argument("--audit-budget", type=int, metavar="TOKENS",
                     help="audit per-rank input cap, conditional graph padding and shared-cell weights "
                          "(needs both engines' logged decode graph sizes)")
@@ -9168,7 +9187,7 @@ def joint_work_main(argv):
         for i, point in enumerate(points, 1):
             label = engine + str(i)
             marks, rows, holds, summary = joint_point(point, engine, a.ranks, a.verify_rows, a.peer_tol_ms / 1000,
-                                                       audit=True)
+                                                       audit=True, common_prefix=a.common_prefix)
             start, stop, end = (int(x) / 1e9 for x in marks)
             print("phase", label, *marks)
             print(summary[0], label, *summary[1:])
@@ -15343,7 +15362,7 @@ def request_work_main(argv):
             ap.error("invalid warmup and profiling boundaries")
         try:
             args = (a.point, a.events_dir, a.ranks, a.verify_rows, windows, a.requests_out, a.batches_out)
-            if a.engine == "vllm" and (a.device_db or a.link_requests):
+            if a.device_db or a.link_requests:
                 import _request_device
                 windows = _request_device.credit_windows(a.point, a.credit_db, windows, warm)
             if a.device_db:
@@ -15366,7 +15385,8 @@ def request_work_main(argv):
                 joined = vllm_observer_join(*args, qualified_prefix=a.qualified_prefix)
         except (ValueError, KeyError, IndexError, TypeError, OSError, sqlite3.Error) as exc:
             ap.error(str(exc))
-        if a.engine == "vllm" and (a.device_db or a.link_requests):
+        if a.device_db or a.link_requests:
+            joined["native_warmup_end_ns"] = windows[0][2]
             joined["metrics_warmup_end_ns"] = warm["phase_ns"]["end_ns"]
         print(json.dumps(joined, indent=2))
         return 0

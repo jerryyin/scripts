@@ -237,6 +237,28 @@ class VllmStepsTest(unittest.TestCase):
         self.assertAlmostEqual(rows[5]["ms"], 540)
         self.assertAlmostEqual(rows[5]["alt"], 540.2, places=3)
 
+    def test_common_prefix(self):
+        def read(steps, cutoff=T0):
+            return batch_log._timer_work(steps, T0, T0 + 4, 2, 6, prefix_after=cutoff)
+
+        for dp in (0, 1):
+            rank = sorted((s for s in self.steps if s["dp"] == dp), key=lambda s: s["i"])
+            steps = [s for s in self.steps if s is not rank[-1]]
+            with self.assertRaises(ValueError):
+                read(steps, None)
+            rows, audit = read(steps)
+            self.assertEqual(len(rows), 39)
+            self.assertEqual(audit["excluded"], [s for s in steps if s["i"] == rank[-1]["i"]])
+            with self.assertRaises(ValueError):
+                read(steps, T0 + 4)
+            for missing in (rank[0], rank[5], rank[-2]):
+                with self.assertRaises(ValueError):
+                    read([s for s in steps if s is not missing])
+            with self.assertRaises(ValueError):
+                read(steps + [rank[0]])
+            with self.assertRaises(ValueError):
+                read(rank)
+
     def test_index_alignment(self) -> None:
         # Rank 0 starts late. Both its starts are closer to rank 1's second step.
         def step(dp, i, start, end, tokens):
