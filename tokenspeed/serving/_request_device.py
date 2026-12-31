@@ -1148,6 +1148,76 @@ class Reader:
         db.execute("insert into meta values('summary',?)", (packed(self.summary),))
 
 
+def trace_candidates(db):
+    """Return each observed work key and a set of reasons to exclude its three-group neighborhood."""
+    issues, keys = {}, {}
+    rows = db.execute("""
+        select g.i,g.shape,g.window,g.complete,g.previous,g.following,g.interior,
+               count(l.dp),min(l.dp),max(l.dp),sum(l.pending),sum(l.timer_pending),
+               max(l.phase='startup'),max(l.window!='sending')
+        from neighbors g left join launch l on g.i=l.i group by g.i order by g.i""")
+    for i, shape, window, complete, prev, nxt, interior, n, low, high, pending, timer, startup, outside in rows:
+        reasons = issues[i] = set()
+        if (n, low, high) != (8, 0, 7):
+            reasons.add("missing_peer")
+        if startup or window == "startup":
+            reasons.add("startup")
+        if outside or window != "sending":
+            reasons.add("outside_sending" if window != "crossing" else "phase_crossing")
+        if pending or timer:
+            reasons.add("pending")
+        if not complete:
+            reasons.add("incomplete")
+        if shape in ("decode_96", "decode_120", "mixed_full"):
+            keys[i] = shape, prev, nxt, interior
+    for i, (shape, prev, nxt, interior) in keys.items():
+        reasons = issues[i].copy()
+        for j in (prev, nxt):
+            if j is None:
+                reasons.add("missing_adjacent")
+            else:
+                reasons.update(issues[j])
+        if not interior:
+            reasons.add("noninterior")
+        yield i, shape, reasons
+
+
+def trace_launch(db, sidecar, role, pid, dp, i):
+    """Fetch both native records by the primary join's offsets. The submit thread owns the host calls."""
+    launch = dict(db.execute("select * from launch where dp=? and i=?", (dp, i)).fetchone())
+    d = launch["dispatch"]
+    host = json.loads(launch["host"])
+    records = {}
+    for tag in ("submit", "result"):
+        seq = launch[tag]
+        byte, mono, wall = db.execute(
+            "select byte,mono,wall from source where dp=? and role=? and seq=? and event=?", (dp, role, seq, tag)
+        ).fetchone()
+        sidecar.seek(byte)
+        e = records[tag] = json.loads(sidecar.readline())
+        require(
+            (e["event"], e["pid"], e["rank"], e["seq"], e.get("i", e.get("index")), e.get("dispatch", d))
+            == (tag, pid, dp, seq, i, d)
+            and e["anchor"][:2] == [mono, wall]
+            and (role == "device" or e["role"] == role and e["dispatch"] == d),
+            "sidecar changed after indexing",
+        )
+    s, r = records["submit"], records["result"]
+    require(
+        s["before"] == host["before"] and s["after"] == host["after"]
+        and ordered(s["tid"]) and r["observed_ns"] == launch["hi_ns"] and r["error"] is None
+        and [m["graph"] for m in r["ranges"] if "graph" in m] == json.loads(launch["graphs"]),
+        "inconsistent indexed submission",
+    )
+    rows = json.loads(launch["rows"] or "[]")
+    require(len(rows) == launch["live"] and sum(x[1] for x in rows) == launch["tokens"]
+            and sum(x[2] == "prompt" for x in rows) == launch["chunks"]
+            and all(x[2] == "prompt" or x[1] == 6 for x in rows), "inconsistent service work")
+    launch.update(host=host, rows=rows, pid=pid, tid=s["tid"], graphs=json.loads(launch["graphs"]),
+                  ranges=r["ranges"])
+    return launch
+
+
 def ranges(db, events, start, stop):
     """Yield (index, rank, dispatch, result) in [start, stop) from the original unchanged sidecars."""
     summary = json.loads(db.execute("select value from meta where name='summary'").fetchone()[0])

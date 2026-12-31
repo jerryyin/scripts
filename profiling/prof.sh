@@ -52,6 +52,13 @@ setup_hip_env() {
 
 trace() {
   local OUTBASE="rocprof_ktrace"
+  if [[ ${PROF_TRACE_PAIRED:-0} != 0 ]]; then
+    if [[ $PROF_TRACE_PAIRED != 1 || -z ${PROF_TRACE_OUT:-} ||
+          ! ${PROF_TRACE_EXTRA:-} =~ (^|[[:space:]])(-P|--collection-period)[[:space:]]+[0-9]+:[1-9][0-9]*:1([[:space:]]|$) ]]; then
+      echo "prof.sh: paired trace needs PROF_TRACE_PAIRED=1, PROF_TRACE_OUT and explicit collection periods" >&2
+      return 2
+    fi
+  fi
 
   resolve_rocm_dir || exit 1
   setup_hip_env
@@ -66,6 +73,11 @@ trace() {
     fi
     mkdir -p "$PROF_TRACE_OUT"
     echo "[trace] kernel trace of: $* -> $PROF_TRACE_OUT" >&2
+    if [[ ${PROF_TRACE_PAIRED:-0} == 1 ]]; then
+      python3 "$SCRIPT_DIR/analyze_trace.py" --clock-sample "$PROF_TRACE_OUT/before.json"
+      exec rocprofv3 --kernel-trace --hip-runtime-trace --hip-graph-trace --hip-event-trace --memory-copy-trace \
+        ${PROF_TRACE_EXTRA:-} -d "$PROF_TRACE_OUT" -o "%pid%" --output-format rocpd -- "$@"
+    fi
     exec rocprofv3 --kernel-trace ${PROF_TRACE_EXTRA:-} -d "$PROF_TRACE_OUT" -o "%pid%" --output-format csv -- "$@"
   fi
 
