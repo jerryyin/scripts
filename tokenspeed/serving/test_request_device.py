@@ -805,3 +805,23 @@ def test_segments_refuse_unreconciled_gaps(tmp_path, capsys, damage):
     with pytest.raises(SystemExit):
         run(tmp_path, streams, "vllm", "--qualified-device-segments")
     assert not (tmp_path / "device.db").exists()
+
+
+def test_population_release_and_reselection():
+    records = [
+        dict(phase="add", prompt=9),
+        dict(phase="add", prompt=12),
+        dict(phase="schedule", admitted=[[1, 0, 0, [2, 0, 7]]], preempted=[], rows=[[1, 2, 3, True]]),
+        dict(phase="schedule", admitted=[], preempted=[1], rows=[]),
+        dict(phase="schedule", admitted=[[1, 1, 0, None]], preempted=[], rows=[[1, 0, 9, True]]),
+        dict(phase="finish", rows=[[2, "cancelled"]], reason="FINISHED_ABORTED"),
+        dict(phase="result", rows=[[1, 0, 0, 1, 1, 1, "LENGTH"]], extra=[]),
+    ]
+    with closing(sqlite3.connect(":memory:")) as db:
+        db.execute("create table transition(dp,seq,pos,mono,wall,window,k,action,n,detail,waiting,active)")
+        reader._transitions(db, 1, (dict(r, seq=i, mono_ns=i, wall_ns=i) for i, r in enumerate(records, 1)),
+                            lambda t: "sending")
+        assert db.execute("select action,waiting,active from transition").fetchall() == [
+            ("add", 1, 0), ("add", 2, 0), ("select", 1, 1), ("first", 1, 1), ("preempt", 2, 0),
+            ("select", 1, 1), ("later", 1, 1), ("release", 0, 1), ("release", 0, 0),
+        ]
