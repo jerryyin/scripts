@@ -381,3 +381,18 @@ def test_missing_copy_and_external_activity(tmp_path):
     assert row["issues"] == {"memcpy_without_activity": 1}
     assert {r["reason"] for r in residual} == {"other_thread", "orphan_activity"}
     assert doc["trace"]["0"]["raw_union_ns"]["intersection_unlinked"] == 15
+
+
+def test_earlier_enqueue_cannot_hide_an_inverted_pair(tmp_path):
+    args = fixture(tmp_path)
+    with closing(sqlite3.connect(args[2]/"100.db")) as db:
+        db.executescript("""
+            update rocpd_hip_event set start=2113 where id=21;
+            update rocpd_hip_event set start=2153 where id=24;
+        """)
+    doc, row, residual = ledger(args)
+    assert not residual and doc["rejected_launches"] == {"marker_order": 1}
+    assert row["marker_offset_ns"] == [98, 102]
+    assert doc["trace"]["0"]["marker_offset_ns"] == row["marker_offset_ns"]
+    assert doc["linked_groups"] == [1, 2, 3, 4, 5]
+    assert doc["linked_counts"]["kernel"] == 80 and doc["linked_counts"]["copy"] == 40

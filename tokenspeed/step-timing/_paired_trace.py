@@ -56,6 +56,7 @@ def marker_reader(calls, lo, hi):
 def markers(ranges, calls, lo, hi):
     edge = marker_reader(calls, lo, hi)
     mapping, handles = {}, set()
+    enqueue = False
     for m in ranges:
         a, first = edge(m["record_start_ns"])
         b, last = edge(m["record_end_ns"])
@@ -63,7 +64,7 @@ def markers(ranges, calls, lo, hi):
             check(r["handle"] not in handles, "marker_reused")
             handles.add(r["handle"])
         check(first["end"] <= last["start"], "marker_order")
-        check(first["start"] >= a["end"] and last["start"] >= b["end"], "marker_enqueue")
+        enqueue |= first["start"] < a["end"] or last["start"] < b["end"]
         check(first["queue"] == last["queue"] and first.get("agent") == last.get("agent"), "marker_queue")
         streams = {x["stream"] for x in (first, last) if "stream" in x}
         check(len(streams) <= 1, "marker_stream")
@@ -71,6 +72,8 @@ def markers(ranges, calls, lo, hi):
                  device_ns=[first["end"], last["start"]])
         identity = (m["queue"], m["trace_stream"], m.get("handle"))
         check(mapping.setdefault(m["stream"], identity) == identity, "stream_changed")
+    # Keep prior order failures visible even if an earlier pair superficially passed.
+    check(not enqueue, "marker_enqueue")
 
 
 def host_ranges(ranges, a, lo, hi):
@@ -130,6 +133,7 @@ def correlate(owner, trace, launch, spec, rules, clock, calls):
         if graph:
             replay = replay_ranges(ranges, enclosing)
             j = replay[-1]
+            check(replayed.isdisjoint(replay), "repeated_replay")
             replayed.update(replay)
             a.update(generation=ranges[j]["graph"], replay_range=j)
             check(graphs[0].get("queue") and graphs[0]["queue"] == ranges[j]["queue"], "graph_queue")
@@ -195,7 +199,7 @@ def correlate(owner, trace, launch, spec, rules, clock, calls):
     return launch
 
 
-def marker_witnesses(ranges, calls, lo, hi, counts):
+def marker_witnesses(ranges, calls, lo, hi, counts, offsets):
     """Keep clock and stream witnesses even when the event intervals contradict device order."""
     edge = marker_reader(calls, lo, hi)
     witnesses, streams = {}, defaultdict(set)
@@ -209,7 +213,8 @@ def marker_witnesses(ranges, calls, lo, hi, counts):
             counts[str(e)] += 1
             continue
         counts["marker_pairs"] += 1
-        for api, event in ((a, first), (b, last)):
+        for api, event, (left, right) in ((a, first, m["record_start_ns"]), (b, last, m["record_end_ns"])):
+            offsets.append((api["end"] - right, api["start"] - left))
             counts["start_in_api"] += int(api["start"] <= event["start"] <= api["end"])
             counts["end_after_api"] += int(event["end"] > api["end"])
         counts["inverted_pairs"] += int(first["end"] > last["start"])
@@ -237,7 +242,8 @@ def linked_submission(owner, launch, calls, clock, gpus, selected):
             issues["api_clock"] += 1
         elif a["children"] or re.search("Launch|^hipMemcpy|^hipEventRecord", a["fn"]):
             local.append(dict(a, children=[r.copy() for r in a["children"]]))
-    witnesses = marker_witnesses(ranges, local, lo, hi, counts)
+    offsets = []
+    witnesses = marker_witnesses(ranges, local, lo, hi, counts, offsets)
     agents = {first.get("agent") for first, last in witnesses.values()}
     agent = next(iter(agents)) if len(agents) == 1 else None
     if len(witnesses) != len(ranges):
@@ -313,9 +319,16 @@ def linked_submission(owner, launch, calls, clock, gpus, selected):
     if launch["live"] and not counts["kernel"]:
         issues["unmatched_launch"] += 1
     doc = dict(launch, calls=local, counts=counts, issues=issues, agent=agent,
+               marker_offset_ns=intersect(offsets),
                marker_stacks={j: [a["corr"], b["corr"]] for j, (a, b) in witnesses.items()},
                raw_union_ns=span(intervals, owner.busy_union_ns))
     return doc, intervals
+
+
+def intersect(offsets):
+    """Intersect admissible constant API minus observer offsets from matched host brackets."""
+    if offsets:
+        return [max(lo for lo, hi in offsets), min(hi for lo, hi in offsets)]
 
 
 def write_row(file, row):
@@ -396,7 +409,7 @@ def reduce_pair(owner, db, events, capture, spool, links, unlinked):
             start, stop = trace.execute("select min(start),max(end) from api").fetchone()
             stats.update(pid=pid, api_bounds_ns=[start, stop], links=Counter(), link_issues=Counter())
             gpus = {r[0] for r in trace.execute("select id from p_info_agent where type='GPU'")}
-            selected, intervals = {}, []
+            selected, intervals, bracket_offsets = {}, [], []
             for i in wanted:
                 if (i, dp) in overlaps:
                     failures[i, dp] = "overlapping_submissions"
@@ -411,6 +424,8 @@ def reduce_pair(owner, db, events, capture, spool, links, unlinked):
                     failures[i, dp] = str(e)
                     continue
                 doc, activity = linked_submission(owner, launch, calls, clock, gpus, selected)
+                if doc["marker_offset_ns"]:
+                    bracket_offsets.append(doc["marker_offset_ns"])
                 stats["links"].update(doc["counts"])
                 stats["link_issues"].update(doc["issues"])
                 diagnostics[i, dp] = sorted(doc["issues"])
@@ -424,6 +439,7 @@ def reduce_pair(owner, db, events, capture, spool, links, unlinked):
                 pos = spool.tell()
                 spool.write(gzip.compress((device.packed(record) + "\n").encode(), compresslevel=1, mtime=0))
                 positions[i, dp] = pos, spool.tell()
+            stats["marker_offset_ns"] = intersect(bracket_offsets)
             finish_links(owner, trace, dp, stats, selected, intervals, unlinked)
     retained, rejected, totals, hits = set(), Counter(), Counter(), Counter()
     linked_centers = []
@@ -440,7 +456,11 @@ def reduce_pair(owner, db, events, capture, spool, links, unlinked):
             retained.update((i-1, i, i+1))
             hits[shape] += 1
         centers.append([i, shape, sorted(reasons)])
-    return dict(device=summary, extra_pids=sorted(paths.keys() - set(pids)), parts=parts, clock=clock, unix_offset_ns=offsets, trace=traces, candidates=totals, kept=hits,
+    linked_groups = sorted({j for i, shape in linked_centers for j in (i-1, i, i+1)})
+    return dict(device=summary, extra_pids=sorted(paths.keys() - set(pids)), parts=parts,
+                clock=clock, unix_offset_ns=offsets, trace=traces, candidates=totals, kept=hits,
+                linked_groups=linked_groups, linked_shapes=Counter(shape for i, shape in linked_centers),
+                linked_counts=sum((t["links"] for t in traces.values()), Counter()),
                 rejected_centers=rejected, rejected_launches=Counter(failures.values()),
                 failures=[[i, dp, reason] for (i, dp), reason in sorted(failures.items())],
                 centers=centers, groups=sorted(retained), linked_centers=linked_centers,
