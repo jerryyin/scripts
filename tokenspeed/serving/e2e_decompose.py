@@ -1978,9 +1978,10 @@ def _ctx_label(n):
 class ServiceClock:
     """Profile round completions for an offline client. Check demand against the supplied rounds, never clip it to fit."""
 
-    def __init__(self, rows, origin_ns, lag):
+    def __init__(self, rows, origin_ns, lag, *, reserve=False):
         self.done = []
         self.prompt = []
+        self.dispatch = []
         self.chunks = []
         self.capacity = []
         self.untimed = 0
@@ -1999,21 +2000,23 @@ class ServiceClock:
             self.done.append(round(rows[i + lag]["t"] * 1e9) - origin_ns + round(r["ms"] * 1e6))
             self.capacity.append(r["G"])
             if r["P"]:
+                self.dispatch.append(round(r["t"] * 1e9) - origin_ns)
                 self.prompt.append((self.done[-1], i))
                 self.chunks.append(r["chunks"])
         if not self.prompt or self.done != sorted(self.done):
             raise ValueError("need ordered round results with prompt work")
         self.change = [0] * (len(self.done) + 1)
         self.ends = [0] * len(self.prompt)
+        self.remaining = self.capacity.copy() if reserve else None
 
     @classmethod
-    def from_point(cls, point, engine, ranks, width, tol_s, horizon_s):
+    def from_point(cls, point, engine, ranks, width, tol_s, horizon_s, *, reserve=False):
         """Only the phase origin and round log enter. Discard work beyond the nominal sending and grace horizon."""
         from batch_log import joint_point, ROUND_LAG
 
         marks, rows, _, _ = joint_point(point, engine, ranks, width, tol_s)
         origin = int(marks[0])
-        return cls([r for r in rows if r["t"] < origin / 1e9 + horizon_s], origin, ROUND_LAG if engine == "T" else 0)
+        return cls([r for r in rows if r["t"] < origin / 1e9 + horizon_s], origin, ROUND_LAG if engine == "T" else 0, reserve=reserve)
 
     def assign(self, start, expected, steps):
         """Place first output on a nearby prompt round and advance through consecutive rounds. No invented suffix."""
@@ -2023,11 +2026,38 @@ class ServiceClock:
         j = bisect.bisect_left(self.prompt, (expected,), lo)
         if j == len(self.prompt) or (j > lo and expected - self.prompt[j-1][0] <= self.prompt[j][0] - expected):
             j -= 1
+        if self.remaining is not None:
+            chosen = self._reserve(j, start, steps)
+            self.totals["displaced"] += int(chosen != j)
+            if chosen is None:
+                self.totals["no_slot"] += 1
+                return None
+            j = chosen
         first, i = self.prompt[j]
         self.ends[j] += 1
         self.change[i+1] += 1
         self.change[min(i+steps+1, len(self.done))] -= 1
         return (first, self.done[i+steps]) if i+steps < len(self.done) else None
+
+    def _reserve(self, j, start, steps):
+        # A blocked round also blocks every later start up to that round's own prompt.
+        j = max(j, bisect.bisect_left(self.dispatch, start))
+        while j < len(self.prompt):
+            if self.ends[j] >= self.chunks[j]:
+                j += 1
+                continue
+            begin = self.prompt[j][1] + 1
+            end = min(begin + steps, len(self.remaining))
+            try:
+                blocked = self.remaining.index(0, begin, end)
+            except ValueError:
+                for i in range(begin, end):
+                    self.remaining[i] -= 1
+                return j
+            j += 1
+            while j < len(self.prompt) and self.prompt[j][1] < blocked:
+                j += 1
+        return None
 
     def audit(self):
         occupied = list(itertools.accumulate(self.change))[:-1]
