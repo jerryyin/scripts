@@ -1024,6 +1024,8 @@ class Reader:
                         ).fetchone()
                         if rec:
                             self.prompt(key, s["i"], None if missing else j, *json.loads(rec[0]))
+                    if reason:
+                        prompts.pop(key, None)
                     if missing:
                         continue
                     category = "prompt" if prompt else "no_handoff" if emitted is None else "handed"
@@ -1033,8 +1035,6 @@ class Reader:
                     stats[category + "_pre"] += raw
                     stats[category + "_post"] += after
                     stats[category + "_emitted"] += emitted or 0
-                    if reason:
-                        prompts.pop(key, None)
                 for key, _, _, reason in e["extra"]:
                     if reason:
                         prompts.pop(key, None)
@@ -1371,6 +1371,27 @@ def ranges(db, events, start, stop):
                 "sidecar changed after indexing",
             )
             yield i, dp, d, r
+
+
+def credit_windows(point, credits, windows, warm):
+    """Return vLLM request windows excluding any final AIPerf warmup scrape."""
+    with closing(sqlite3.connect(credits.resolve(strict=True).as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        ends = db.execute(
+            "select data from events where phase_index=0 and credit is null and event='phase_end'"
+        ).fetchall()
+    require(len(ends) == 1, "need one native warmup end")
+    end = json.loads(ends[0][0])["end_ns"]
+    name, start, scrape = windows[0]
+    if end != scrape:
+        with (point / "aiperf/aiperf.log").open() as log:
+            require(
+                warm.get("schema_version") == "1.1"
+                and warm.get("aiperf_version") == "1.0.14"
+                and start < end < scrape <= windows[1][1]
+                and sum("Server Metrics: Warmup complete, capturing final warmup metrics" in line for line in log) == 1,
+                "native phase boundaries differ without a final warmup scrape",
+            )
+    return [(name, start, end), *windows[1:]]
 
 
 def join(owner, a, windows):

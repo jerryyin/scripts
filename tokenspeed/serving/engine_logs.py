@@ -459,6 +459,8 @@ def read_aiperf_server_metrics(path, endpoint=None, phase=None):
     out = {"source": "aiperf server_metrics_export.json", "path": path, "endpoint": best,
            "endpoints": dict(count), "phase_ns": d.get("summary", {}).get("phase_time_ranges", {}).get(d.get("metrics_phase", "profiling")),
            "metrics": {}}
+    if phase == "warmup":
+        out.update(schema_version=d.get("schema_version"), aiperf_version=d.get("aiperf_version"))
     for name, m in d["metrics"].items():
         ser = [{"labels": s.get("labels") or {}, "stats": s.get("stats") or {}, **({"buckets": s["buckets"]} if "buckets" in s else {}),
                 **({"timeslices": [{k: x.get(k) for k in ("start_ns", "end_ns", "total", "count")} for x in s["timeslices"]]}

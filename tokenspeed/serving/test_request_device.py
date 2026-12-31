@@ -870,3 +870,25 @@ def test_paired_gap_support(tmp_path, damage):
         assert db.execute("select count(*) from missing").fetchone() == (25,)
         assert db.execute("select count(*) from launch").fetchone() == (0,)
         assert r.lost_calls[27] == {"rpc"}
+
+
+@pytest.mark.parametrize("offset,logged,ok", [(1, True, True), (-1, True, False), (1, False, False)])
+def test_final_scrape(tmp_path, capsys, offset, logged, ok):
+    streams = vllm(tmp_path)
+    path = tmp_path / "aiperf/server_metrics_export.json"
+    metrics = json.loads(path.read_text())
+    metrics.update(schema_version="1.1", aiperf_version="1.0.14")
+    metrics["summary"]["phase_time_ranges"]["warmup"]["end_ns"] += offset
+    path.write_text(json.dumps(metrics))
+    if logged:
+        with (path.parent / "aiperf.log").open("a") as log:
+            print("Server Metrics: Warmup complete, capturing final warmup metrics", file=log)
+    if ok:
+        assert run(tmp_path, streams, "vllm") == 0
+        report = json.loads(capsys.readouterr().out)
+        assert report["metrics_warmup_end_ns"] == 999900000001
+        assert report["device"]["windows_ns"][0][-1] == 999900000000
+    else:
+        with pytest.raises(SystemExit):
+            run(tmp_path, streams, "vllm")
+        assert "without a final warmup scrape" in capsys.readouterr().err

@@ -15343,6 +15343,9 @@ def request_work_main(argv):
             ap.error("invalid warmup and profiling boundaries")
         try:
             args = (a.point, a.events_dir, a.ranks, a.verify_rows, windows, a.requests_out, a.batches_out)
+            if a.engine == "vllm" and (a.device_db or a.link_requests):
+                import _request_device
+                windows = _request_device.credit_windows(a.point, a.credit_db, windows, warm)
             if a.device_db:
                 import _request_device
                 if (bounds or _profile_bounds(a.point)) != (lo, a.sent_end_ns, hi):
@@ -15363,6 +15366,8 @@ def request_work_main(argv):
                 joined = vllm_observer_join(*args, qualified_prefix=a.qualified_prefix)
         except (ValueError, KeyError, IndexError, TypeError, OSError, sqlite3.Error) as exc:
             ap.error(str(exc))
+        if a.engine == "vllm" and (a.device_db or a.link_requests):
+            joined["metrics_warmup_end_ns"] = warm["phase_ns"]["end_ns"]
         print(json.dumps(joined, indent=2))
         return 0
     counters = collections.Counter()
