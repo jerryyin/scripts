@@ -14451,9 +14451,14 @@ def _observed_vllm(path, success, first_index, rank, t, g, p, c, dropped):
                 if req["last_index"] >= first_index or req["group"] not in ("unmatched", "warmup", "warmup_error"):
                     raise ValueError("observer request crosses profile start")
                 continue
-            if req["last_index"] >= first_index + len(t):
-                raise ValueError("observer outside profile")
             client = req["client"]
+            end = first_index + len(t)
+            pending = max(0, req["last_index"] + 1 - end)
+            # The worker can close with a final sample whose device event has not been read yet.
+            if (pending != req["totals"].get("decode_rows_untimed", 0) or seq[-1][0] >= end
+                    or (pending and (client or req["last_decode_ns"] is not None or req["reason"] != "FINISHED_ABORTED"
+                                     or req["handed"][-pending:] != [None] * pending))):
+                raise ValueError("observer outside timed profile without an uncredited pending tail")
             name = "success" if client else "unscored"
             x = groups[name]
             a = by_rank[dp]
@@ -14471,7 +14476,7 @@ def _observed_vllm(path, success, first_index, rank, t, g, p, c, dropped):
                 prompt[i - first_index, dp] += n
             for lo, hi in spans:
                 occupancy[lo - first_index, dp] += 1
-                occupancy[hi - first_index, dp] -= 1
+                occupancy[min(hi, end) - first_index, dp] -= 1
             count = rows - sent.count(None)
             if any(v is None for v in sent[:count]) or any(v is not None for v in sent[count:]):
                 raise ValueError("nonterminal output hole")
@@ -14502,7 +14507,7 @@ def _observed_vllm(path, success, first_index, rank, t, g, p, c, dropped):
             if count:
                 x["last_cut_" + str(raw[count - 1] - kept[count - 1])] += 1
                 x["nonterminal_clip"] += sum(raw[:count - 1]) - sum(kept[:count - 1])
-            a.update(rows=rows, chunks=len(seq), committed=count, prompt=stats["prompt"], local=stats["local"],
+            a.update(rows=rows, pending=pending, chunks=len(seq), committed=count, prompt=stats["prompt"], local=stats["local"],
                      computed=stats["computed"], output=stats["emitted"], clipped=stats["clipped"],
                      accepted=sum(raw[:count]) - count, context=stats.get("decode_context", 0))
             if not client:
@@ -14750,7 +14755,7 @@ def _membership(data, counters, forced, stop, replay, width, first_index=0, obse
             ) if (assigned + committed <= len(t)).all() else None
             evidence["counter_accepted"] = counter("vllm:spec_decode_num_accepted_tokens")
             evidence["counter_prompt"] = counter("vllm:prompt_tokens")
-            evidence["unscored_rows"] = g.sum(0) - group(rank, scheduled)
+            evidence["unscored_timed_rows"] = g.sum(0) - group(rank, scheduled)
             evidence["unscored_verify"] = [r["unscored_passes"] for r in evidence["ranks"]]
             evidence["unscored_generation"] = [r["unscored_output"] for r in evidence["ranks"]]
             scheduled_success = _occupancy(opens, scheduled, rank, g)
