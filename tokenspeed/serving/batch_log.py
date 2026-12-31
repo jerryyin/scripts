@@ -9031,7 +9031,7 @@ def joint_support(samples, ref_start, mode, scale=1, minimum=1, detail=False):
     return len(common), out
 
 
-def _shared_intervals(hours, kind, ranks, mode, minimum):
+def _shared_intervals(hours, kind, ranks, mode, minimum, *, detail=False):
     """Return row-ms at each hour's own mix and at the other hours' cell means on the same support."""
     samples = [[r for r in rows if r["kind"] == kind and r["ms"] is not None
                 and r["active"] == ranks and not r.get("short")] for rows in hours.values()]
@@ -9040,19 +9040,27 @@ def _shared_intervals(hours, kind, ranks, mode, minimum):
     mass = [{k: sum(r["G"] for r in t[k]) for k in keys} for t in tables]
     means = {label: {k: sum(r["ms"] * r["G"] for r in t[k]) / weights[k] for k in keys}
              for label, weights, t in zip(hours, mass, tables)}
-    return {label: dict(cells=len(keys), covered=sum(weights.values()),
-                        row_ms={other: math.fsum(weights[k] * m[k] for k in keys) for other, m in means.items()})
-            for label, weights in zip(hours, mass)}
+    result = {label: dict(cells=len(keys), covered=sum(weights.values()),
+                          row_ms={other: math.fsum(weights[k] * m[k] for k in keys) for other, m in means.items()})
+              for label, weights in zip(hours, mass)}
+    if detail:
+        for label, table in zip(hours, tables):
+            keep = [r for k in keys for r in table[k]]
+            result[label].update(rounds=len(keep), elapsed_ms=math.fsum(r["ms"] for r in keep),
+                                 rank_g=[sum(r["g"][d] for r in keep) for d in range(ranks)],
+                                 rank_p=[sum(r["p"][d] for r in keep) for d in range(ranks)],
+                                 sum_peak_g=sum(r["gm"] for r in keep), sum_peak_p=sum(r["pm"] for r in keep))
+    return result
 
 
-def service_prices(hours, reference, rt, ranks, forced, *, mixed_minimum=10, rank_vectors=False):
+def service_prices(hours, reference, rt, ranks, forced, *, mixed_minimum=10, rank_vectors=False, detail=False):
     """Conditional sensitivities on common elapsed intervals. Keep observed workload and charge no uncovered row."""
     client = _load_request_times_module()
     records = {r["label"]: r for r in rt["inputs"]}
     if not set(reference) < hours.keys() or not reference or forced <= 0 or mixed_minimum < 1:
         raise ValueError("need two sides, positive acceptance and positive coverage threshold")
     modes = {"D": "vector", "M": "vector"} if rank_vectors else {"D": "exact", "M": "joint"}
-    support = {k: _shared_intervals(hours, k, ranks, modes[k], 1 if k == "D" else mixed_minimum) for k in "DM"}
+    support = {k: _shared_intervals(hours, k, ranks, modes[k], 1 if k == "D" else mixed_minimum, detail=detail) for k in "DM"}
     totals, pairs = {}, []
     for label, rows in hours.items():
         timed = [r for r in rows if r["G"] and r["ms"] is not None]
@@ -9077,7 +9085,12 @@ def service_prices(hours, reference, rt, ranks, forced, *, mixed_minimum=10, ran
             total, tail = records[label]["total_tput_per_gpu"], records[label]["intvty_p90"]
             gap = records[ref]["total_tput_per_gpu"] - total, records[ref]["intvty_p90"] - tail
             pair = dict(label=label, reference=ref, gap=gap, decode_ms=d, mixed_ms=m)
-            for mode, delta in (("fixed", d), ("responsive", d / (1 - mixed / cost)), ("both", d + m)):
+            modes_delta = [("fixed", d), ("responsive", d / (1 - mixed / cost)), ("both", d + m)]
+            if detail:
+                # Restrict the load response to measured shared mixed cells.
+                shared = support["M"][label]["row_ms"][label]
+                modes_delta.append(("shared_response", d / (1 - shared / cost)))
+            for mode, delta in modes_delta:
                 if delta >= p:
                     raise ValueError("substitution exceeds measured pooled time")
                 # Normalize at the measured point. Assume tail and pool have identical fractional response.
