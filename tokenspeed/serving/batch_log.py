@@ -12792,7 +12792,7 @@ def _add_window_exposure(bucket, windows, lo, hi):
             bucket[name + "_ns"] += min(hi, end) - max(lo, start)
 
 
-def _observer_events(path, dp, role, counts):
+def _observer_events(path, dp, role, counts, *, prefix_end=None):
     """Read one v1 stream. A truncated stream cannot certify even a zero drop count."""
     import json
     pid = int(path.stem.split("-")[-1])
@@ -12824,18 +12824,56 @@ def _observer_events(path, dp, role, counts):
                         raise ValueError(f"{path.name}: partial close: {field}={e[field]}")
             yield e
     if not closed:
-        raise ValueError(f"{path.name}: missing close")
+        # The shutdown marker bounds the observed prefix, never the suffix.
+        if (prefix_end is None or role != "core" or not last or phase != "finish" or e["rows"]
+                or e["reason"] != "FINISHED_ABORTED" or e["wall_ns"] <= prefix_end):
+            raise ValueError(f"{path.name}: missing close")
+        counts["uncertified_cores"] += 1
 
 
-def _observer_timers(db, path, dp, role, counts, first_send=None):
+def _observer_host(stats, e):
+    """Accumulate overlapping host intervals by operation, without attributing them to kernels."""
+    phase = e["phase"]
+    stats[phase] += 1
+    for field in ("graph_ns", "execute_ns", "get_ns"):
+        if e.get(field):
+            stats[field] += e[field][1] - e[field][0]
+    if phase == "timer":
+        graph = e.get("graph")
+        if graph:
+            mode, _, tokens, _, padded = graph
+            prefix = ("dummy/" if e["dummy"] else "real/") + mode
+            stats[prefix] += 1
+            stats[prefix + "/input"] += tokens
+            if padded is not None:
+                stats[prefix + "/padded"] += padded
+            else:
+                stats[prefix + "/unknown"] += 1
+        stats["reduction_ns"] += sum(b - a for a, b in e.get("reductions", ()))
+        stats["reductions"] += len(e.get("reductions", ()))
+    if phase == "experts":
+        for key in ("b", "total", "prefill", "old", "proposed"):
+            stats["experts_with_" + key] += int(e.get(key) is not None)
+    if "end_ns" in e and phase != "device":
+        stats[phase + "_ns"] += e["end_ns"] - e["start_ns"]
+    if phase == "result" and "updated_ns" in e:
+        stats["update_ns"] += e["updated_ns"] - e["update_ns"]
+    if phase == "schedule" and "start_ns" in e:
+        stats["schedule_to_log_ns"] += e["mono_ns"] - e["start_ns"]
+
+
+def _observer_timers(db, path, dp, role, counts, first_send=None, *, host=None):
     """Index a worker by the wire call ID (local executor: core batch key). Replies may arrive later."""
     import json
     active, index, last_start, last_rpc = None, 0, -1, -1
     mp = role == "worker"
     startup = True
     startup_timers = startup_empty = 0
+    last_startup = None
     for e in _observer_events(path, dp, role, counts):
         phase = e["phase"]
+        if host:
+            _observer_host(host(e["wall_ns"]), e)
         if not mp and phase in ("receive", "add", "schedule"):
             startup = False
         if phase == "dispatch":
@@ -12879,6 +12917,7 @@ def _observer_timers(db, path, dp, role, counts, first_send=None):
                         or (mp and e["mono_ns"] >= first_send["start_ns"])):
                     raise ValueError(f"rank {dp}: invalid startup timer")
                 startup_timers += 1
+                last_startup = e["wall_ns"]
                 active = None
                 continue
             if type(e["i"]) is not int or e["i"] != index:
@@ -12907,7 +12946,10 @@ def _observer_timers(db, path, dp, role, counts, first_send=None):
             pending = [i for i, in db.execute("select i from timer where dp=? and lo is null order by i", (dp,))]
             if active or pending != e["pending"] or pending != list(range(index - len(pending), index)):
                 raise ValueError(f"rank {dp}: active dispatch or unexplained missing device indices")
-    return dict(timers=index, pending=pending, startup_timers=startup_timers, startup_empty=startup_empty)
+    result = dict(timers=index, pending=pending, startup_timers=startup_timers, startup_empty=startup_empty)
+    if host:
+        result.update(last_startup_ns=last_startup, worker_end_ns=e["wall_ns"])
+    return result
 
 
 def _observer_rounds(db, log, ranks, width, anchors, windows, summary):
@@ -12946,6 +12988,11 @@ def _observer_rounds(db, log, ranks, width, anchors, windows, summary):
         rd = _timer_round(group, width)
         name = _observer_window(windows, min(starts))
         kind, ms = rd["kind"], rd["ms"]
+        if "coverage" in summary:
+            block = summary["coverage"].setdefault(name, dict(first=i, start_ns=min(starts), dummies=0, crossed=0))
+            block.update(last=i, end_ns=max(ends))
+            block["dummies"] += sum(s["dummy"] for s in group)
+            block["crossed"] += sum(_observer_window(windows, t) != name for t in starts)
         rounds[name + "/" + kind].update(rounds=1, rows=rd["G"], chunks=rd["chunks"], prompt=rd["P"],
                                           gen_tokens=rd["verify"], ms=ms, row_ms=rd["G"] * ms,
                                           short_ranks=rd["short"], partial=int(rd["active"] != ranks))
@@ -13052,6 +13099,46 @@ def _observer_row(req, step, row, result, windows):
         req["cache"] = cache
 
 
+def _indexed_result(req, step, row, result, e):
+    """Keep prompt chunks and per-index generation evidence in result order."""
+    _, ctx, n, prefill, spec, placeholders = row
+    _, drafted, verified, raw, after, emitted, reason, _ = result
+    i, totals = step["i"], req["totals"]
+    if i <= req.get("last_index", -1):
+        raise ValueError("non-increasing result index within request")
+    req["last_index"] = i
+    if emitted:
+        req.setdefault("first_result_ns", e["wall_ns"])
+        req["last_result_ns"] = e["wall_ns"]
+        req["last_emitted_index"] = i
+    if prefill:
+        req.setdefault("chunks", []).append([i, ctx, n, raw, after, emitted, e["wall_ns"]])
+        totals["prompt_emitted"] += emitted or 0
+        totals["prompt_missing_emitted"] += int(emitted is None)
+        return
+    spans = req.setdefault("spans", [])
+    if not spans or spans[-1][1] != i:
+        spans.append([i, i])
+    spans[-1][1] += 1
+    req.setdefault("draws", []).append(raw)
+    req.setdefault("handed", []).append(emitted)
+    req.setdefault("kept", []).append(after)
+    req.setdefault("first_decode_ns", step["lo"])
+    req["last_decode_ns"] = step["hi"]
+    totals["decode_context"] += ctx
+    totals["decode_missing_drafted"] += int(drafted is None)
+    totals["decode_missing_verified"] += int(verified is None)
+    totals["decode_verified"] += verified or 0
+    totals["decode_drafted"] += drafted or 0
+    totals["decode_missing_emitted"] += int(emitted is None)
+    totals["decode_no_handoff_after"] += 0 if emitted is not None else (after or 0)
+    totals["decode_handoff_diff"] += int(emitted is not None and emitted != after)
+    totals["decode_spec_mismatch"] += int(spec + 1 != n)
+    totals["decode_rows_" + (step["phase"] or "untimed")] += 1
+    if req["reason"]:
+        totals["late_rows"] += 1
+
+
 def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail):
     import json
     intake, requests, live, batches = {}, {}, {}, {}
@@ -13090,9 +13177,15 @@ def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail):
         if live.pop(rid, None) != key or key not in requests:
             raise ValueError(f"rank {dp}: unknown finish {key}, {rid}")
         requests[key]["reason"] = reason
+        if prefix:
+            requests[key]["finish_ns"] = e["wall_ns"]
         complete(key)
 
-    for e in _observer_events(path, dp, "core", counts):
+    prefix = "coverage" in summary
+    end = windows[-1][2] if prefix else None
+    for e in _observer_events(path, dp, "core", counts, prefix_end=end):
+        if prefix:
+            _observer_host(summary["host"][_observer_window(windows, e["wall_ns"])], e)
         phase, seq = e["phase"], e["seq"]
         if mp and (phase in ("dispatch", "device", "timer", "output") or (phase == "close" and e["pending"])):
             raise ValueError(f"rank {dp}: worker state on a multiprocessing core")
@@ -13196,6 +13289,8 @@ def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail):
                                      separators=(",", ":")), file=detail)
                 for key, row in members.items():
                     req, result = requests[key], outputs[key]
+                    if prefix:
+                        _indexed_result(req, step, row, result, e)
                     _observer_row(req, step, row, result, windows)
                     req["pending"] -= 1
                     if result[6] is not None:
@@ -13214,13 +13309,15 @@ def _observer_core(db, path, dp, mp, counts, summary, windows, stop, detail):
                     requests[key]["totals"]["extra_emitted"] += emitted
                     if reason:
                         finish(key, rid, reason)
+    if prefix:
+        summary["ranks"][dp].update(core_end_ns=e["wall_ns"], last_seq=e["seq"], core_close=phase == "close")
     if empty_scheduled or empty_pending:
         raise ValueError(f"rank {dp}: incomplete empty dispatch or result")
     if intake or requests or batches:
         raise ValueError(f"rank {dp}: outstanding receives={len(intake)}, requests={len(requests)}, batches={len(batches)}")
 
 
-def vllm_observer_join(point, events, ranks, width, windows, requests_out, batches_out=None):
+def vllm_observer_join(point, events, ranks, width, windows, requests_out, batches_out=None, *, qualified_prefix=False):
     """Join a closed TP1/PP1 capture by rank, add key, batch, RPC and index. Return coverage and grouped work."""
     import contextlib, json, sqlite3, tempfile
     from pathlib import Path
@@ -13237,11 +13334,19 @@ def vllm_observer_join(point, events, ranks, width, windows, requests_out, batch
     if any((dp, "core") not in streams for dp in range(ranks)) or len(streams) not in (ranks, ranks * 2):
         raise ValueError("need exactly one core per rank and either one worker each or local execution")
     mp = len(streams) == ranks * 2
+    if qualified_prefix and not mp:
+        raise ValueError("prefix qualification requires independently closed workers")
     stop = next(hi for name, lo, hi in windows if name == "sending")
     counts = collections.Counter()
     summary = dict(windows_ns=windows, counts=counts, ranks={}, bridges=collections.Counter(), reasons=collections.Counter(),
                    groups=collections.defaultdict(collections.Counter), exposure=collections.defaultdict(collections.Counter),
                    incomplete_indices=0, unmatched_exports=collections.Counter())
+    host = None
+    if qualified_prefix:
+        summary.update(coverage={}, host=collections.defaultdict(collections.Counter), scope="observed prefix only")
+
+        def host(t):
+            return summary["host"][_observer_window(windows, t)]
     with tempfile.TemporaryDirectory() as tmp, contextlib.ExitStack() as stack:
         db = stack.enter_context(contextlib.closing(sqlite3.connect(Path(tmp) / "join.db")))
         db.executescript("""
@@ -13274,7 +13379,7 @@ def vllm_observer_join(point, events, ranks, width, windows, requests_out, batch
                 with contextlib.closing(core):
                     first_send = next((e for e in core if e["phase"] == "send"), None)
             summary["ranks"][dp] = _observer_timers(db, path, dp, role, counts if mp else collections.Counter(),
-                                                    first_send)
+                                                    first_send, host=host)
         counts["pending"] = sum(len(r["pending"]) for r in summary["ranks"].values())
         if len({r["timers"] for r in summary["ranks"].values()}) != 1:
             raise ValueError("unequal rank timer counts at shutdown")
@@ -13289,6 +13394,13 @@ def vllm_observer_join(point, events, ranks, width, windows, requests_out, batch
             raise ValueError("dispatch without matching core operation")
         for record, in db.execute("select record from client where used=0"):
             summary["unmatched_exports"][_export_group(json.loads(record), stop)] += 1
+        if qualified_prefix:
+            if (counts["receive"] != counts["add"] or counts["add"] != sum(g["requests"] for g in summary["groups"].values())
+                    or counts["result"] != counts["schedule"] or counts["unattributed_extra"]
+                    or counts["terminal_rids"] or counts["missing_output_rpc"] or summary["unmatched_exports"]):
+                raise ValueError("prefix has unresolved requests, output or terminals")
+            summary["pending_work"] = [list(r) for r in db.execute(
+                "select dp,i,dummy,work from timer where lo is null order by dp,i")]
         if detail:
             detail.close()
             os.link(detail.name, batches_out)
@@ -14597,8 +14709,12 @@ def request_work_main(argv):
     ap.add_argument("--credit-db", type=Path, help="TokenSpeed events: request_times.py lifecycle SQLite file")
     ap.add_argument("--requests-out", type=Path, help="with --events-dir: new JSONL per admission or add key")
     ap.add_argument("--batches-out", type=Path, help="also stream each joined schedule, timer and result to new JSONL")
+    ap.add_argument("--qualified-prefix", action="store_true",
+                    help="vLLM only: accept a drained core prefix ending in post-profile empty abort, export indices")
     ap.add_argument("--membership", action="store_true", help="check rank allocations and fixed-cohort scores")
     a = ap.parse_args(argv)
+    if a.qualified_prefix and (not a.events_dir or a.engine != "vllm"):
+        ap.error("--qualified-prefix requires vLLM --events-dir")
     if a.credit_db and (not a.events_dir or a.engine != "tokenspeed"):
         ap.error("--credit-db requires TokenSpeed --events-dir")
     if a.membership and (a.events_dir or a.requests_out or a.batches_out):
@@ -14637,7 +14753,9 @@ def request_work_main(argv):
                     raise ValueError("profile clocks disagree")
                 joined = tokenspeed_observer_join(*args, credits=a.credit_db, replay=a.replay_window, forced=a.forced)
             else:
-                joined = vllm_observer_join(*args)
+                if a.qualified_prefix and (bounds or _profile_bounds(a.point)) != (lo, a.sent_end_ns, hi):
+                    raise ValueError("profile clocks disagree")
+                joined = vllm_observer_join(*args, qualified_prefix=a.qualified_prefix)
         except (ValueError, KeyError, IndexError, TypeError, OSError, sqlite3.Error) as exc:
             ap.error(str(exc))
         print(json.dumps(joined, indent=2))
