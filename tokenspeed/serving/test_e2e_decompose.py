@@ -1677,3 +1677,15 @@ def test_decode_context_quantiles_weights_requests_by_osl(tmp_path) -> None:
                            "--decode-context-quantiles", "4", "--out-json", str(out)], capture_output=True, text=True)
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout) == json.loads(out.read_text()) == e2e.decode_context_quantiles(str(pe), 4)
+
+
+def test_service_clock_overlap_and_excess():
+    e = load("e2e_decompose.py")
+    rows = [dict(t=i, G=1, P=int(i == 0), chunks=int(i == 0), kind="M" if i == 0 else "D",
+                 ms=1000 if i < 3 else None) for i in range(5)]
+    clock = e.ServiceClock(rows, 0, 1)
+    assert clock.assign(0, 10, 2) == (2_000_000_000, 4_000_000_000)
+    assert clock.assign(0, 10, 3) is None
+    assert clock.assign(2_000_000_001, 2_100_000_000, 1) is None
+    a = clock.audit()
+    assert (a["excess_rows"], a["prompt_excess"], a["advancing"], a["untimed_rows"]) == (2, 1, 4, 2)

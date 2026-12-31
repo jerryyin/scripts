@@ -142,6 +142,7 @@ def load(path, *, warm=None, families=False, events=None):
                                root=m["root_correlation_id"], sess=m["x_correlation_id"],
                                credit=m["credit_issued_ns"], start=m["request_start_ns"], end=m["request_end_ns"],
                                cancelled=m.get("was_cancelled"), error=bool(r.get("error")),
+                               error_type=(r.get("error") or {}).get("type") if isinstance(r.get("error"), dict) else None,
                                source=(m["source_trace_id"], m["source_outer_idx"], m.get("source_inner_idx")),
                                isl=g("input_sequence_length"), osl=g("output_sequence_length"),
                                itl=g("inter_token_latency"), ttft=g("time_to_first_token")))
@@ -1139,13 +1140,15 @@ def _agentx_graph(path, run):
 class _ResponseBank:
     """Measured credit-to-end intervals in issue order per phase and turn. No target rows."""
 
-    def __init__(self, events, lengths):
+    def __init__(self, events, lengths, *, invalid_returns=False):
         self.lengths = lengths
         self.pool = defaultdict(list)
         self.visits = defaultdict(int)
         self.misses = defaultdict(int)
         for e in sorted(events, key=lambda r: r["credit"]):
-            if not e["cancelled"] and (not e["error"] or e["phase"] == "warmup"):
+            if invalid_returns and e["error"] and e.get("error_type") != "InvalidInferenceResultError":
+                raise ValueError("expected only invalid-content errors")
+            if not e["cancelled"] and (invalid_returns or not e["error"] or e["phase"] == "warmup"):
                 self.pool[e["phase"], e["key"]].append(e)
         good = [e for e in events if not e["error"] and not e["cancelled"]]
         self.defaults = {}
@@ -1223,7 +1226,7 @@ class _OfflineRouter:
         self.pending.clear()
 
 
-def _agentx_forecast(run, graph, bank):
+def _agentx_forecast(run, graph, bank, router_factory=_OfflineRouter):
     """Replay the installed AgentX phases on a virtual asyncio clock in a dedicated CLI process."""
     import asyncio
     import selectors
@@ -1249,7 +1252,7 @@ def _agentx_forecast(run, graph, bank):
     clock = Clock()
     loop = asyncio.SelectorEventLoop(clock)
     loop.time = lambda: clock.now
-    router = _OfflineRouter(bank, loop)
+    router = router_factory(bank, loop)
     errors = []
     loop.set_exception_handler(lambda _, ctx: errors.append(ctx))
     try:
@@ -1265,13 +1268,233 @@ def _agentx_forecast(run, graph, bank):
                       sum(not s.waiting_on_children for s in t.snapshot.states), t.conversation_id)
                      for i, t in enumerate(source.trajectories)]
             primers = source.warmup_credit_count
-            loop.run_until_complete(orchestrator._execute_phases())
+            from contextlib import nullcontext
+            with _observe_manager(router) if isinstance(router, _ServiceRouter) else nullcontext():
+                loop.run_until_complete(orchestrator._execute_phases())
             if errors:
                 raise RuntimeError(errors[0])
         return router.sent, lanes, primers, router.branches
     finally:
         loop.close()
         rng.reset()
+
+
+class ServiceCalibration:
+    """From request-work --link-requests, fit advances by length and separate delivery and callback delays."""
+
+    def __init__(self, links):
+        from collections import Counter
+
+        self.steps = defaultdict(list)
+        samples = defaultdict(list)
+        self.counts = Counter()
+        for _, r in _json_lines(links):
+            w, obs = r["work"], r["observation"]
+            self.counts[r["labels"][0]] += 1
+            if not obs:
+                _require(r["labels"] == ["outside"], "missing observation")
+                continue
+            d = obs["delays_ns"]
+            _require(not w["first_callback"] and not r["attempt"]["error"], "unsupported callback")
+            if w["cancelled"]:
+                _require(not r["client"], "cancelled attempt exported")
+                samples["cancel"].append(d["cancel_send_to_cancel_receive"] + d["cancel_receive_to_receive"])
+                self.counts["cancelled_rows"] += w["rows"]
+                continue
+            samples[obs["phase"]].append(d["end_to_receive"])
+            if "scored" in r["labels"]:
+                _require(w["output"] == w["handed"] and w["output"] > 0, "inconsistent usage")
+                self.steps[w["output"]].append(w["advancing"])
+                self.counts["advancing"] += w["advancing"]
+                self.counts["rows"] += w["rows"]
+                for name in ("service_to_first", "service_to_last", "last_to_export_end"):
+                    samples[name].append(d[name])
+        self.delays = {k: round(st.median(x)) for k, x in samples.items()}
+        _require(self.steps and all(self.delays[k] >= 0 for k in ("cancel", "warmup", "profiling")),
+                 "incomplete calibration")
+
+
+class _ServiceRouter(_OfflineRouter):
+    def __init__(self, bank, loop, fit, clock, forced):
+        from collections import Counter
+
+        super().__init__(bank, loop)
+        self.fit, self.clock, self.forced = fit, clock, forced
+        self.visits = Counter()
+        self.counts = Counter()
+        self.phase = None
+
+    def now(self):
+        return round((self.loop.time() - self.origin) * 1e9)
+
+    async def publish_phase_start(self, config, stats):
+        await super().publish_phase_start(config, stats)
+        self.phase = stats.phase.value
+
+    async def publish_phase_sending_complete(self, stats):
+        self.counts[self.phase + "_stop_ns"] = self.now()
+
+    async def publish_phase_complete(self, stats, *, branch_stats):
+        self.counts[self.phase + "_end_ns"] = self.now()
+        await super().publish_phase_complete(stats, branch_stats=branch_stats)
+
+    def plan(self, key, now):
+        d = self.fit.delays
+        lag, duration, isl, osl, itl, ttft = self.bank.draw(self.phase, key)
+        start = now + lag
+        row = dict(key=key, credit=now, start=start, isl=isl, osl=osl, cancelled=False,
+                   error=osl is None, receive=None, end=None)
+        if self.phase == "profiling" and osl is not None and self.clock is not None:
+            choices = self.fit.steps.get(osl)
+            if choices:
+                n = choices[self.visits[osl] % len(choices)]
+                self.visits[osl] += 1
+            else:
+                n = max(int(osl > 1), round((osl - 1) / self.forced))
+                self.counts["unseen_length"] += 1
+            pair = self.clock.assign(start, start + round(ttft * 1e6) - d["service_to_first"], n)
+            if pair is None:
+                self.counts["no_result_in_clock"] += 1
+                return row
+            first, last = pair
+            content = first + d["service_to_first"]
+            last_content = last + d["service_to_last"] if n else content
+            _require(last_content >= content, "output clock inversion")
+            end = last_content + d["last_to_export_end"]
+            row.update(first=first, last=last, content=content, last_content=last_content, steps=n)
+            ttft = (content - start) / 1e6
+            itl = (end - content) / (osl - 1) / 1e6 if osl > 1 else None
+        else:
+            # Invalid-content exports have a normal manager return but no scored token length.
+            end = now + duration
+        row.update(end=end, itl=itl, ttft=ttft, receive=end + d[self.phase])
+        return row
+
+    async def send_credit(self, credit):
+        _require(credit.phase.value == self.phase, "credit crossed phases")
+        row = self.plan((credit.conversation_id, credit.turn_index), self.now())
+        row.update(root=credit.effective_root_correlation_id, sess=credit.x_correlation_id)
+        self.sent[self.phase].append(row)
+        handle = None
+        if row["receive"] is not None:
+            handle = self.loop.call_later((row["receive"] - self.now()) / 1e9, self._return, credit)
+        self.pending[credit.id] = credit, row, handle
+
+    def _return(self, credit):
+        from aiperf.credit.messages import CreditReturn
+
+        _, row, _ = self.pending.pop(credit.id)
+        row["returned"] = self.now()
+        reply = CreditReturn(credit=credit, cancelled=row["cancelled"],
+                             output_sequence_length=None if row["cancelled"] else row["osl"])
+        self.loop.create_task(self.callback("offline", reply))
+
+    async def cancel_all_credits(self):
+        self.counts["cancel_ns"] = self.now()
+        for credit, row, handle in self.pending.values():
+            if row["end"] is not None and row["end"] <= self.now():
+                self.counts["return_in_transit"] += 1
+                continue
+            if handle is not None:
+                handle.cancel()
+            row.update(cancelled=True, end=None, receive=self.now() + self.fit.delays["cancel"])
+            self.loop.call_later(self.fit.delays["cancel"] / 1e9, self._return, credit)
+
+
+def _observe_manager(router):
+    """Count actual handle replacements and pending predecessor submissions in the installed scheduler."""
+    from contextlib import ExitStack
+    from unittest.mock import patch
+    from aiperf.common.loop_scheduler import LoopScheduler
+    from aiperf.timing.replay_dependencies import ReplayBarrierCoordinator, ReplayTurnKey
+
+    stack = ExitStack()
+    counts = router.counts
+
+    def observe(method, name):
+        def shift(scheduler, *args, **kwargs):
+            before = len(scheduler._handles)
+            if name == "shift_group":
+                group = args[0] if args else kwargs["group_id"]
+                before = len(scheduler._pending_ids_by_group.get(group, ()))
+            result = method(scheduler, *args, **kwargs)
+            if result > 0 and router.phase == "profiling":
+                counts[name] += before
+            return result
+        return shift
+
+    submit = ReplayBarrierCoordinator.submit
+
+    async def observed(coordinator, turn, *args, **kwargs):
+        result = await submit(coordinator, turn, *args, **kwargs)
+        if router.phase == "profiling":
+            state = coordinator._roots.get(turn.effective_root_correlation_id)
+            counts["submit"] += 1
+            if state and ReplayTurnKey(turn.conversation_id, turn.turn_index) in state.pending:
+                counts["deferred"] += 1
+        return result
+
+    for key, name in (("cap_pending_delay", "shift_all"), ("cap_pending_delay_for_group", "shift_group")):
+        stack.enter_context(patch.object(LoopScheduler, key, observe(getattr(LoopScheduler, key), name)))
+    stack.enter_context(patch.object(ReplayBarrierCoordinator, "submit", observed))
+    return stack
+
+
+def service_replay(donor, corpus, calibration, gpus, forced, clock=None):
+    """Run one donor on the installed scheduler. No evaluation point or result is needed."""
+    from pathlib import Path
+
+    run = _agentx_run(donor)
+    graph, lengths = _agentx_graph(corpus, run)
+    events = []
+    load(Path(donor) / "aiperf/profile_export.jsonl", events=events)
+    bank = _ResponseBank(events, lengths, invalid_returns=True)
+    phase, = run.cfg.get_profiling_phases()
+    _require(phase.duration > 0 and forced > 0 and gpus > 0, "invalid replay parameters")
+    counts = {}
+
+    def factory(bank, loop):
+        router = _ServiceRouter(bank, loop, calibration, clock, forced)
+        counts["manager"] = router.counts
+        return router
+
+    sent, lanes, primers, branches = _agentx_forecast(run, graph, bank, factory)
+    rows = sent["profiling"]
+    _require(all("returned" in r for phase_rows in sent.values() for r in phase_rows), "missing virtual return")
+    good = [r for r in rows if not r["cancelled"] and not r["error"]]
+    counts.update(lanes=len(lanes), primers=primers, warm=len(sent["warmup"]),
+                  warm_errors=sum(r["error"] for r in sent["warmup"]), issued=len(rows),
+                  cancelled=sum(r["cancelled"] for r in rows), errors=sum(r["error"] for r in rows),
+                  branches=branches["profiling"], defaults=bank.defaults, fallback=dict(bank.misses))
+    if clock is not None:
+        counts.update(clock=clock.audit(), successful_steps=sum(r["steps"] for r in good))
+    return dict(counts=counts, delays=calibration.delays, calibration=calibration.counts,
+                prediction=_feedback_summary(good, counts["manager"]["profiling_stop_ns"], gpus))
+
+
+def service_validation(point, corpus, gpus):
+    """Reduce a held-out client only after forecasting, including graph checks and score denominators."""
+    from pathlib import Path
+
+    graph, lengths = _agentx_graph(corpus, _agentx_run(point))
+    root = Path(point) / "aiperf"
+    events = []
+    load(root / "profile_export.jsonl", events=events)
+    (_, stop), = _PROFILE_SEND.findall((root / "aiperf.log").read_text())
+    observed = _agentx_observed(events, graph, int(stop))
+    good = [r for r in events if r["phase"] == "profiling" and not r["error"] and not r["cancelled"]]
+    return dict(graph=observed["counts"], measured=_feedback_summary(good, int(stop), gpus))
+
+
+def service_errors(prediction, target, repeat):
+    """Signed relative holdout errors against the relative sample SD of two controls."""
+    out = {}
+    for k in ("total_tput_per_gpu", "intvty_p90"):
+        pair = target[k], repeat[k]
+        spread = st.stdev(pair) / st.mean(pair)
+        error = prediction[k] / target[k] - 1
+        out[k] = dict(error=prediction[k]-target[k], relative=error, spread=spread, within=abs(error) <= spread)
+    return out
 
 
 def _agentx_draws(new, order, warm_roots, empty, lengths):

@@ -569,6 +569,20 @@ def test_agentx_virtual_recycling(tmp_path):
     assert rows[-1]["end"] == 3609 * 10**9
     assert len({r["root"] for r in rows}) == 5
 
+    from types import SimpleNamespace as Obj
+    events[2].update(error=True, error_type="InvalidInferenceResultError", osl=None, ttft=None, itl=None)
+    fit = Obj(delays=dict(warmup=1, profiling=10**9, cancel=3_000_000))
+    bank = request_times._ResponseBank(events, lengths, invalid_returns=True)
+    for e in events[2:]:
+        e["end"] = 404 * 10**9
+    sent, _, _, _ = request_times._agentx_forecast(
+        run, graph, bank, lambda b, loop: request_times._ServiceRouter(b, loop, fit, None, 3.51))
+    rows = sent["profiling"]
+    assert rows[1]["credit"] == 405 * 10**9
+    assert any(r["error"] and not r["cancelled"] for r in rows)
+    assert rows[-1]["cancelled"] and rows[-1]["end"] is None
+    assert rows[-1]["returned"] == 3630 * 10**9 + 3_000_000
+
 
 def test_agentx_holdout_error_uses_only_measured_spread():
     def values(x):
@@ -1050,3 +1064,47 @@ def test_native_clocks_preserve_partial_and_reused_credit(tmp_path):
         assert rows[2]["usage"] is None and rows[2]["export_line"] is None
         assert rows[2]["clocks"]["first"] - rows[2]["clocks"]["first_chunk"] == 5
         assert rows[2]["delays_ns"]["cancel_send_to_cancel_receive"] > 0
+
+
+def test_service_advance_delivery_and_manager_clocks():
+    from types import SimpleNamespace as Obj
+
+    key = "x", 0
+    fit = Obj(steps={4: [2]}, delays=dict(service_to_first=7, service_to_last=3, last_to_export_end=4, profiling=19))
+    bank = Obj(draw=lambda phase, k: (10, 999, 23, 4, 700, 0.001))
+    clock = Obj(assign=lambda start, expected, steps: (expected, expected + steps * 30))
+    router = request_times._ServiceRouter(bank, None, fit, clock, 3.51)
+    router.phase = "profiling"
+    row = router.plan(key, 100)
+    assert (row["first"], row["content"], row["last"], row["last_content"]) == (1103, 1110, 1163, 1166)
+    assert (row["end"], row["receive"], row["itl"]) == (1170, 1189, 0.00002)
+    clock.assign = lambda *args: None
+    assert router.plan(key, 100)["end"] is None
+
+
+def test_service_relative_sd_is_not_range():
+    def scores(x):
+        return dict(total_tput_per_gpu=x, intvty_p90=x)
+    result = request_times.service_errors(scores(109), scores(100), scores(110))
+    assert result["intvty_p90"]["spread"] == math.sqrt(50) / 105
+    assert not result["total_tput_per_gpu"]["within"]
+
+
+def test_service_calibration_ignores_cancelled_content(tmp_path):
+    import pytest
+
+    def row(phase, cancelled=False):
+        d = dict(end_to_receive=3, service_to_first=5, service_to_last=6, last_to_export_end=7,
+                 cancel_send_to_cancel_receive=11, cancel_receive_to_receive=12)
+        return dict(observation=dict(phase=phase, delays_ns=d), attempt=dict(error=0), client=None if cancelled else {},
+                    labels=["unexported"] if cancelled else (["warmup"] if phase == "warmup" else ["scored"]),
+                    work=dict(handed=3, output=3, advancing=1, first_callback=0, cancelled=cancelled, rows=2))
+    links = tmp_path / "links"
+    rows = [row("warmup"), row("profiling"), row("profiling", True)]
+    links.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    fit = request_times.ServiceCalibration(links)
+    assert fit.steps == {3: [1]} and fit.delays["cancel"] == 23 and fit.counts["cancelled_rows"] == 2
+    rows[-1]["client"] = dict(osl=2)
+    links.write_text("".join(json.dumps(r) + "\n" for r in rows))
+    with pytest.raises(ValueError, match="cancelled attempt exported"):
+        request_times.ServiceCalibration(links)

@@ -225,3 +225,19 @@ AMD_TRACKING_ROOT=$AMDT python3 serving/manage_server.py run --config serving/co
   --run-dir $OUT/job --emit-job $OUT/job.job --server-port 32300 --client smoke --client smoke-agentic-c256
 GPU_LEASE_COUNT=2 <locked-job.sh> $OUT/rec serving/server-job.sh $OUT/job.job $OUT/job
 ```
+
+### Offline AgentX service replay
+
+Use a separate process with agentx-harness 1.0.14 and PYTHONHASHSEED=0. Put serving and tokenspeed/serving on PYTHONPATH. Supply the donor point, corpus JSONL, a verified diagnostic request-work --link-requests output, and optionally a round clock. This example conditions the forecast on the schedule in a different engine log. Use the same engine and settings throughout. Pass None for direct donor intervals or build the clock from the donor to forecast without any target observations.
+
+```python
+from pathlib import Path
+import request_times as rt
+from e2e_decompose import ServiceClock
+
+fit = rt.ServiceCalibration(links)
+clock = ServiceClock.from_point(Path(round_point), "V", 8, 6, 0.020, 3630)
+result = rt.service_replay(donor, corpus, fit, 8, 3.51, clock)
+```
+
+Each call needs a fresh clock. The fitted delays are medians in ns. Observed advancing rows cycle by output length in link order. Only unseen lengths use rounded (outputs minus one) / forced, at least one step for multi-token replies. The donor supplies issue-to-start and time to first content by visit, including warmup, with the same phase median fallback as --agentx-replay. Invalid content returns its credit and contributes no score. Profile requests past the clock remain pending until cancellation. Counts include attempted work even on cancelled requests. Check clock.excess_rows and prompt_excess before interpreting a forecast. A positive count rules out the placement as a feasible reconstruction. Neither clock enforces batch capacity or simulates admission. Call service_validation(point, corpus, gpus) separately after prediction. service_errors(prediction, target, repeat) accepts the prediction and two measured dictionaries and tests each relative error against one relative sample standard deviation.

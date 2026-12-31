@@ -977,3 +977,5 @@ Every TokenSpeed DEP round runs the Petit token exchange across all EP ranks in 
 full layout's only on the full layout; `scale` gives a screen of per-rank work on fewer GPUs. Tests:
 `test_step_proxy.py` (the driver end to end against a fake attention-DP server, with and without a profile around
 the ramps and kinds; the agentx bank's block composition with a stand-in pool) and `test_batch_log.py` (`rounds`).
+
+For offline AgentX forecasts, e2e_decompose.ServiceClock.from_point(point, engine, ranks, width, tol_s, horizon_s) uses batch_log.joint_point and retains starts before the horizon from profile start. Engine T uses dispatch time at the overlap lag plus the next gap. Engine V uses earliest start plus mean indexed elapsed time. The nearest prompt result after the simulated start is a candidate first output, followed by consecutive rounds. A missing final interval stays unknown. audit() compares attempted advances with all logged rows and predicted prompt completions with chunk counts per round, ignoring rank. These are checks of necessary capacity only. See serving/README.md for service_replay.
