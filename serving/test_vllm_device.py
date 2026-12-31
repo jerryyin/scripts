@@ -675,3 +675,86 @@ def test_writer_rejects_nonfinite_metadata(tmp_path):
     path, = (tmp_path / "device").glob("*.jsonl")
     first, last = [json.loads(line) for line in path.read_text().splitlines()]
     assert first["seq"] == 1 and last["seq"] == 3 and last["dropped"] == 1
+
+
+@pytest.mark.parametrize("role", ["core", "worker"])
+def test_writer_burst(tmp_path, monkeypatch, role):
+    """Hold the consumer off CPU through an admission wave or 22 paired RPCs."""
+    import threading
+
+    ready = threading.Event()
+    drained = threading.Event()
+    drain = device.Recorder._drain
+
+    def delayed(rec, file):
+        assert ready.wait(10)
+        drain(rec, file)
+
+    monkeypatch.setattr(device.Recorder, "_drain", delayed)
+    rec = device.Recorder(tmp_path, role, 3, 8, REV)
+    if role == "core":
+        for i in range(120):
+            rec.write("arrival", receive=i, requested_rank=3, wave=1, arrival_time=10.0)
+            rec.write("enqueue", receive=i, wave=1, start_ns=10)
+            rec.write("dequeue", receive=i, wave=1, start_ns=20)
+            rec.write("handle", receive=i, wave=1)
+            rec.write("add", key=i, depths=[0, i + 1, 0, 0, 0], status="WAITING")
+    else:
+        for i in range(22):
+            for rpc in (2 * i, 2 * i + 1):
+                rec.write("rpc", rpc=rpc, method="sample_tokens" if rpc % 2 else "execute_model")
+                if rpc % 2:
+                    rec.write("submit", dispatch=i, inputs={"scheduled": [6] * 120, "order": list(range(120))})
+                rec.write("produced", rpc=rpc, failed=False)
+                rec.write("rpc_return", rpc=rpc, start_ns=10)
+                if rpc % 2:
+                    rec.write("get", rpc=rpc)
+                rec.write("response", rpc=rpc, status="SUCCESS")
+                rec.write("reply", rpc=rpc, input_exception=False)
+            rec.write("result", dispatch=i, error=None,
+                      ranges=[dict(name="full", duration_ms=1.0, stream=1, graph=j) for j in range(32)])
+    attempted = rec.seq
+    # Release and drain before closing so even an overflowing old writer can report losses.
+    get = rec.rows.get
+
+    def observed_get(*args, **kwargs):
+        row = get(*args, **kwargs)
+        if rec.rows.empty():
+            drained.set()
+        return row
+
+    monkeypatch.setattr(rec.rows, "get", observed_get)
+    ready.set()
+    assert drained.wait(5)
+    rec.close("drained" if role == "core" else "shutdown", NS(dropped=0, seq=1, pending=set()))
+    path, = (tmp_path / "device").glob("*.jsonl")
+    rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+    assert not rec.writer.is_alive() and rows[-1]["event"] == "close"
+    assert rows[-1]["dropped"] == attempted + 1 - len(rows)
+    assert rows[-1]["dropped"] == 0
+    assert [row["seq"] for row in rows] == list(range(1, attempted + 2))
+    assert rows[-1]["pending_outputs"] == []
+
+
+def test_footer_after_saturation(tmp_path, monkeypatch):
+    import threading
+
+    ready = threading.Event()
+    drain = device.Recorder._drain
+
+    def delayed(rec, file):
+        assert rec.closing.wait(5)
+        ready.set()
+        drain(rec, file)
+
+    monkeypatch.setattr(device.Recorder, "_drain", delayed)
+    monkeypatch.setitem(device.QUEUE_SIZE, "core", 2)
+    rec = device.Recorder(tmp_path, "core", 3, 8, REV)
+    rec.write("idle")
+    rec.write("idle")
+    rec.close("drained", NS(dropped=0, seq=1, pending=set()))
+    assert ready.is_set() and not rec.writer.is_alive()
+    path, = (tmp_path / "device").glob("*.jsonl")
+    rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+    assert [r["seq"] for r in rows] == [1, 2, 4]
+    assert rows[-1]["event"] == "close" and rows[-1]["dropped"] == 1
