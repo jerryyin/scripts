@@ -1006,6 +1006,16 @@ def test_membership_observed_compares_work_and_handoffs(tmp_path):
     assert [opens[0], count[0], rows[0]] == [1, 1, 2]
     assert info["groups"]["success"]["trailing_raw"] == 3
     assert info["ranks"][0]["accepted"] == 3
+    abort = dict(req, key=6, client=None, external="chatcmpl-" + "b"*36, reason="FINISHED_ABORTED",
+                 last_decode_ns=None, totals=dict(req["totals"], decode_rows_untimed=1))
+    path.write_text(json.dumps(abort))
+    pending = path, [], 10, [], np.arange(2), g[:2], 4*c[:2], c[:2], ["b"*36]
+    info = batch_log._observed_vllm(*pending)[0]
+    assert info["ranks"][0]["pending"] == 1 and info["ranks"][0]["unscored_rows"] == 2
+    path.write_text(json.dumps(dict(abort, handed=[3, 3])))
+    with pytest.raises(ValueError, match="pending tail"):
+        batch_log._observed_vllm(*pending)
+    path.write_text(json.dumps(req))
     g[-1, 0] = 0
     with pytest.raises(ValueError, match="decode"):
         batch_log._observed_vllm(*args)
