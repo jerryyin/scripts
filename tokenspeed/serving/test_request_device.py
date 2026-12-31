@@ -1088,6 +1088,71 @@ def test_ordered_cache(tmp_path):
     assert run(other, ("9", "80", "4096", "4", "1024", "64", "2")).returncode == 0
 
 
+def test_cache_retention(tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    binary = tmp_path / "reader"
+    subprocess.run(["g++", "-std=c++17", "-O2", Path(reader.__file__).with_name("_request_cache.cpp"),
+                    "-o", binary], check=True)
+    args = [binary, "9", "160", "32768", "6", "8192", "128", "2", "--retention"]
+    events = [
+        "0 empty 1 9 9999 6 256 0 160 160 32768 0 6 4 8192 0 0",
+        "0 group 0 1 64 19 3 1 128 0 1 1 0",
+        "0 group 1 0 128 13 2 1 0 0 0 1 0",
+        "0 group 2 0 64 25 4 1 0 0 0 1 0",
+        "0 group 3 1 2 49 8 1 2 0 1 1 0",
+    ]
+
+    def publish(gen, group, parent, slot, offset, tag=1):
+        events.extend([f"0 alloc {gen} {group} {parent} {slot}", f"0 refs {gen} 2",
+                       f"0 publish {gen} {group} {offset} 0 1 1 {tag} 2", f"0 refs {gen} 1"])
+
+    def acquire(req, first):
+        events.extend([f"{req} submit 257 999 256", f"{req} page 256 1 2", f"{req} end 257 5 6",
+                       f"{req} lookup 999 256", f"{req} missing 256 256 0", f"{req} hit 256 256 256"])
+        for gen in (first, 2, 3, 4, 5, 6):
+            events.extend([f"{req} refs {gen} 2", f"{req} reuse {gen}"])
+        events.append(f"{req} admit 256 128 1 1")
+        events.extend(f"{req} refs {gen} 1" for gen in (first, 2, 3, 4, 5, 6))
+
+    publish(1, 1, 1, 0, 0)
+    publish(2, 1, 2, 0, 1)
+    for i in range(4):
+        publish(3+i, 2, 3, i, i)
+    acquire(1, 1)
+    # Keep the idle gap until the second acquisition. A seventh indexed
+    # block never hits. Pin it and reserve both replay groups in that gap.
+    publish(7, 1, 1, 1, 0, tag=9)
+    events.extend(["0 refs 7 2", "0 alloc 8 0 4 0", "0 alloc 9 3 5 0", "0 refs 7 1"])
+    acquire(2, 1)
+    events.extend(["0 remove 1", "0 refs 1 0"])
+    publish(10, 1, 1, 0, 0)
+    acquire(3, 10)
+    events.append("0 close")
+    raw = "".join(f"{i} {v}\n" for i, v in enumerate(events, 1))
+
+    def run(text):
+        path = tmp_path / "cache.log"
+        path.write_text(text)
+        with path.open() as stream:
+            return subprocess.run(args, stdin=stream, text=True, capture_output=True)
+
+    result = run(raw)
+    assert result.returncode == 0, result.stderr
+    header, future, indexed, held = result.stdout.splitlines()[:4]
+    assert header == "EXPERIMENT 3 2 4 8 0 3 4 0 0 1 0 0"
+    assert future.split()[2:10] == "2 3 16 3 0 2 1 0".split()
+    assert indexed.split()[2:4] == ["3", "3"]
+    assert held.split()[2:4] == ["5", "5"]
+    assert held.split()[6:26] == "1 3 4 1 1 0 0 1 0 0 0 0 0 2 4 0 0 1 0 0".split()
+    for bad in (raw.replace("reuse 10", "reuse 1"), raw.replace("reuse 2", "reuse 1"),
+                raw.replace("reuse 6", "settle 6"), raw.replace("alloc 2 1 2", "alloc 2 1 1"),
+                raw.replace("alloc 8 0 4", "alloc 8 0 1"), raw.replace("25 4 1", "26 4 1"),
+                raw.replace("remove 1", "move 1 8"), raw.replace("refs 7 2", "refs 7 3"), raw[:-1]):
+        assert run(bad).returncode == 2
+
+
 def test_cache_dispatch_and_final_bit():
     import e2e_decompose as ed
 
