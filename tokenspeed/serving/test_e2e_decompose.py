@@ -1703,3 +1703,30 @@ def test_service_clock_reserves_eligible_chunks_and_advances():
     assert clock.assign(0, 6*sec, 1) is None
     result = clock.audit()
     assert result["advancing"] == 4 and result["excess_rows"] == result["prompt_excess"] == 0
+
+
+def test_rank_calendar():
+    import pytest
+    model = load("e2e_decompose.py").RankCalendar
+    rounds = [(i, i*10, i*10+8, 0, 1, 1) for i in range(1, 7)]
+    cal = model(rounds, "T", slots=2, budget=15, chunk=8)
+    a, b, c = [dict(k=k, scheduled=x, ready=t, n=n, tail=1)
+               for k, x, t, n in [(1, 8, 10, 2), (2, 13, 10, 1), (3, 2, 11, 0)]]
+    for row in (c, b, a):
+        cal.add(row)
+    for t, i in cal.openings:
+        cal.open(t, i)
+    assert a["placed"] == [(1, 8)] and a["pair"] == (18, 38)
+    assert b["placed"] == [(1, 7), (2, 6)] and b["pair"] == (28, 38)
+    assert c["placed"] == [(5, 2)] and c["pair"] == (58, 58)
+    assert cal.audit()["rows"] == 6
+    assert cal.audit()["peak"] == 2
+    with pytest.raises(ValueError):
+        model(rounds, "T", width=5)
+    with pytest.raises(ValueError):
+        model(rounds[::-1], "V")
+    sparse = model([rounds[0], rounds[2]], "V")
+    missing = dict(k=1, scheduled=2, ready=0, n=1, tail=0)
+    sparse.add(missing)
+    sparse.open(10, 1)
+    assert "pair" not in missing and sparse.audit()["unsupported"] == 1

@@ -1975,6 +1975,218 @@ def _ctx_label(n):
     return "cnone" if n is None else "c" + ctx_bucket(n)
 
 
+def rank_observations(engine, database, links, credits, path):
+    """Reduce authenticated request-work joins to profile admissions and local calendars. Keep sparse indices."""
+    import sqlite3
+    from contextlib import closing
+    import orjson
+
+    def read(source):
+        return closing(sqlite3.connect(source.resolve(strict=True).as_uri()+"?mode=ro&immutable=1", uri=True))
+
+    ts = engine == "T"
+    if engine not in ("V", "T"):
+        raise ValueError("unknown engine")
+    with read(database) as db, read(credits) as native:
+        summary = json.loads(db.execute("select value from meta where name='summary'").fetchone()[0])
+        if summary["engine"] != ("tokenspeed" if ts else "vllm"):
+            raise ValueError("wrong engine")
+        returns = dict(native.execute("select credit,receive_mono_ns from attempts where phase_index=1"))
+        admissions = {(d, k): (credit, first, pos, orjson.loads(q), rid) for d, k, credit, first, pos, q, rid in
+                      db.execute("select dp,k,credit,first_i,first_row,queue,rid from admission where phase_index=1")}
+        ranks = [dict(requests={}, rounds=[]) for _ in range(8)]
+        counts = collections.Counter()
+        with links.open("rb") as src:
+            for line in src:
+                r = orjson.loads(line)
+                if "profile" not in r["labels"]:
+                    continue
+                d, k = r["dp"], r["key"]
+                credit, first, pos, q, rid = admissions.pop((d, k))
+                obs, w, client = r["observation"], r["work"], r["client"]
+                receipt = returns.pop(credit)
+                if (credit, rid, receipt) != (obs["credit"], r["rid"], obs["clocks"]["receive"]):
+                    raise ValueError("identity or receipt mismatch")
+                ready = q["registered"] if ts else q["register"][1]
+                if w["prompt"] - w["cached"] + w["replay"] != w["scheduled"] or first is None:
+                    raise ValueError("unsupported request")
+                ranks[d]["requests"][k] = dict(
+                    k=k, credit=credit, ready=ready, receipt=receipt, first=first, pos=pos,
+                    release=q["release"][0] if ts else None, start=obs["clocks"]["start"],
+                    key=[client["conversation_id"], client["turn_index"]] if client else None,
+                    length=w["prompt"], hit=w["cached"], replay=w["replay"], chunks=[],
+                    scheduled=w["scheduled"], n=w["advancing"], tail=w["rows"]-w["advancing"],
+                    output=w["handed"], cancel=w["cancelled"], expected_chunks=w["chunks"],
+                    first_service=r["service_ns"]["first"], last_service=r["service_ns"]["last"],
+                    finish=r["service_ns"]["finish"], admit=r["service_ns"]["admit"])
+                counts.update({key: w[key] for key in ("scheduled", "chunks", "rows", "advancing", "handed", "cancelled")})
+        if admissions or returns:
+            raise ValueError("missing profile requests")
+        # Process only actual launches. Neither absent worker results nor marker timestamps are synthesized.
+        for d, rank in enumerate(ranks):
+            req = rank["requests"]
+            first = min(r["first"] for r in req.values())
+            cancel = min(r["receipt"] for r in req.values() if r["cancel"])
+            for i, live, tokens, chunks, host, rows in db.execute(
+                    "select i,live,tokens,chunks,host,rows from launch where dp=? and i>=? order by dispatch", (d, first)):
+                h = orjson.loads(host)
+                gate = h["agreement"][0] if ts else h.get("schedule")
+                done = h.get("commit") if ts else h.get("update", [None, None])[1]
+                if live and gate is None:
+                    raise ValueError("missing schedule for live launch")
+                g = live - chunks
+                p = tokens - 6*g
+                if p < 0 or (p > 0) != bool(chunks) or live > 160 or tokens > 32768:
+                    raise ValueError(f"unsupported width or rank budget at {d}/{i}")
+                rank["rounds"].append([i, gate, done, g, p, chunks])
+                counts.update(local=1, observed_rows=g, observed_tokens=p, observed_chunks=chunks)
+                if chunks or (live and gate >= cancel):
+                    for pos, (k, n, category, *_) in enumerate(orjson.loads(rows)):
+                        r = req[k]
+                        if category == "prompt":
+                            if not r["chunks"] and (r["first"] != i or r["pos"] != pos or gate < r["ready"]):
+                                raise ValueError(f"invalid first use at {d}/{i}/{k}")
+                            r["chunks"].append([i, n])
+                        if r["cancel"] and gate > r["receipt"]:
+                            counts["after_return_tokens" if category == "prompt" else "after_return_rows"] += (
+                                n if category == "prompt" else 1)
+            rank["requests"] = list(req.values())
+            last = 0
+            for r in rank["requests"]:
+                if sum(v for _, v in r["chunks"]) != r["scheduled"] or len(r["chunks"]) != r["expected_chunks"]:
+                    raise ValueError("incomplete prompt support")
+                counts["overtaken"] += r["first"] < last
+                last = max(last, r["first"])
+                counts["requests"] += 1
+                counts["tail"] += r["tail"]
+                counts["late_finish"] += r["cancel"] and r["receipt"]-r["ready"] < r["finish"]-r["admit"]
+                if ts and r["release"] != r["chunks"][-1][0]+r["n"]+r["tail"]:
+                    counts["release_difference"] += 1
+        result = dict(engine=engine, counts=counts, ranks=ranks, windows=summary["windows_ns"],
+                      prefixes=summary["client_prefixes"], coverage=summary["counts"])
+        with path.open("xb") as out:
+            out.write(orjson.dumps(result))
+        return {k: v for k, v in result.items() if k != "ranks"}
+
+
+class RankCalendar:
+    """One local stream of observed prompt opportunities with simulated admission, chunking and decode occupancy."""
+
+    def __init__(self, rounds, engine, *, slots=160, budget=32768, width=6, chunk=8192):
+        if engine not in ("T", "V") or width != 6 or min(slots, budget, chunk) < 1:
+            raise ValueError("requires T or V, five proposals and positive limits")
+        self.engine, self.slots, self.budget, self.width, self.chunk = engine, slots, budget, width, chunk
+        self.rounds = rounds
+        self.done = {i: done for i, _, done, *_ in rounds}
+        if not rounds or any(a[0] >= b[0] or (a[1] and b[1] and a[1] > b[1]) for a, b in zip(rounds, rounds[1:])):
+            raise ValueError("need strictly indexed dispatches in time order")
+        self.waiting, self.partial, self.ends = [], collections.deque(), []
+        self.openings = [(t, i) for i, t, _, _, p, _ in rounds if p]
+        self.changed = collections.Counter()
+        self.used = {}
+        self.requests = []
+        self.counts = collections.Counter()
+
+    def add(self, row):
+        import heapq
+        if row["scheduled"] <= 0 or min(row["tail"], row["n"]) < 0:
+            raise ValueError("invalid service demand")
+        row.update(placed=[], left=row["scheduled"])
+        heapq.heappush(self.waiting, (row["ready"], row["k"], row))
+        self.requests.append(row)
+
+    def open(self, t, i):
+        """Return the requests whose last prompt chunk fits at this observed local opening."""
+        import heapq
+        while self.ends and self.ends[0] < i:
+            heapq.heappop(self.ends)
+        active = len(self.ends)
+        space = self.budget - active*self.width
+        selected, pending, complete = 0, [], []
+        while space > 0 and active+selected < self.slots:
+            if self.partial:
+                row = self.partial.popleft()
+            elif self.waiting and self.waiting[0][0] <= t:
+                row = heapq.heappop(self.waiting)[-1]
+            else:
+                break
+            if t < row["ready"]:
+                raise ValueError("served before admission")
+            lone = active+selected == 0 and not self.partial and (not self.waiting or self.waiting[0][0] > t)
+            take = min(row["left"], space, space if lone else self.chunk)
+            row["placed"].append((i, take))
+            row["left"] -= take
+            selected += 1
+            space -= take
+            if row["left"]:
+                pending.append(row)
+                continue
+            n = row["n"]
+            end = i+n+row["tail"]
+            if end > i:
+                heapq.heappush(self.ends, end)
+                self.changed[i+1] += 1
+                self.changed[end+1] -= 1
+            row.update(final=i, release_index=end)
+            if i in self.done and i+n in self.done and self.done[i] is not None and self.done[i+n] is not None:
+                row.update(pair=(self.done[i], self.done[i+n]))
+            complete.append(row)
+        self.partial = collections.deque(pending + list(self.partial))
+        self.used[i] = (self.budget-active*self.width-space, selected)
+        return complete
+
+    def audit(self):
+        counts = self.counts.copy()
+        occupied = 0
+        previous = self.rounds[0][0]-1
+        for i, gate, done, g, p, chunks in self.rounds:
+            if i != previous+1:
+                counts["unsupported"] += i-previous-1
+            for j in range(previous+1, i+1):
+                occupied += self.changed[j]
+            previous = i
+            tokens, used = self.used.get(i, (0, 0))
+            if occupied < 0 or occupied+used > self.slots or tokens+self.width*occupied > self.budget:
+                raise ValueError(f"capacity violation at {i}")
+            counts["peak"] = max(counts["peak"], occupied+used)
+            counts.update(local=1, rows=occupied, actual_rows=g, tokens=tokens, actual_tokens=p,
+                          chunks=used, actual_chunks=chunks, extra=max(0, occupied-g), vacant=max(0, g-occupied),
+                          token_l1=abs(tokens-p), same=int((occupied, tokens, used) == (g, p, chunks)))
+        for r in self.requests:
+            counts["requests"] += 1
+            counts["unselected"] += not r["placed"]
+            counts["unfinished_prompt"] += bool(r["left"])
+            counts["no_pair"] += "pair" not in r
+            counts["prompt_residue"] += r["left"]
+            if "first" in r and r["placed"]:
+                start = r["placed"][0][0]
+                counts["same_first"] += start == r["first"]
+                counts["same_chunks"] += r["placed"] == list(map(tuple, r["chunks"]))
+                counts["early"] += start < r["first"]
+                counts["late"] += start > r["first"]
+                counts["first_l1"] += abs(start-r["first"])
+                if r["release"] is not None:
+                    counts["same_release"] += r.get("release_index") == r["release"]
+                if "pair" in r and not r["cancel"]:
+                    counts["timed"] += 1
+                    counts["finish_l1_ns"] += abs((r["pair"][1]-r["ready"]) - (r["last_service"]-r["admit"]))
+        return counts
+
+
+def rank_check(data):
+    """Test selection given actual rank admission, hit, number of advances and trailing rows, without client scheduling."""
+    out = []
+    for rank in data["ranks"]:
+        clock = RankCalendar(rank["rounds"], data["engine"])
+        for r in rank["requests"]:
+            clock.add(r)
+        for t, i in clock.openings:
+            clock.open(t, i)
+        first = next((r for r in clock.requests if r["placed"] and r["placed"][0][0] != r["first"]), None)
+        out.append(dict(audit=clock.audit(), mismatch=first))
+    return out
+
+
 class ServiceClock:
     """Profile round completions for an offline client. Check demand against the supplied rounds, never clip it to fit."""
 
