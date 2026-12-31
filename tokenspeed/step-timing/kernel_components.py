@@ -8287,7 +8287,14 @@ def main():
                          "Give TokenSpeed then vLLM, with all --step-records types, PID and clock. Uses --bins-slack-ms")
     ap.add_argument("--controls", nargs=2, action="append", metavar=("H1", "H2"),
                     help="--capture-work untraced points, once per engine in the same order")
+    ap.add_argument("--paired-device", nargs=4, metavar=("DEVICE_DB", "EVENTS", "CAPTURE", "OUT"),
+                    help="join finalized RocPD files to request-work and retain complete sending triples")
     a = ap.parse_args()
+    if a.paired_device:
+        if len(sys.argv) != 6:
+            ap.error("--paired-device is a standalone reduction")
+        paired = _load_owner("tokenspeed/step-timing", "_paired_trace")
+        return paired.run(sys.modules[__name__], a.paired_device)
     if a.capture_work or a.controls:
         if len(a.capture_work or []) != 2 or len(a.controls or []) != 2:
             ap.error("need --capture-work and --controls twice each")

@@ -447,3 +447,24 @@ grep -q -- "$FLAG" <<<"$out"
 ```bash
 cd profiling && python3 -m pytest test_att_analyze.py test_dist_timing.py test_stack_sample.py test_analyze_trace.py test_gpu_activity.py test_gpu_activity_metrics.py test_graph_event_smoke.py test_prof_att.py test_prof_rocm.py test_numa_placement.py test_soak_rocprof.py test_hip_flag_defaults.py -q    # no GPU required
 ```
+
+### Correlate a served dispatch with ROCm activity
+
+Set `PROF_TRACE_PAIRED=1` on a diagnostic job to switch `prof.sh trace` from the normal kernel CSV to one RocPD database per process. This requires a fresh `PROF_TRACE_OUT` and explicit collection periods in `PROF_TRACE_EXTRA`. It enables `--kernel-trace --hip-runtime-trace --hip-graph-trace --hip-event-trace --memory-copy-trace --output-format rocpd`. Direct CSV lacks the graph summary and event dependencies on some builds. Keep each database including the HIP regions, process, thread, agent and symbol tables. The wrapper takes a clock sample before exec. Take its mate after all profiled processes have finalized, on the same host in the same time namespace.
+
+The following is for an existing authorized job with `TK` pointing at this checkout. Supply a fresh absolute `CAPTURE`, `PERIODS` as delay:duration:repeat triplets in seconds from that build's measured rank starts and warmup through the allowed sending period, and the real launch command as positional arguments. Keep the job's signal handling options in `TRACE_OPTIONS`. No timing defaults choose the sampled work.
+
+```bash
+set -euo pipefail
+periods=$("$TK/profiling/prof.sh" windows "${PERIODS:?}")
+PROF_TRACE_OUT="${CAPTURE:?}" PROF_TRACE_PAIRED=1 PROF_TRACE_EXTRA="${TRACE_OPTIONS:-} --collection-period $periods" "$TK/profiling/prof.sh" trace "$@"
+```
+
+For a managed server run the command below in the driver after shutdown, including after a signal stop. The launcher's exit alone need not mean the ranks have flushed.
+
+```bash
+set -euo pipefail
+python3 "$TK/profiling/analyze_trace.py" --clock-sample "$CAPTURE/after.json"
+```
+
+Both files are [monotonic, boot, Unix, monotonic] ns, the tightest of 32 bracketed reads. `analyze_trace.trace_clock` intersects the boot minus monotonic bounds. A suspend, a wall step, different hosts or a different profiler clock can invalidate the join. Require marker agreement in the launch itself. `rocpd_tables`, `rocpd_index`, `rocpd_calls` and `rocpd_overlap` use the physical tables of one finalized RocPD process (3.0.4/3.0.5 layout). The process and thread foreign keys resolve to native IDs. The correlation key is the event's `stack_id`, as exported by `rocpd convert`. Use the [paired device reduction](../tokenspeed/step-timing/README.md#paired-device-reduction) for the eight-rank step join and coverage policy.

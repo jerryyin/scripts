@@ -76,7 +76,7 @@ lds_bytes (static + dynamic per workgroup) is filled only from --kernel-lds PATH
 Outputs: steps.csv (incl. per-category us per step), top_kernels.csv, cross_rank.csv,
 collective_wait.csv, report.md
 """
-import argparse, csv, gzip, json, os, re, statistics, sys
+import argparse, csv, gzip, json, os, re, sqlite3, statistics, sys
 from collections import Counter, defaultdict
 
 GPU_CATS = {"kernel", "gpu_memcpy", "gpu_memset"}
@@ -312,6 +312,120 @@ def load_rocprof_csv(path):
     return {k: (v, []) for k, v in ranks.items()}
 
 
+def clock_sample(path):
+    """Bracket a BOOTTIME and Unix read by MONOTONIC reads, before launch or after finalization."""
+    import time
+    # Use the tightest of repeated reads so Python startup cannot dominate marker containment.
+    sample = min(([time.monotonic_ns(), time.clock_gettime_ns(time.CLOCK_BOOTTIME),
+                   time.time_ns(), time.monotonic_ns()] for _ in range(32)), key=lambda row: row[3]-row[0])
+    with open(path, "x") as f:
+        json.dump(sample, f)
+
+
+def trace_clock(directory):
+    """Return endpoints and bounds on BOOTTIME minus MONOTONIC, assuming no suspend."""
+    samples = [json.loads((directory / name).read_text()) for name in ("before.json", "after.json")]
+    for a, b, w, z in samples:
+        if not all(type(t) is int and t > 0 for t in (a, b, w, z)) or z < a:
+            raise ValueError("invalid trace clock bracket")
+    lo = max(b - z for a, b, w, z in samples)
+    hi = min(b - a for a, b, w, z in samples)
+    if samples[0][3] >= samples[1][0] or lo > hi:
+        raise ValueError("incompatible trace clock brackets")
+    return samples, lo, hi
+
+
+def rocpd_tables(db):
+    """Resolve one process database, including builds with only UUID-suffixed physical tables."""
+    db.execute("pragma temp_store=file")
+    names = {r[0] for r in db.execute("select name from sqlite_master where type='table'")}
+    suffixes = [n[len("rocpd_info_process"):] for n in names if n.startswith("rocpd_info_process")]
+    if len(suffixes) != 1 or not re.fullmatch(r"[a-zA-Z0-9_-]*", suffixes[0]):
+        raise ValueError("expected one RocPD process namespace")
+    for name in ("info_process", "info_thread", "info_agent", "info_kernel_symbol", "string", "event",
+                 "region", "graph_launch", "kernel_dispatch", "memory_copy", "hip_event"):
+        table = "rocpd_" + name + suffixes[0]
+        if table not in names:
+            raise ValueError("missing RocPD table " + table)
+        db.execute(f'create temp view p_{name} as select * from main."{table}"')
+    [(key, pid)] = db.execute("select id,pid from p_info_process")
+    return key, pid
+
+
+def rocpd_index(db, key):
+    """Index one finalized RocPD 3.0.4/5 process on scratch disk. Preserve duplicate and orphan correlations."""
+    # rocpd convert exports event.stack_id as Correlation_Id. correlation_id is a separate field.
+    db.row_factory = sqlite3.Row
+    db.execute("pragma temp.cache_size=-32768")
+    db.execute("""create temp table api as select r.id, t.tid, r.start, r.end, n.string fn, e.stack_id corr
+        from p_region r left join p_info_thread t on t.id=r.tid and t.pid=r.pid
+        left join p_event e on e.id=r.event_id left join p_string n on n.id=r.name_id
+        where r.pid=? and n.string glob 'hip*'""", (key,))
+    db.executescript("""
+        create index temp.api_time on api(start);
+        create index temp.api_corr on api(corr);
+        create temp table activity(kind, id, tid, start integer, end integer, corr integer, agent, queue, stream, exec_id, node,
+            dispatch, symbol, grid_x, grid_y, grid_z, block_x, block_y, block_z, bytes, src, dst, handle, source_queue, kernels);
+    """)
+    for table, kind, fields in (
+        ("kernel_dispatch", "kernel", dict(agent="agent_id", stream="stream_id", exec_id="graph_exec_id",
+            node="graph_node_id", dispatch="dispatch_id", symbol="kernel_id", grid_x="grid_size_x",
+            grid_y="grid_size_y", grid_z="grid_size_z", block_x="workgroup_size_x", block_y="workgroup_size_y",
+            block_z="workgroup_size_z")),
+        ("memory_copy", "copy", dict(stream="stream_id", exec_id="graph_exec_id", node="graph_node_id",
+            src="src_agent_id", dst="dst_agent_id", bytes="size", symbol="name_id")),
+        ("hip_event", "event", dict(agent="agent_id", stream="stream_id", handle="hip_event_handle",
+            source_queue="source_queue_id", symbol="name_id")),
+        ("graph_launch", "graph", dict(agent="agent_id", exec_id="graph_exec_id", kernels="kernel_dispatch_count")),
+    ):
+        db.execute(f"""insert into activity(kind,id,tid,start,end,corr,queue,{",".join(fields)})
+            select ?,r.id,t.tid,r.start,r.end,e.stack_id,r.queue_id,{",".join("r."+v for v in fields.values())}
+            from p_{table} r left join p_info_thread t on t.id=r.tid and t.pid=r.pid
+            left join p_event e on e.id=r.event_id where r.pid=?""", (kind, key))
+    db.executescript("""
+        create index temp.act_corr on activity(corr);
+        create index temp.act_time on activity(start);
+        create temp table extent as select max(end-start) longest from activity where kind in ('kernel','copy');
+        create temp table orphan as select d.start,d.end,d.tid,d.kind from activity d
+            where not exists(select 1 from api a where a.corr=d.corr and a.tid=d.tid and a.corr>0);
+        create index temp.orphan_time on orphan(start);
+        create temp table repeated as select corr from api group by corr having count(*)>1;
+        create unique index temp.repeats on repeated(corr);
+        create temp table dup_dispatch as select dispatch from activity where kind='kernel'
+            group by dispatch having count(*)>1;
+        create unique index temp.dispatch_ids on dup_dispatch(dispatch);
+    """)
+    return dict(db.execute("""select kind,count(*) from activity group by kind union all
+        select 'duplicate_correlations',count(*) from repeated union all
+        select 'unmatched_launch_apis',count(*) from api a where (fn like '%Launch%' or fn like 'hipMemcpy%')
+          and not exists(select 1 from activity d where d.corr=a.corr and d.kind in ('kernel','copy')) union all
+        select 'orphan_activities',count(*) from orphan"""))
+
+
+def rocpd_calls(db, first, last):
+    """HIP calls starting in the inclusive ns range, with all asynchronous children even after API return."""
+    calls = {}
+    for r in db.execute("""select a.*, b.corr is not null as duplicate from api a
+        left join repeated b using(corr) where a.start between ? and ? order by a.start,a.id""", (first, last)):
+        calls[r["id"]] = dict(r, children=[])
+    for r in db.execute("""select a.id parent,d.*, coalesce(nullif(k.display_name,''),k.kernel_name,n.string) name,
+        x.dispatch is not null as duplicate_dispatch from api a cross join activity d on d.corr=a.corr
+        left join p_info_kernel_symbol k on d.kind='kernel' and d.symbol=k.id
+        left join p_string n on d.kind!='kernel' and d.symbol=n.id
+        left join dup_dispatch x on d.dispatch=x.dispatch where a.start between ? and ? order by d.start,d.id""",
+                        (first, last)):
+        calls[r["parent"]]["children"].append({k: v for k, v in dict(r).items() if v is not None})
+    return list(calls.values())
+
+
+def rocpd_overlap(db, agent, first, last):
+    """Process-local activity intersecting [first,last), independently of dispatch ownership."""
+    return [dict(r) for r in db.execute("""select kind,start,end,stream,queue from activity
+        where start>=?-(select longest from extent) and start<? and end>? and
+        ((kind='kernel' and agent=?) or (kind='copy' and ? in (src,dst))) order by start""",
+        (first, last, first, agent, agent))]
+
+
 def busy_union(iv):
     tot, cur_s, cur_e = 0.0, None, None
     for s, e in sorted(iv):
@@ -443,6 +557,10 @@ def med(xs):
 
 
 def main():
+    if sys.argv[1:2] == ["--clock-sample"]:
+        parser = argparse.ArgumentParser(description=clock_sample.__doc__)
+        parser.add_argument("--clock-sample", required=True)
+        return clock_sample(parser.parse_args().clock_sample)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("traces", nargs="+")
     ap.add_argument("--categories", required=True,
