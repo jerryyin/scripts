@@ -1157,6 +1157,13 @@ def test_rank_forecast_callbacks(tmp_path):
     assert first["returned"] == second["credit"] == 12*sec
     assert second["cancelled"] and second["returned"] == 3630*sec+3_000_000
     assert model.audit()["after_return_tokens"] == 64
+    model = request_times.RankSubstitution(fit, dict(engine="T", streams=[rounds]*8), 42)
+    bank = request_times._ResponseBank(events, lengths)
+    sent, _, _, _ = request_times._agentx_forecast(
+        run, graph, bank, lambda b, loop: request_times._SubstitutionRouter(b, loop, model, model, 3.51))
+    assert sent["profiling"][0]["identity"][1] == 0
+    assert sent["profiling"][0]["returned"] == 12*sec
+
 
 
 def test_cancelled_decode_without_local_gate():
@@ -1177,3 +1184,37 @@ def test_rank_transfers_are_one_visit_behind():
     assert result["counts"] == dict(repeats=2, rank=1, length=2, cost=1, cost_l1=896,
                                     same_inputs=1, different_hit=1)
     assert result["example"]["before"] == (1, 1024, 128)
+
+
+def test_substitution_identity_and_missing_support():
+    import pytest
+    turns = request_times._LaneTurns()
+    key = ("child", 0)
+    turns.identify("warmup", 0, "root", key)
+    resumed = turns.identify("profiling", 0, "root", key)
+    recycled = turns.identify("profiling", 0, "other", key)
+    assert resumed != recycled and resumed[3] == 0 and recycled[3] is None
+    assert turns.identify("profiling", 1, "root", key) != resumed
+    with pytest.raises(ValueError, match="ambiguous"):
+        turns.identify("profiling", 0, "other", key)
+    assert request_times._placement_sample([(2, 300, 256, 128)], 256, 0) == (0, 0)
+    assert request_times._placement_sample([], 300, 0) == (0, 0)
+
+
+def test_substitution_clock_and_delivery():
+    import pytest
+    fit = dict(engine="V", counts={}, samples=[[1, ["x", 0], 2, 100, 0, 0]],
+               delays=dict(admission=10, service_to_first=1, service_to_last=2, last_to_export_end=3, profiling=4))
+    ref = dict(engine="V", streams=[[(0, 10, 20, 0, 5, 1), (2, 30, None, 0, 0, 0), (3, 40, 60, 1, 0, 0)]]*8)
+    with pytest.raises(ValueError, match="missing reference"):
+        request_times.RankSubstitution(fit, ref, 42, omit=["clock"])
+    model = request_times.RankSubstitution(fit, ref, 42, reference=ref, omit=["clock", "opening"])
+    assert model.calendars[0].done == {0: 25, 2: None, 3: 55}
+    assert model.calendars[0].openings == [(10, 0), (40, 3)]
+    row = dict(pair=(25, 55), start=5, n=3, limit=11, observed=dict(cancelled=False))
+    assert not model.deliver(row)
+    row["observed"]["delivery"] = 3, 6, 9
+    assert model.deliver(row)
+    assert (row["content"], row["end"], row["receive"]) == (28, 61, 70)
+    row["observed"]["delivery"] = 99, 6, 9
+    assert not model.deliver(row)

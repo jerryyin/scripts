@@ -1827,3 +1827,12 @@ def test_rank_rounds_no_client_exports(tmp_path):
     data = model.rank_rounds(tmp_path, "T", 8, 6, 3)
     assert data["streams"][3] == [[0, 0, 2000000000, 4, 0, 0], [1, 1000000000, None, 4, 0, 0],
                                   [2, 2000000000, None, 4, 0, 0]]
+
+
+def test_rank_calendar_sparse_activity():
+    model = load("e2e_decompose.py").RankCalendar
+    cal = model([(0, 1, 2, 0, 1, 1), (2, 5, 6, 1, 0, 0)], "V")
+    cal.add(dict(k=0, scheduled=1, ready=0, n=1, tail=1))
+    cal.open(1, 0)
+    assert list(cal.activity()) == [(0, 1, (0, 1, 1), (0, 1, 1), 0), (2, 5, (1, 0, 0), (1, 0, 0), 1)]
+    assert cal.audit()["no_pair"] == 1

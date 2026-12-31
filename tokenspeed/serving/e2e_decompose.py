@@ -2231,19 +2231,24 @@ class RankCalendar:
         self.used[i] = (self.budget-active*self.width-space, selected)
         return complete
 
-    def audit(self):
-        counts = self.counts.copy()
+    def activity(self):
+        """Yield observed launches only, with modeled local decode, prompt and chunk counts."""
         occupied = 0
         previous = self.rounds[0][0]-1
         for i, gate, done, g, p, chunks in self.rounds:
-            if i != previous+1:
-                counts["unsupported"] += i-previous-1
             for j in range(previous+1, i+1):
                 occupied += self.changed[j]
-            previous = i
             tokens, used = self.used.get(i, (0, 0))
             if occupied < 0 or occupied+used > self.slots or tokens+self.width*occupied > self.budget:
                 raise ValueError(f"capacity violation at {i}")
+            yield i, gate, (g, p, chunks), (occupied, tokens, used), i-previous-1
+            previous = i
+
+    def audit(self):
+        counts = self.counts.copy()
+        for _, _, (g, p, chunks), (occupied, tokens, used), gap in self.activity():
+            if gap:
+                counts["unsupported"] += gap
             counts["peak"] = max(counts["peak"], occupied+used)
             counts.update(local=1, rows=occupied, actual_rows=g, tokens=tokens, actual_tokens=p,
                           chunks=used, actual_chunks=chunks, extra=max(0, occupied-g), vacant=max(0, g-occupied),
