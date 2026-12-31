@@ -14,7 +14,10 @@ from functools import wraps
 MAX_PENDING = 8
 MAX_RANGES = 1024
 MAX_OUTPUTS = 256
-QUEUE_SIZE = {"core": 2048, "worker": 1024}
+QUEUE_SIZE = {"core": 2048, "worker": 1024, "prefix": 512}
+PREFIX_BYTES = 128 << 30
+MAX_BLOCKS = 262144
+MAX_QUEUED_VALUES = 2097152
 MAX_CHOICES = 4096
 
 
@@ -109,6 +112,8 @@ class _Step:
 
 
 class Recorder:
+    queue_type = queue.Queue
+
     def __init__(self, directory, role, rank, peers, revision):
         self.rank, self.role, self.pid = rank, role, os.getpid()
         self.seq = self.dropped = self.submitted = self.results = self.generation = 0
@@ -119,9 +124,9 @@ class Recorder:
         self.previous = None
         self.graphs = weakref.WeakKeyDictionary()
         self.lock = threading.Lock()
-        self.rows = queue.Queue(QUEUE_SIZE[role])
+        self.rows = self.queue_type(QUEUE_SIZE[role])
         self.closing = threading.Event()
-        path = os.path.join(directory, "device")
+        path = os.path.join(directory, "prefix" if role == "prefix" else "device")
         os.makedirs(path, mode=0o700, exist_ok=True)
         name = os.path.join(path, f"{role}-{rank}-{self.pid}.jsonl")
         file = open(name, "xb", buffering=131072, opener=lambda p, flags: os.open(p, flags, 0o600))
@@ -145,7 +150,10 @@ class Recorder:
                         # Earlier rows may have failed to encode after close was queued.
                         row["dropped"] = self.dropped
                     try:
-                        file.write((json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n").encode())
+                        data = (json.dumps(row, separators=(",", ":"), allow_nan=False) + "\n").encode()
+                        if self.role == "prefix" and file.tell() + len(data) > PREFIX_BYTES:
+                            raise OSError("prefix limit")
+                        file.write(data)
                         if row["event"] == "open" or time.monotonic() - last >= 1:
                             file.flush()
                             last = time.monotonic()
@@ -412,6 +420,415 @@ def _core(mod, watch):
     watch(mod.EngineCoreProc, "_handle_shutdown", after=drained)
     watch(mod.EngineCoreProc, "_report_idle", idle)
     watch(mod.DPEngineCoreProc, "_handle_client_request", handle)
+
+
+def _prefix_core(mod, watch):
+    _core(mod, watch)
+
+    def attach(e, start, _, result, core, *args, **kwargs):
+        if e.role != "core" or e.recorder is None or e.prefix is not None:
+            raise ValueError("unexpected core")
+        e.prefix = _Prefix(os.environ["STEP_RECORD_EVENTS_DIR"], e.dp, os.environ["STEP_RECORD_DEVICE"])
+        e.prefix.attach(e, core.scheduler, mod, sys.modules["vllm.v1.core.kv_cache_utils"])
+
+    # After construction of the scheduler and pool, before EngineCoreProc starts input threads.
+    watch(mod.EngineCore, "__init__", after=attach)
+
+
+def _ids(blocks):
+    if len(blocks) > MAX_BLOCKS:
+        raise ValueError("block limit")
+    return [b.block_id for b in blocks]
+
+
+def _groups(groups):
+    if len(groups) > 64 or sum(map(len, groups)) > MAX_BLOCKS:
+        raise ValueError("group limit")
+    return [_ids(group) for group in groups]
+
+
+def _edges(q):
+    return (q.num_free_blocks, q.fake_free_list_head.next_free_block.block_id,
+            q.fake_free_list_tail.prev_free_block.block_id, q._cached_head.block_id if q._cached_head else None)
+
+
+class _PrefixQueue(queue.Queue):
+    """Bound variable-length vectors as well as row count, under the queue's own mutex."""
+
+    values = 0
+
+    def _put(self, row):
+        count = row.pop("_values", 0)
+        if self.values + count > MAX_QUEUED_VALUES:
+            raise queue.Full
+        self.values += count
+        super()._put((row, count))
+
+    def _get(self):
+        row, count = super()._get()
+        self.values -= count
+        return row
+
+
+class _Prefix(Recorder):
+    """One scheduler's operations in call order. Intake runs separately, keyed by primary receive."""
+
+    queue_type = _PrefixQueue
+
+    def __init__(self, directory, rank, revision):
+        super().__init__(directory, "prefix", rank, 8, revision)
+        self.patches = []
+        self.secret = os.urandom(32)
+        self.local = threading.local()
+        self.owner = threading.get_ident()
+        self.buffer = []
+        self.values = self.total = 0
+        self.active = False
+        self.receipts = self.preparations = 0
+
+    def op(self, name, *fields):
+        if threading.get_ident() != self.owner:
+            raise ValueError("cache thread")
+        for field in fields:
+            if isinstance(field, list) and field:
+                self.values += sum(map(len, field)) if isinstance(field[0], list) else len(field)
+        self.buffer.append((name, *fields))
+        self.total += 1
+        if len(self.buffer) >= 256 or self.values >= 8192:
+            self.flush()
+
+    def flush(self):
+        if self.buffer:
+            rows, self.buffer = self.buffer, []
+            self.write("ops", first=self.total - len(rows) + 1, rows=rows, _values=self.values)
+            self.values = 0
+
+    def tag(self, domain, value):
+        import hashlib
+        return hashlib.blake2b(value, key=self.secret, person=domain, digest_size=16).hexdigest()
+
+    def key(self, packed):
+        return (self.tag(b"key", self.utils.get_block_hash(packed)), self.utils.get_group_id(packed))
+
+    def receiving(self, seq):
+        self.receipts += 1
+        self.local.receive = seq
+        self.local.front = None
+        self.local.extras = None
+
+    def frontend(self, result, request, prefix_hash_config):
+        supplied = request.block_hashes
+        self.local.front = (None if supplied is None else len(supplied), result is not None)
+
+    def hashing(self, request):
+        self.local.extras = []
+        self.local.base = len(request.block_hashes)
+
+    def hashed(self, result, hash_function, parent_block_hash, curr_block_token_ids, extra_keys=None):
+        import marshal
+        extras = self.local.extras
+        if len(extras) >= MAX_BLOCKS:
+            raise ValueError("key limit")
+        extras.append(None if extra_keys is None else self.tag(b"extra", marshal.dumps(extra_keys, 2)))
+
+    def updated(self, result, request):
+        start = self.local.base
+        hashes = request.block_hashes
+        if len(hashes) - start != len(self.local.extras):
+            raise ValueError("missing hash calls")
+        if getattr(self.local, "receive", None) is None and len(hashes) != start:
+            self.op("extend", self.live[request.request_id], start, request.num_tokens,
+                    [self.tag(b"key", h) for h in hashes[start:]], self.local.extras)
+            self.local.extras = []
+
+    def identity(self, request):
+        from array import array
+
+        if request.prompt_embeds is not None or request.prompt_is_token_ids is not None or request.resumable:
+            raise ValueError("unsupported input")
+        n = request.num_tokens
+        if n > 1048576 or n > self.grain * MAX_BLOCKS or len(request.block_hashes) > MAX_BLOCKS:
+            raise ValueError("prefix limit")
+        # The independent chain includes a short last slice even when it cannot be cached.
+        previous = b""
+        tokens = []
+        for start in range(0, n, self.grain):
+            chunk = array("i", request._all_token_ids[start:start + self.grain])
+            tokens.append(self.tag(b"tokens", previous + chunk.tobytes()))
+            previous = bytes.fromhex(tokens[-1])
+        return tokens, [self.tag(b"key", h) for h in request.block_hashes]
+
+    def prepared(self, receive, request):
+        if self.dropped:
+            return
+        if receive != self.local.receive or self.local.front is None:
+            raise ValueError("missing frontend")
+        tokens, keys = self.identity(request)
+        self.write("input", receive=receive, length=request.num_tokens, frontend=self.local.front,
+                   tokens=tokens, keys=keys, local_start=self.local.base, extras=self.local.extras,
+                   _values=len(tokens) + len(keys) + len(self.local.extras),
+                   salt=self.tag(b"salt", request.cache_salt.encode()) if request.cache_salt else None,
+                   adapter=request.lora_request is not None, multimodal=bool(request.mm_features))
+        self.local.receive = None
+        self.local.extras = []
+        self.preparations += 1
+
+    def patch(self, target, name, replacement):
+        original = vars(target).get(name)
+        setattr(target, name, replacement)
+        self.patches.append((target, name, original, replacement))
+
+    def watch(self, target, name, before=None, after=None):
+        # Instance hooks keep methods already wrapped by the primary and device observers.
+        descriptor = vars(target).get(name)
+        is_class = isinstance(descriptor, classmethod)
+        original = descriptor.__func__ if is_class else getattr(target, name)
+
+        @wraps(original)
+        def wrapped(*args, **kwargs):
+            if not self.active or self.pid != os.getpid() or self.dropped:
+                return original(*args, **kwargs)
+            if before:
+                try:
+                    before(*args, **kwargs)
+                except Exception as exc:
+                    self.lost(type(exc).__name__)
+            try:
+                result = original(*args, **kwargs)
+            except BaseException:
+                self.lost("interrupted")
+                raise
+            if after:
+                try:
+                    after(result, *args, **kwargs)
+                except Exception as exc:
+                    self.lost(type(exc).__name__)
+            return result
+
+        self.patch(target, name, classmethod(wrapped) if is_class else wrapped)
+
+    def attach(self, events, scheduler, engine, utils):
+        self.live, self.utils = events.live, utils
+        kv = scheduler.kv_cache_manager
+        coord = kv.coordinator
+        pool = self.pool = kv.block_pool
+        self.grain = pool.hash_block_size
+        q = pool.free_block_queue
+        if (scheduler.requests or scheduler.connector is not None or len(coord.single_type_managers) > 64
+                or any(m.block_pool is not pool or m.req_to_blocks for m in coord.single_type_managers)
+                or pool.null_block.block_id != 0 or not pool.null_block.is_null or pool.cached_block_hash_to_block
+                or pool.cached_block_hashes_by_block or pool._unmaterialized_block_ids or pool._reuse_watchers
+                or q._cached_head is not None or q.num_free_blocks != pool.num_gpu_blocks - 1):
+            raise ValueError("unsupported initial state")
+        previous = q.fake_free_list_head
+        for i, block in enumerate(pool.blocks):
+            if block.block_id != i or block.ref_cnt or block.block_hash is not None:
+                raise ValueError("nonempty pool")
+            if i:
+                if block.is_null or previous.next_free_block is not block or block.prev_free_block is not previous:
+                    raise ValueError("initial order")
+                previous = block
+        if previous.next_free_block is not q.fake_free_list_tail or q.fake_free_list_tail.prev_free_block is not previous:
+            raise ValueError("initial tail")
+
+        self.watch(engine, "frontend_block_hashes", after=self.frontend)
+        self.watch(utils, "hash_block_tokens", after=self.hashed)
+        self.watch(engine.Request, "update_block_hashes", self.hashing, self.updated)
+        self.watch(engine.Request, "truncate_block_hashes", after=lambda _, request, *a, **k:
+                   self.op("truncate", self.live[request.request_id], len(request.block_hashes), request.num_tokens))
+        self.watch(engine.Request, "get_max_cache_hit_length", after=lambda value, request, bound=None:
+                   self.op("limit", self.live[request.request_id], request.num_tokens, request.prefix_cache_hit_limit,
+                           bound, value))
+        self.decisions(scheduler, kv, coord)
+        self.transitions(pool, q)
+        self.write("initial", blocks=pool.num_gpu_blocks, queue=_edges(q), grain=self.grain, limit=PREFIX_BYTES,
+                   lookahead=pool.num_hash_lookahead_tokens, enabled=kv.enable_caching, watermark=kv.watermark_blocks,
+                   max_length=kv.max_model_len, scheduler_block=coord.scheduler_block_size,
+                   retention=coord.retention_interval, partial=coord.enable_partial_hash_hits,
+                   lookup_groups=[list(ids) for config, size, ids in coord.attention_groups],
+                   groups=[[m.kv_cache_group_id, type(m).__name__, m.block_size, m.cache_hit_alignment_tokens,
+                            m.enable_caching, m.max_admission_blocks_per_request, m.retains_longer_hit,
+                            getattr(m, "num_retained_tokens", None), getattr(m, "same_step_hits", None)]
+                           for m in coord.single_type_managers],
+                   replay=scheduler.prefix_replay_tokens, replay_groups=scheduler.prefix_replay_group_ids,
+                   budget=scheduler.max_num_scheduled_tokens, capacity=scheduler.max_num_active_reqs,
+                   slots=scheduler.max_num_running_reqs, deferred=scheduler.defer_block_free)
+        self.active = True
+
+    def decisions(self, scheduler, kv, coord):
+        def probe(request, max_cache_hit_length=None):
+            sp = request.sampling_params
+            params = sp or request.pooling_params
+            self.op("probe", self.live[request.request_id], request.num_tokens, len(request.block_hashes),
+                    request.prefix_cache_hit_limit, max_cache_hit_length,
+                    bool(params and params.skip_reading_prefix_cache),
+                    bool(sp and (sp.prompt_logprobs is not None or sp.prompt_logprob_token_ids is not None)))
+            if request.num_preemptions or request.num_tokens != request.num_prompt_tokens:
+                self.op("resumed", *self.identity(request))
+
+        def group(cls, block_hashes, max_length, kv_cache_group_ids, block_pool, block_size, manager_config,
+                  alignment_tokens, dcp_world_size=1, num_request_tokens=None):
+            self.op("group", list(kv_cache_group_ids), max_length, block_size, alignment_tokens,
+                    dcp_world_size, num_request_tokens)
+
+        def allocate(request, num_new_tokens, num_new_computed_tokens=0, new_computed_blocks=None,
+                     num_lookahead_tokens=0, num_external_computed_tokens=0, delay_cache_blocks=False,
+                     num_encoder_tokens=0, full_sequence_must_fit=False, reserved_blocks=0,
+                     has_scheduled_reqs=True, skip_zeroing_group_ids=()):
+            self.op("allocate", self.live[request.request_id], request.status.name, request.num_computed_tokens,
+                    request.num_in_flight_tokens, num_new_tokens, num_new_computed_tokens, num_external_computed_tokens,
+                    num_lookahead_tokens, num_encoder_tokens, delay_cache_blocks, full_sequence_must_fit,
+                    reserved_blocks, has_scheduled_reqs, self.pool.free_block_queue.num_free_blocks,
+                    _groups(new_computed_blocks.blocks) if new_computed_blocks is not None else None)
+
+        def need(result, request_id, num_tokens, new_computed_blocks, num_encoder_tokens, total_computed_tokens,
+                 num_local_computed_tokens, num_tokens_main_model, apply_admission_cap=False, **kwargs):
+            self.op("need", self.live[request_id], apply_admission_cap, num_tokens, total_computed_tokens,
+                    num_tokens_main_model, result, self.pool.free_block_queue.num_free_blocks)
+
+        self.watch(scheduler, "schedule", lambda *a, **k: self.op("schedule", scheduler.current_step))
+        self.watch(scheduler, "_get_local_prefix_cache_hit", probe,
+                   lambda hit, *a, **k: self.op("hit", *hit[1:]))
+        self.watch(scheduler, "_mark_prefix_replay", after=lambda width, request, num_hit_tokens, window_loaded:
+                   self.op("replay", self.live[request.request_id], num_hit_tokens, window_loaded, width,
+                           request.replay_start))
+        self.watch(scheduler, "_preempt_request", lambda request, timestamp, drop_stale_output=False:
+                   self.op("preempt", self.live[request.request_id], request.num_computed_tokens, drop_stale_output))
+        self.watch(scheduler, "_free_request_blocks", lambda request:
+                   self.op("release", self.live[request.request_id], request.status.name, request.num_computed_tokens,
+                           request.num_in_flight_tokens, request.last_sched_seq, scheduler.processed_step_seq))
+        self.watch(scheduler, "finish_requests", lambda request_ids, finished_status:
+                   self.op("finish", finished_status.name, request_ids is None))
+        self.watch(kv, "get_computed_blocks", lambda request, max_cache_hit_length=None:
+                   self.op("lookup", self.live[request.request_id], max_cache_hit_length),
+                   lambda hit, *a, **k: self.op("local", hit[1], hit[2], _groups(hit[0].blocks)))
+        for name in ("get_num_cached_tokens", "get_num_cached_tokens_per_group", "extend_cached_prefix"):
+            self.watch(kv, name, lambda request, num_tokens=None, method=name:
+                       self.op("estimate", method, self.live[request.request_id], num_tokens),
+                       lambda result, *a, **k: self.op("estimated", result))
+        self.watch(coord, "find_longest_cache_hit", lambda block_hashes, max_cache_hit_length, num_request_tokens=None:
+                   self.op("bound", max_cache_hit_length, num_request_tokens),
+                   lambda result, *a, **k: self.op("combined", result[1], result[2], _groups(result[0])))
+        owners = {next(c for c in config.manager_cls.__mro__ if "find_longest_cache_hit" in vars(c))
+                  for config, size, ids in coord.attention_groups}
+        for cls in owners:
+            self.watch(cls, "find_longest_cache_hit", group, lambda result, *a, **k:
+                       self.op("matched", result[1], _groups(result[0])))
+        self.watch(kv, "allocate_slots", allocate, lambda result, *a, **k:
+                   self.op("allocated", None if result is None else _groups(result.blocks),
+                           self.pool.free_block_queue.num_free_blocks))
+        self.watch(coord, "get_num_blocks_to_allocate", after=need)
+        self.watch(coord, "has_unmaterialized_hit", after=lambda result, *a, **k: self.op("pending", result))
+        self.watch(kv, "defers_hit", after=lambda result, *a, **k: self.op("defer", result))
+        self.watch(kv, "cache_blocks", lambda request, num_computed_tokens:
+                   self.op("commit", self.live[request.request_id], num_computed_tokens, request.num_computed_tokens,
+                           request.num_in_flight_tokens))
+        self.watch(coord, "cache_blocks", lambda request, num_computed_tokens:
+                   self.op("publish", self.live[request.request_id], num_computed_tokens, request.num_tokens))
+        self.watch(coord, "get_num_cacheable_tokens", after=lambda result, num_computed_tokens:
+                   self.op("eligible", num_computed_tokens, result))
+        self.watch(coord, "evict_uncomputed_blocks", lambda request_id, num_computed_tokens:
+                   self.op("rollback", self.live[request_id], num_computed_tokens))
+        for m in coord.single_type_managers:
+            self.watch(m, "_apply_cow", lambda request_id, block_idx, source_block, cow_block, g=m.kv_cache_group_id:
+                       self.op("copy", self.live[request_id], g, block_idx, source_block.block_id, cow_block.block_id))
+            self.watch(m, "pop_blocks_for_free", after=lambda blocks, request_id, g=m.kv_cache_group_id:
+                       self.op("detach", self.live[request_id], g, _ids(blocks)))
+
+    def transitions(self, pool, q):
+        index = pool.cached_block_hash_to_block
+
+        def found(block, key):
+            self.op("find", *self.key(key), block.block_id if block is not None else None,
+                    block.ref_cnt if block is not None else None,
+                    block.block_id in pool._unmaterialized_block_ids if block is not None else None)
+
+        def full(request, blocks, num_cached_blocks, num_full_blocks, block_size, kv_cache_group_id,
+                 block_mask=None, materialized=False):
+            if num_cached_blocks < num_full_blocks:
+                self.op("full", self.live[request.request_id], kv_cache_group_id, block_size, num_cached_blocks,
+                        num_full_blocks, _ids(blocks[num_cached_blocks:num_full_blocks]),
+                        list(block_mask) if block_mask is not None else None, materialized)
+
+        def partial(request, block, num_tokens, kv_cache_group_id, block_size):
+            self.op("partial", self.live[request.request_id], kv_cache_group_id, block_size, num_tokens, block.block_id)
+
+        def queue_change(method, blocks):
+            if blocks:
+                self.op(method, _ids(blocks), _edges(q))
+
+        # Capture the actual stores, including a CoW pin outside BlockPool and lazy reversed frees.
+        cls = type(pool.null_block)
+        store = cls.__setattr__
+
+        def assign(block, name, value):
+            if name == "ref_cnt" and self.active and not self.dropped and self.pid == os.getpid():
+                try:
+                    if getattr(block, "pool", None) is pool._weak_self:
+                        self.op("ref", block.block_id, block.ref_cnt, value)
+                except Exception as exc:
+                    self.lost(type(exc).__name__)
+            store(block, name, value)
+
+        self.patch(cls, "__setattr__", assign)
+        self.watch(index, "get_one_block", after=found)
+        self.watch(index, "insert", after=lambda _, key, block:
+                   self.op("insert", *self.key(key), block.block_id, index._cache[key]))
+        self.watch(index, "pop", after=lambda result, key, block_id:
+                   self.op("pop", *self.key(key), block_id, result is not None, index._cache.get(key)))
+        self.watch(pool, "get_cached_block", lambda block_hash, kv_cache_group_ids:
+                   self.op("ask", self.tag(b"key", block_hash), list(kv_cache_group_ids)))
+        self.watch(pool, "new_step_starts", after=lambda _: self.op("materialize"))
+        self.watch(pool, "cache_full_blocks", full)
+        self.watch(pool, "cache_partial_block", partial, lambda result, request, block, *a, **k:
+                   self.op("partial_end", self.key(result) if result is not None else None,
+                           block.block_id in pool._unmaterialized_block_ids))
+        self.watch(pool, "_insert_block_hash", lambda block_hash_with_group_id, block, num_tokens:
+                   self.op("register", *self.key(block_hash_with_group_id), block.block_id, num_tokens))
+        self.watch(pool, "_remove_cached_block_hashes", lambda block: self.op("clear", block.block_id),
+                   lambda removed, block: self.op("cleared", block.block_id, len(removed)))
+        self.watch(pool, "move_block_hashes", lambda src_block, dst_block:
+                   self.op("move", src_block.block_id, dst_block.block_id))
+        self.watch(pool, "_maybe_evict_cached_block", after=lambda evicted, block:
+                   self.op("evict", block.block_id, evicted))
+        self.watch(pool, "evict_blocks", lambda block_ids: self.op("explicit", len(block_ids)))
+        self.watch(pool, "reset_prefix_cache", after=lambda result: self.op("reset", result, _edges(q)))
+        self.watch(pool, "get_new_blocks", lambda num_blocks: self.op("take", num_blocks),
+                   lambda blocks, num_blocks: self.op("assigned", _ids(blocks)))
+        self.watch(pool, "touch", lambda blocks: self.op("touch", _ids(blocks)))
+        for name in ("free_blocks", "unpin_blocks", "deprioritize_blocks"):
+            self.watch(pool, name, lambda *a, method=name, **k: self.op(method),
+                       lambda _, *a, **k: self.op("released", _edges(q)))
+        self.watch(q, "popleft", after=lambda block: queue_change("left", [block]))
+        self.watch(q, "popleft_n", after=lambda blocks, n: queue_change("left", blocks))
+        for name in ("remove", "append"):
+            self.watch(q, name, after=lambda _, block, method=name: queue_change(method, [block]))
+        for name in ("prepend_n", "append_n", "insert_before_cached"):
+            self.watch(q, name, after=lambda _, blocks, method=name: queue_change(method, blocks))
+
+    def finish(self, reason, events):
+        if not self.active or reason != "drained" or self.receipts != self.preparations:
+            self.lost("incomplete prefix")
+        self.active = False
+        for target, name, original, replacement in reversed(self.patches):
+            if vars(target).get(name) is replacement:
+                if original is None:
+                    delattr(target, name)
+                else:
+                    setattr(target, name, original)
+        self.patches.clear()
+        self.secret = None
+        self.flush()
+        if hasattr(self, "pool"):
+            pool = self.pool
+            index = pool.cached_block_hash_to_block
+            self.write("final", queue=_edges(pool.free_block_queue), keys=len(index), duplicates=len(index._dup_ids),
+                       pending=len(pool._unmaterialized_block_ids), refs=sum(b.ref_cnt for b in pool.blocks))
+        self.write("close", reason=reason, operations=self.total, receives=self.receipts, inputs=self.preparations,
+                   primary_seq=events.seq, primary_dropped=events.dropped)
+        self.writer.join(timeout=2)
+        if self.writer.is_alive() or self.dropped:
+            events.recorder.lost("prefix")
 
 
 def _scheduler(mod, watch):
@@ -715,7 +1132,7 @@ def _tail(mod, watch):
     _range(watch, mod.DecoderReplayLayers, "_run", "tail", tail)
 
 
-def install(hook):
+def install(hook, *, prefix=False):
     """Extend the owner's import finder only on the explicitly enabled path."""
     gpu = "vllm.v1.worker.gpu."
     model = "vllm.models.deepseek_v41."
@@ -746,6 +1163,8 @@ def install(hook):
         model + "amd.mhc": _mhc,
         model + "decoder_replay_layers": _tail,
     }
+    if prefix:
+        patches["vllm.v1.engine.core"] = _prefix_core
     for name, patch in patches.items():
         def apply(mod, previous=hook.PATCHES.get(name), extra=patch):
             if previous:
