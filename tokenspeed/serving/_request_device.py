@@ -1684,3 +1684,84 @@ def vllm_permissions(owner, events, database, data, source, *, limits, max_wait,
             total.update(counts)
             modes.append(local | dummy)
     return modes, dict(history=history, ranks=ranks, total=total)
+
+
+def _cache_rank(control, rows):
+    """Join one closed reader output to nonempty dispatches, preserving all local plan positions."""
+    registered, submitted, claims, plans, counts = {}, {}, {}, [], Counter()
+    active = set()
+    checked = 0
+
+    def dispatches():
+        for e in control:
+            if e["event"] == "admit":
+                require(e["id"] not in registered, "duplicate registration")
+                registered[e["id"]] = e["prompt"]
+            elif e["event"] == "dispatch" and not e["idle"]:
+                yield e
+
+    stream = dispatches()
+    end = None
+    for line in rows:
+        require(end is None and line.endswith(b"\n"), "cache output termination")
+        kind, *fields = line.split()
+        if kind == b"c":
+            counts[fields[0].decode()] = int(fields[1])
+        elif kind == b"s":
+            k, length = map(int, fields)
+            require(k not in submitted, "repeated cache submission")
+            submitted[k] = length
+        elif kind == b"a":
+            k, equal, estimate, hit, prior, ready, ever, full, one, two, pinned = map(int, fields)
+            require(k in submitted and k not in claims and hit == min(one, two), "invalid cache admission")
+            claims[k] = dict(equal=equal, estimate=estimate, hit=hit, prior=prior, ready=ready, ever=ever,
+                             full=full, one=one, two=two, pinned=pinned, length=submitted[k])
+        elif kind == b"p":
+            allowed, pending, slots = map(int, fields)
+            plans.append([allowed, pending, slots, 0, 0])
+        elif kind == b"b":
+            n, chunks = map(int, fields)
+            e = next(stream)
+            require(plans and not plans[-1][3] and n == len(e["rows"]) and chunks == len(e["prompt"])
+                    and (not chunks or plans[-1][0]), "batch order, count or permission")
+            plans[-1][3:] = [e["index"], chunks]
+            for j, row in enumerate(e["rows"]):
+                raw = next(rows)
+                require(raw.endswith(b"\n") and raw.startswith(b"r ") and row, "missing batch member")
+                k, inputs, restart, replay = map(int, raw.split()[1:])
+                expected = (e["prefix"][j], e["replay"][j]) if j < chunks else (-1, 0)
+                require((k, inputs, restart, replay) == (row[0], e["input"][j], *expected),
+                        "cache row differs from dispatch")
+                if k not in active:
+                    require(j < chunks and claims[k]["hit"] == restart + replay and registered[k] == submitted[k],
+                            "first use differs from claim")
+                    claims[k].update(first=e["index"], pos=j)
+                    active.add(k)
+                checked += 1
+        elif kind == b"z":
+            end, = map(int, fields)
+        else:
+            raise ValueError("unexpected journal output")
+    require(end and counts["close"] == 1 and next(stream, None) is None and checked == counts["row"]
+            and registered == submitted and active == claims.keys() == submitted.keys()
+            and counts["plan"] == len(plans), "incomplete cache join")
+    return dict(sequence=end, counts=counts, plans=plans, claims=claims)
+
+
+def tokenspeed_cache(owner, events, directory, *, limits):
+    """Read private v1 cache reductions for one launch. Require a one-to-one peer plan alignment."""
+    ranks = []
+    for dp in range(limits.ranks):
+        control, = events.glob(f"control-{dp}-*.jsonl")
+        pid = int(control.stem.split("-")[-1])
+        with (directory / f"{pid}.rows").open("rb") as f:
+            ranks.append(_cache_rank(owner._ts_events(control, dp, pid, True), f))
+    index = 0
+    for peers in zip(*(r["plans"] for r in ranks), strict=True):
+        launches = {row[3] for row in peers if row[3]}
+        require(len(launches) <= 1, "peer plan alignment")
+        if launches:
+            i, = launches
+            require(i == index+1, "active plan index")
+            index = i
+    return ranks
