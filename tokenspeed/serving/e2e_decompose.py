@@ -2022,13 +2022,17 @@ def rank_observations(engine, database, links, credits, path):
                 counts.update({key: w[key] for key in ("scheduled", "chunks", "rows", "advancing", "handed", "cancelled")})
         if admissions or returns:
             raise ValueError("missing profile requests")
+        # Later probes can reuse the same ranks after the profiling client closes.
+        last_profile, = db.execute("select max(i) from groups where dispatch_wall_ns < ?",
+                                   (summary["profile_ns"][-1],)).fetchone()
         # Process only actual launches. Neither absent worker results nor marker timestamps are synthesized.
         for d, rank in enumerate(ranks):
             req = rank["requests"]
             first = min(r["first"] for r in req.values())
             cancel = min(r["receipt"] for r in req.values() if r["cancel"])
             for i, live, tokens, chunks, host, rows in db.execute(
-                    "select i,live,tokens,chunks,host,rows from launch where dp=? and i>=? order by dispatch", (d, first)):
+                    "select i,live,tokens,chunks,host,rows from launch where dp=? and i between ? and ? order by dispatch",
+                    (d, first, last_profile)):
                 h = orjson.loads(host)
                 gate = h["agreement"][0] if ts else h.get("schedule")
                 done = h.get("commit") if ts else h.get("update", [None, None])[1]
