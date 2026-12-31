@@ -14990,6 +14990,10 @@ def _link_delivery(req, work, times, attempt, client, clocks, windows):
     if times.get("abort") and "cancel_receive" in c:
         delays["cancel_to_abort"] = times["abort"] - offset - c["cancel_receive"]
     delays["finish_to_receive"] = c["receive"] + offset - times["finish"]
+    if "cancel_receive" in c:
+        delays["cancel_to_finish"] = times["finish"] - offset - c["cancel_receive"]
+        work["receive_before_finish"] = int(delays["finish_to_receive"] < 0)
+        work["finish_before_cancel"] = int(delays["cancel_to_finish"] < 0)
     usage = clocks["usage"]
     work.update(attempts=1, received=1, exported=int(bool(client)), cancelled=attempt["cancelled"],
                 partial=attempt["partial"], content=attempt["content_count"], empty=int(c["first"] is None),
@@ -15067,6 +15071,7 @@ def link_requests(point, engine, ranks, width, windows, credits, requests, outpu
         """)
         _observer_clients(db, point, credits, windows[1][2], summary)
         summary["prefixes"] = db.execute("select * from credit.worker_prefixes").fetchall()
+        summary["frontier"] = rt.credit_frontier(db)
         summary["reused_numbers"] = db.execute("""select count(*) from credit.attempts a join credit.attempts b
               on a.phase_index=0 and b.phase_index=1 and a.credit=b.credit and a.issued_ns<>b.issued_ns""").fetchone()[0]
         if summary["counts"]["attempts_without_request"] or summary["unmatched_exports"]:
@@ -15120,6 +15125,8 @@ def link_requests(point, engine, ranks, width, windows, credits, requests, outpu
                     for timer in clocks["timers"]:
                         if timer["late_ns"] is not None:
                             samples[bucket + "/timer_late"].append(timer["late_ns"])
+                            if timer["late_ns"] > 0:
+                                samples[bucket + "/timer_positive"].append(timer["late_ns"])
                         else:
                             work["no_when"] = work.get("no_when", 0) + 1
                     if client and client["itl_ms"]:

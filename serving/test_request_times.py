@@ -1041,6 +1041,9 @@ def test_native_clocks_preserve_partial_and_reused_credit(tmp_path):
     with closing(sqlite3.connect(":memory:")) as db:
         db.execute("attach database ? as credit", (str(args[2]),))
         db.row_factory = sqlite3.Row
+        profile = request_times.credit_frontier(db)[1]
+        assert profile["original_arms"] == profile["fire"] == profile["shift_all"] == 1
+        assert profile["deferred_without_close"] == 0
         rows = [request_times.credit_clocks(db, row) for row in db.execute(
             "select * from credit.attempts where request in ('warm','one','partial') order by phase_index,credit")]
         assert [(r["raw_phase_index"], r["credit"]) for r in rows] == [(None, 0), (0, 0), (0, 3)]
