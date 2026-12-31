@@ -2156,7 +2156,8 @@ class RankCalendar:
             if t < row["ready"]:
                 raise ValueError("served before admission")
             lone = active+selected == 0 and not self.partial and (not self.waiting or self.waiting[0][0] > t)
-            take = min(row["left"], space, space if lone else self.chunk)
+            capped = not lone and space > self.chunk
+            take = min(row["left"], self.chunk if capped else space)
             if self.window:
                 if 0 < row["left"]-take < self.window:
                     take = row["left"]-self.window
@@ -2173,6 +2174,10 @@ class RankCalendar:
             space -= take
             if row["left"]:
                 pending.append(row)
+                # The fused serial policy stops on an uncapped partial,
+                # even when protecting the final window left space.
+                if self.engine == "T" and not capped:
+                    break
                 continue
             n = row["n"]
             end = i+n+row["tail"]
@@ -2186,7 +2191,10 @@ class RankCalendar:
             complete.append(row)
         for item in deferred:
             heapq.heappush(self.waiting, item)
-        self.partial = collections.deque(pending + list(self.partial))
+        pending.extend(self.partial)
+        if self.engine == "T":
+            pending.sort(key=lambda r: (r["ready"], r["k"]))
+        self.partial = collections.deque(pending)
         self.used[i] = (self.budget-active*self.width-space, selected)
         return complete
 

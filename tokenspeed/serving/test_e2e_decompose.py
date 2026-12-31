@@ -1734,16 +1734,44 @@ def test_rank_calendar():
 
 def test_rank_final_window_and_small_residual():
     model = load("e2e_decompose.py").RankCalendar
-    cal = model([(i, i, i+2, 0, 8192, 1) for i in (1, 2, 3)], "T", budget=8192)
-    a, b, c = [dict(k=k, scheduled=x, ready=0, n=0, tail=1, replay=y)
-               for k, x, y in [(1, 8232, 0), (2, 300, 128), (3, 600, 0)]]
-    for row in (a, b, c):
-        cal.add(row)
-    cal.open(1, 1)
-    assert a["placed"] == [(1, 8104)] and c["placed"] == [(1, 88)]
-    assert not b["placed"]
-    cal.open(2, 2)
-    assert a["placed"][-1] == (2, 128) and b["placed"] == [(2, 300)]
+    rounds = [(i, i, i+2, 0, 8192, 1) for i in (1, 2, 3)]
+    # 8232 leaves a final window of 128. Only a strictly capped allocation
+    # lets a later cold request use the remainder (as at rank 0, index 2642).
+    for budget, cold in [(8191, []), (8192, []), (8193, [(1, 89)])]:
+        cal = model(rounds, "T", budget=budget)
+        a, b, c = [dict(k=k, scheduled=x, ready=0, n=0, tail=1, replay=y)
+                   for k, x, y in [(1, 8232, 0), (2, 300, 128), (3, 600, 0)]]
+        for row in (a, b, c):
+            cal.add(row)
+        cal.open(1, 1)
+        assert a["placed"] == [(1, 8104)] and c["placed"] == cold
+        assert not b["placed"]
+        cal.open(2, 2)
+        assert a["placed"][-1] == (2, 128) and b["placed"] == [(2, 300)]
+
+    # Rank 0, 10654: a partial holds the last three positions. At 11776
+    # a completed prompt leaves 26 and the first waiting hit cannot start.
+    for budget, demand, expected in [(2690, 2815, []), (2690, 2664, [(1, 26)])]:
+        cal = model(rounds, "T", budget=budget)
+        for k, size, cost in [(1, demand, 128), (2, 2544, 128), (3, 2406, 0)]:
+            cal.add(dict(k=k, scheduled=size, ready=0, n=0, tail=0, replay=cost))
+        cal.open(1, 1)
+        assert not cal.requests[1]["placed"]
+        assert cal.requests[2]["placed"] == expected
+
+
+def test_rank_calendar_residents_return_in_submission_order():
+    model = load("e2e_decompose.py").RankCalendar
+    cal = model([(i, i, i+2, 0, 1, 1) for i in (1, 2, 3)], "T", budget=15000)
+    # As on rank 7, 4941 starts before 4940. It retains resident priority
+    # only until both are resident.
+    for k, size, cost in [(1, 8192, 0), (2, 6724, 0), (4940, 21442, 128), (4941, 50336, 0)]:
+        cal.add(dict(k=k, scheduled=size, ready=k, n=0, tail=0, replay=cost))
+    for t, i in cal.openings:
+        cal.open(t+5000, i)
+    older, newer = cal.requests[-2:]
+    assert older["placed"] == [(2, 6808), (3, 8192)]
+    assert newer["placed"] == [(1, 84), (2, 8192), (3, 6808)]
 
 
 def test_rank_rounds_no_client_exports(tmp_path):
