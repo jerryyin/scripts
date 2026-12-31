@@ -1000,7 +1000,8 @@ def test_membership_observed_compares_work_and_handoffs(tmp_path):
     path = tmp_path / "records"
     g, c = np.array([[0], [1], [1]]), np.array([[1], [0], [0]])
     args = path, [client], 10, np.array([0]), np.arange(3), g, 4*c, c, []
-    path.write_text(json.dumps(req))
+    warm = dict(key=3, dp=0, group="warmup_error", chunks=[[9, 0, 2]], last_index=9)
+    path.write_text(json.dumps(warm) + "\n" + json.dumps(req))
     info, opens, count, rows, _, _ = batch_log._observed_vllm(*args)
     assert [opens[0], count[0], rows[0]] == [1, 1, 2]
     assert info["groups"]["success"]["trailing_raw"] == 3

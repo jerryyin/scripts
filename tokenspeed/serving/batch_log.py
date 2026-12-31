@@ -14448,7 +14448,7 @@ def _observed_vllm(path, success, first_index, rank, t, g, p, c, dropped):
             if not seq:
                 raise ValueError(f"unscheduled observer request {dp}/{key}")
             if seq[0][0] < first_index:
-                if req["last_index"] >= first_index or req["group"] not in ("unmatched", "warmup"):
+                if req["last_index"] >= first_index or req["group"] not in ("unmatched", "warmup", "warmup_error"):
                     raise ValueError("observer request crosses profile start")
                 continue
             if req["last_index"] >= first_index + len(t):
