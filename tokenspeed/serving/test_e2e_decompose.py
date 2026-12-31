@@ -1709,7 +1709,7 @@ def test_rank_calendar():
     import pytest
     model = load("e2e_decompose.py").RankCalendar
     rounds = [(i, i*10, i*10+8, 0, 1, 1) for i in range(1, 7)]
-    cal = model(rounds, "T", slots=2, budget=15, chunk=8)
+    cal = model(rounds, "T", slots=2, budget=15, chunk=8, window=0)
     a, b, c = [dict(k=k, scheduled=x, ready=t, n=n, tail=1)
                for k, x, t, n in [(1, 8, 10, 2), (2, 13, 10, 1), (3, 2, 11, 0)]]
     for row in (c, b, a):
@@ -1730,3 +1730,17 @@ def test_rank_calendar():
     sparse.add(missing)
     sparse.open(10, 1)
     assert "pair" not in missing and sparse.audit()["unsupported"] == 1
+
+
+def test_rank_final_window_and_small_residual():
+    model = load("e2e_decompose.py").RankCalendar
+    cal = model([(i, i, i+2, 0, 8192, 1) for i in (1, 2, 3)], "T", budget=8192)
+    a, b, c = [dict(k=k, scheduled=x, ready=0, n=0, tail=1, replay=y)
+               for k, x, y in [(1, 8232, 0), (2, 300, 128), (3, 600, 0)]]
+    for row in (a, b, c):
+        cal.add(row)
+    cal.open(1, 1)
+    assert a["placed"] == [(1, 8104)] and c["placed"] == [(1, 88)]
+    assert not b["placed"]
+    cal.open(2, 2)
+    assert a["placed"][-1] == (2, 128) and b["placed"] == [(2, 300)]

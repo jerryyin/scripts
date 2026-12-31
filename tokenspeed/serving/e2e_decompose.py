@@ -2076,10 +2076,11 @@ def rank_observations(engine, database, links, credits, path):
 class RankCalendar:
     """One local stream of observed prompt opportunities with simulated admission, chunking and decode occupancy."""
 
-    def __init__(self, rounds, engine, *, slots=160, budget=32768, width=6, chunk=8192):
+    def __init__(self, rounds, engine, *, slots=160, budget=32768, width=6, chunk=8192, window=128):
         if engine not in ("T", "V") or width != 6 or min(slots, budget, chunk) < 1:
             raise ValueError("requires T or V, five proposals and positive limits")
         self.engine, self.slots, self.budget, self.width, self.chunk = engine, slots, budget, width, chunk
+        self.window = window if engine == "T" else 0
         self.rounds = rounds
         self.done = {i: done for i, _, done, *_ in rounds}
         if not rounds or any(a[0] >= b[0] or (a[1] and b[1] and a[1] > b[1]) for a, b in zip(rounds, rounds[1:])):
@@ -2107,6 +2108,7 @@ class RankCalendar:
         active = len(self.ends)
         space = self.budget - active*self.width
         selected, pending, complete = 0, [], []
+        deferred = []
         while space > 0 and active+selected < self.slots:
             if self.partial:
                 row = self.partial.popleft()
@@ -2118,6 +2120,16 @@ class RankCalendar:
                 raise ValueError("served before admission")
             lone = active+selected == 0 and not self.partial and (not self.waiting or self.waiting[0][0] > t)
             take = min(row["left"], space, space if lone else self.chunk)
+            if self.window:
+                if 0 < row["left"]-take < self.window:
+                    take = row["left"]-self.window
+                replay = row["replay"] if not row["placed"] else 0
+                if take <= replay:
+                    if row["placed"]:
+                        pending.append(row)
+                    else:
+                        deferred.append((row["ready"], row["k"], row))
+                    continue
             row["placed"].append((i, take))
             row["left"] -= take
             selected += 1
@@ -2135,6 +2147,8 @@ class RankCalendar:
             if i in self.done and i+n in self.done and self.done[i] is not None and self.done[i+n] is not None:
                 row.update(pair=(self.done[i], self.done[i+n]))
             complete.append(row)
+        for item in deferred:
+            heapq.heappush(self.waiting, item)
         self.partial = collections.deque(pending + list(self.partial))
         self.used[i] = (self.budget-active*self.width-space, selected)
         return complete
@@ -2177,11 +2191,11 @@ class RankCalendar:
         return counts
 
 
-def rank_check(data):
+def rank_check(data, *, window=128):
     """Test selection given actual rank admission, hit, number of advances and trailing rows, without client scheduling."""
     out = []
     for rank in data["ranks"]:
-        clock = RankCalendar(rank["rounds"], data["engine"])
+        clock = RankCalendar(rank["rounds"], data["engine"], window=window)
         for r in rank["requests"]:
             clock.add(r)
         for t, i in clock.openings:
