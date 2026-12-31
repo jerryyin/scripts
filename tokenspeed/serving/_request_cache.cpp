@@ -119,6 +119,18 @@ int main(int argc, char** argv) {
     U rows = 0, pos = 0, prompts = 0;
     std::array<U,3> victim{};
     bool chosen = false;
+    // Request tables own strong references. Subtract the index's single
+    // owner, retaining all other owners as an upper bound on live parents.
+    std::vector<int> owners;
+    U active = 0;
+    auto change = [&](int parent, int delta) {
+        check(parent>0 && size_t(parent)<owners.size(), "parent location");
+        int& n = owners[parent];
+        if (!n) ++active;
+        n += delta;
+        check(n>=0, "parent reference underflow");
+        if (!n) --active;
+    };
     std::string line;
     while (std::getline(std::cin, line)) {
         ++seq;
@@ -142,6 +154,8 @@ int main(int argc, char** argv) {
             check(!id && e=="empty" && a[0]==1 && a[1]==std::stoull(argv[1]) && a[4]==256 &&
                   !a[5] && a[6]==160 && a[7]==160 && a[8]==32768 && !a[9] && a[10]==6 &&
                   a[11]==4 && a[12]==8192 && !a[13] && !a[14], "unsupported opening");
+            owners.resize(a[3]+1);
+            counts["parents"] = a[3];
         } else if (seq <= 5) {
             static const U kinds[]={1,0,0,1}, sizes[]={64,128,64,2}, windows[]={128,0,0,2};
             U g = seq-2;
@@ -153,10 +167,12 @@ int main(int argc, char** argv) {
         } else if (e=="alloc") {
             check(a[0]>generation && a[1]<4, "allocation order");
             generation = a[0];
+            change(a[2],1);
             blocks.emplace(generation, Block{int(a[1]),int(a[2]),int(a[3])});
         } else if (e=="refs") {
             auto& b = block(a[0]);
             check(a[1]==U(b.refs+1) || a[1]==U(b.refs-1), "reference transition");
+            change(b.parent,int(a[1])-b.refs);
             b.refs = a[1];
             if (b.page) {
                 check(b.refs>0, "freed indexed block");
@@ -175,6 +191,7 @@ int main(int argc, char** argv) {
             check(!b.page && U(b.group)==a[1] && (b.group==1 || b.group==2) &&
                   a[2] < (b.group==1 ? 2 : 4), "publication geometry");
             auto& p = pages[{a[6],a[7]}];
+            change(b.parent,-1);
             b.page = &p;
             b.bit = 1u << (a[2] + (b.group==1 ? 0 : 2));
             check(!(p.live & b.bit), "duplicate live key");
@@ -187,6 +204,8 @@ int main(int argc, char** argv) {
             check(old.page && !to.page && old.group==to.group, "move");
             to.page = old.page;
             to.bit = old.bit;
+            change(old.parent,1);
+            change(to.parent,-1);
             old.page = nullptr;
             if (to.refs>1) to.page->pins |= to.bit;
             else to.page->pins &= ~to.bit;
@@ -208,6 +227,7 @@ int main(int argc, char** argv) {
             pending = 0;
             b.page->live &= ~b.bit;
             b.page->pins &= ~b.bit;
+            change(b.parent,1);
             b.page = nullptr;
         } else if (e=="reuse" || e=="touch" || e=="dedup") {
             check(block(a[e=="dedup"]).page, "unpublished reference");
@@ -272,6 +292,9 @@ int main(int argc, char** argv) {
             }
         } else if (e=="plan") {
             check(!id && pos==rows && a[0]<=1, "plan");
+            check(active + a[4] < owners.size(), "more live parents than occupied");
+            counts["max_active_bound"] = std::max(counts["max_active_bound"],active);
+            if (active*10 > (owners.size()-1)*9) ++counts["possible_pressure"];
             ++plans;
             batch = false;
             std::cout << "p " << a[0] << ' ' << demand << ' ' << a[3] << '\n';
