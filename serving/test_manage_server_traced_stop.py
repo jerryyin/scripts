@@ -2,7 +2,7 @@
 rocprofv3 kernel trace) before the group stop, so the launcher's own kill of slow ranks (TokenSpeed SIGKILLs the
 schedulers still running 30 s after a group SIGINT, r6-trace's DP 7) takes no trace. No GPU, no rocprofv3: a stand-in
 launcher (its own process group, SIGTERM to its ranks on SIGINT and SIGKILL GRACE s later, as TokenSpeed's) and
-stand-in ranks named tokenspeed::scheduler_* that write <pid>_kernel_trace.csv when they finalize."""
+stand-in ranks named tokenspeed::scheduler_* that write CSV or SQLite when they finalize."""
 
 from __future__ import annotations
 
@@ -10,13 +10,16 @@ import argparse
 import importlib.util
 import os
 import signal
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import textwrap
 import time
 import unittest
+from contextlib import closing
 from pathlib import Path
+from unittest.mock import patch
 
 PORT = Path(__file__).resolve().parent / "manage_server.py"
 AMD = os.environ.get("AMD_TRACKING_ROOT")
@@ -34,9 +37,20 @@ RANK = textwrap.dedent(
         stop.append(time.monotonic())
         if kind == "quick":
             finalize()
+        if kind == "paired":
+            import sqlite3
+            db = sqlite3.connect(os.path.join(out, f"{os.getpid()}_results.db"))
+            db.execute("create table rocpd_info_process(id,pid)")
+            db.execute("insert into rocpd_info_process values(1,?)", (os.getpid(),))
+            time.sleep(SLOW_S)
+            db.commit()
+            db.close()
+            sys.exit(0)
     def on_term(signum, frame):
         if kind == "term":
             finalize()
+        if kind == "paired":
+            os._exit(1)
     signal.signal(signal.SIGINT, signal.SIG_IGN if kind in ("term", "hung") else on_int)
     signal.signal(signal.SIGTERM, signal.SIG_IGN if kind in ("slow", "hung") else on_term)
     while True:
@@ -119,6 +133,158 @@ class TracedStopTest(unittest.TestCase):
                 "straggler_interval": 1.0, "rank_pattern": r"^tokenspeed::scheduler"}
         return {**base, **overrides}
 
+    def simulate(self, settings, exits, write):
+        """Run the real stop loop with virtual seconds, rank lifetimes and signal delivery."""
+        ranks = [dict(pid=p, cmdline="fixture") for p in exits]
+        now = 0
+
+        def advance(_):
+            nonlocal now
+            now += 1
+            write(now)
+
+        with (patch.object(self.m, "group_processes", return_value=ranks),
+              patch.object(self.m, "_process_gone", side_effect=lambda pid: now >= exits[pid]),
+              patch.object(self.m.os, "kill") as kill, patch.object(self.m, "time") as clock):
+            clock.monotonic.side_effect = lambda: now
+            clock.sleep.side_effect = advance
+            record = self.m.traced_stop_ranks(1, settings)
+            self.assertCountEqual([c.args for c in kill.call_args_list],
+                                  [(r["pid"], getattr(signal, "SIG" + s["signal"]))
+                                   for r in ranks for s in r["signals"]])
+            return record
+
+    def paired(self, out):
+        return self.m.traced_stop_settings(argparse.Namespace(command="run", server_env=[
+            "TS_BIN=/toolkit/profiling/prof.sh", "PROF_TRACE_PAIRED=1", f"PROF_TRACE_OUT={out}"]))
+
+    def test_paired_rank_commits_after_both_signal_deadlines(self):
+        with tempfile.TemporaryDirectory() as name:
+            out = Path(name)
+            leader, state, (pid,) = self.start(out, ["paired"], slow_s=2.0)
+            settings = self.settings(out, paired=True, straggler_seconds=0.5, straggler_interval=0.5)
+            record = self.m.terminate_process_group(state, 10.0, settings)
+            leader.wait(timeout=10)
+            self.assertFalse(self.m.process_group_exists(leader.pid))
+            rank, = record["ranks"]
+            self.assertEqual([s["signal"] for s in rank["signals"]], ["INT"])
+            self.assertTrue(record["all_exited"])
+            self.assertIsNone(record["all_written"])
+            self.assertEqual(rank["trace_file"], str(out / f"{pid}_results.db"))
+            with closing(sqlite3.connect(rank["trace_file"])) as db:
+                self.assertEqual(db.execute("select pid from rocpd_info_process").fetchall(), [(pid,)])
+
+    def test_paired_writer_outlives_both_straggler_checks(self):
+        with tempfile.TemporaryDirectory() as name:
+            out = Path(name)
+            db = out / "100.db"
+
+            def write(second):
+                if second == 1:
+                    db.write_bytes(b"SQLite format 3\0")
+                if second == 80:
+                    db.write_bytes(b"partial")
+
+            record = self.simulate(self.paired(out), {100: 81}, write)
+            rank, = record["ranks"]
+            self.assertEqual(rank["signals"], [{"signal": "INT", "after_seconds": 0.0}])
+            self.assertEqual(record["waited_seconds"], 81)
+            self.assertTrue(record["all_exited"])
+            self.assertEqual((rank["trace_file"], rank["trace_bytes"]), (str(db), 7))
+            self.assertEqual(rank["trace_status"], "unverified")
+            self.assertIsNone(rank["trace_written"])
+            self.assertIsNone(record["all_written"])
+
+    def test_paired_progress_is_per_pid_and_bounded(self):
+        with tempfile.TemporaryDirectory() as name:
+            out = Path(name)
+            nested = out / "node"
+            nested.mkdir()
+            (out / "10.db").write_bytes(b"old")
+            (out / "11_kernel_trace.csv").write_text("old CSV")
+            (out / "12.db").touch()
+
+            def write(second):
+                if second == 1:
+                    (out / "100.db").write_bytes(b"another pid")
+                    (out / "111_results.db").touch()
+                    (out / "12.db").write_bytes(b"growing")
+                    (nested / "13_results.db-journal").touch()
+                if second == 65:
+                    (nested / "13_results.db").touch()
+                    (nested / "13_results.db-journal").unlink()
+                    (out / "14.db-wal").touch()
+
+            record = self.simulate(self.paired(out), dict.fromkeys(range(10, 15), 121), write)
+            self.assertEqual(record["waited_seconds"], 120)
+            self.assertFalse(record["all_exited"])
+            self.assertFalse(record["all_written"])
+            stale, missing, growing, empty, wal = record["ranks"]
+            for r in (stale, missing):
+                self.assertEqual([s["after_seconds"] for s in r["signals"]], [0, 60, 70])
+            self.assertEqual(stale["trace_status"], "unchanged")
+            self.assertEqual(missing["trace_status"], "missing")
+            for r in (growing, empty):
+                self.assertEqual([s["signal"] for s in r["signals"]], ["INT"])
+            self.assertEqual(empty["trace_bytes"], 0)
+            self.assertEqual([s["signal"] for s in wal["signals"]], ["INT", "TERM"])
+            self.assertIn(str(out / "14.db-wal"), wal["trace_files"])
+            self.assertTrue(all(r["trace_written"] is False for r in record["ranks"]))
+
+    def test_paired_capture_already_open_at_stop_never_proves_its_pid_or_completion(self):
+        with tempfile.TemporaryDirectory() as name:
+            out = Path(name)
+            (out / "before.json").write_text("[1,2,3,4]")
+            with closing(sqlite3.connect(out / "20_results.db")) as db:
+                db.executescript("create table rocpd_info_process(id,pid); insert into rocpd_info_process values(1,21)")
+                db.execute("update rocpd_info_process set id=2")
+
+                def write(second):
+                    if second == 80:
+                        db.commit()
+
+                record = self.simulate(self.paired(out), {20: 81}, write)
+                rank, = record["ranks"]
+                self.assertEqual([s["signal"] for s in rank["signals"]], ["INT"])
+                self.assertEqual(rank["writer_seen_after_seconds"], 60)
+                self.assertEqual(rank["trace_status"], "unverified")
+                self.assertIsNone(record["all_written"])
+                self.assertEqual(db.execute("select * from rocpd_info_process").fetchall(), [(2, 21)])
+
+    def test_paired_stop_uses_the_server_environment_and_existing_rank_selection(self):
+        env = {"VLLM_ENGINE_WRAP": "/toolkit/profiling/prof.sh trace", "PROF_TRACE_OUT": "/job/ktrace",
+               "PROF_TRACE_PAIRED": "1"}
+        with patch.dict(os.environ, env, clear=True):
+            run = argparse.Namespace(command="run", server_env=[])
+            self.assertIsNone(self.m.traced_stop_settings(run))  # vLLM normally uses the group stop
+            stop = argparse.Namespace(command="stop", trace_dir=Path("/job/ktrace"), trace_rank_pattern="Worker")
+            got = self.m.traced_stop_settings(stop)
+            self.assertEqual((got["paired"], got["rank_pattern"]), (True, "Worker"))
+            run.server_env = ["TS_BIN=/toolkit/profiling/prof.sh"]
+            self.assertTrue(self.m.traced_stop_settings(run)["paired"])
+            run.trace_stop_wait_seconds = 0
+            self.assertIsNone(self.m.traced_stop_settings(run))
+            run.trace_stop_wait_seconds = None
+            run.server_env.append("PROF_TRACE_PAIRED=0")
+            self.assertNotIn("paired", self.m.traced_stop_settings(run))
+
+    def test_csv_stragglers_ignore_databases(self):
+        with tempfile.TemporaryDirectory() as name:
+            out = Path(name)
+
+            def write(second):
+                if second == 1:
+                    (out / "1.db").write_bytes(b"other format")
+                    (out / "2_kernel_trace.csv").write_text("header")
+                if second == 3:
+                    (out / "1_kernel_trace.csv").write_text("header")
+
+            record = self.simulate(self.settings(out), {1: 4, 2: 5, 3: 9}, write)
+            self.assertEqual([[s["signal"] for s in r["signals"]] for r in record["ranks"]],
+                             [["INT", "TERM"], ["INT"], ["INT", "TERM", "INT"]])
+            self.assertEqual([r["trace_written"] for r in record["ranks"]], [True, True, False])
+            self.assertFalse(record["all_written"])
+
     def test_the_traced_stop_keeps_a_slow_ranks_trace_and_finalizes_a_straggler(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             out = Path(name)
@@ -185,6 +351,7 @@ class TracedStopTest(unittest.TestCase):
                  "time.sleep(30)\n")
         first = subprocess.Popen(["tokenspeed::scheduler_tp0_ep0_dp0", "-c", spawn], executable=sys.executable,
                                  start_new_session=True)
+        self.addCleanup(first.wait, timeout=10)
         self.addCleanup(self.kill_group, first.pid)
         deadline = time.monotonic() + 10
         while len(self.m.group_processes(first.pid, ".")) < 3:

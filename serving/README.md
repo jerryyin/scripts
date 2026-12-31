@@ -212,6 +212,12 @@ records per rank its pid, cmdline, seconds to exit, signals and whether its trac
 `test_manage_server_traced_stop.py` (a stand-in launcher with TokenSpeed's 3 s backstop and stand-in ranks that
 write their trace when they finalize).
 
+For [paired RocPD capture](../profiling/README.md), keep `PROF_TRACE_PAIRED=1` in the server environment. For a manual rank stop export it on `stop --trace-dir DIR` with the appropriate `--trace-rank-pattern`. Rank selection and deadlines stay the same. The vLLM `VLLM_ENGINE_WRAP` alone still uses the group stop. No new launch option is needed.
+
+At a straggler check a new or changed `<pid>.db`, `<pid>_results.db` or SQLite sidecar (`-journal`, `-wal`, `-shm`) under DIR protects that rank from this and subsequent straggler signals, even at zero bytes. The wrapper creates DIR fresh. Files dating from its `before.json` count even if already open at stop. Without that sample only changes since the pre-SIGINT snapshot count. A writer first visible after a signal can still lose output. The group stop still follows at the wait limit.
+
+Read `writer_seen_after_seconds` for the first protected check and `trace_files` for the final paths and byte sizes. `trace_status` is `missing`, `unchanged`, `incomplete` (still alive, empty, ambiguous or with sidecars), or `unverified` (one nonempty database after exit). Paired `trace_written` is false for the first three and null for the last. `all_written` is null only if all are unverified and false otherwise. Shutdown never opens the databases. After group exit check the native PID with `analyze_trace.rocpd_tables`, SQLite integrity, queues, clocks and coverage with the paired readers before using the traces. CSV retains its original nonempty-file booleans.
+
 A TokenSpeed job (amd-tracking's serving configurations, e.g. `agentic-dp2tp2-fp8-mixed-gate10-16.json`, with
 amd-tracking's recipes, the default `--recipe-root`) exports `SMG_ZMQ_SOCKET_DIR=${TMPDIR:-/tmp}/smg-zmq-<server port>`
 (TokenSpeed's and the SMG gateway's IPC sockets; their default `/tmp/smg-zmq-<uid>` is shared by every job of the
