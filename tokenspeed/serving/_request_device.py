@@ -1462,6 +1462,15 @@ def _transitions(db, dp, records, window):
     require(not active and not waiting and not selected, "unreleased population")
 
 
+def _abort_rows(dp, e):
+    tag = e["event"]
+    if tag in ("enqueue", "dequeue") and "abort" in e:
+        lo, hi = e["start_ns"], e["anchor"][0]
+        require(ordered(lo, hi), "invalid abort interval")
+        for j, key in enumerate(e["abort"]):
+            yield dp, e["seq"], j, tag, key, lo, hi
+
+
 def vllm_population(owner, events, db, windows):
     """Index primary transitions and observed plan occupancy. Use with a verified request-work read of the same streams."""
     db.executescript("""
@@ -1471,6 +1480,7 @@ def vllm_population(owner, events, db, windows):
         create table plan(dp,b,seq,window,hold,capacity,slots,budget,running,waiting,kv,async_kv,deferred,
                           after_running,after_waiting,allocations,failed,primary key(dp,b)) without rowid;
         create table policy(dp,seq,window,rpc,reason,hold,primary key(dp,seq)) without rowid;
+        create table abort_queue(dp,seq,pos,event,k,lo,hi,primary key(dp,seq,pos)) without rowid;
     """)
 
     def window(wall):
@@ -1483,7 +1493,9 @@ def vllm_population(owner, events, db, windows):
         with path.open("rb") as stream:
             for e in map(json.loads, stream):
                 when = window(e["anchor"][1])
-                if e["event"] == "plan":
+                if "abort" in e:
+                    db.executemany("insert into abort_queue values(?,?,?,?,?,?,?)", _abort_rows(dp, e))
+                elif e["event"] == "plan":
                     allocations = [choice[-1] for choice in e["choices"] if choice[0] == "slots"]
                     db.execute("insert into plan values(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                (dp, e["b"], e["seq"], when, e["hold"], e["capacity"], e["slots"], e["budget"],
