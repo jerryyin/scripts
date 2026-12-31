@@ -227,7 +227,30 @@ def marker_witnesses(ranges, calls, lo, hi, counts, offsets):
     return witnesses
 
 
-def linked_submission(owner, launch, calls, clock, gpus, selected):
+def breakable_segments(db, side, launch):
+    """Read vLLM's captured segment counts for the replay ranges of one worker submission."""
+    counts = {}
+    for j, m in enumerate(launch["ranges"]):
+        if m["name"] != "replay" or "graph" not in m:
+            continue
+        row = db.execute("""select seq,byte,mono,wall from graph join source using(dp,seq)
+            where dp=? and g=? and kind='breakable' and role='worker' and event='capture'""",
+                         (launch["dp"], m["graph"])).fetchone()
+        if not row or row["seq"] >= launch["submit"]:
+            raise ValueError("missing breakable capture")
+        side.seek(row["byte"])
+        e = json.loads(side.readline())
+        n, breaks = e["segments"], e["breaks"]
+        if ((e["event"], e["role"], e["kind"], e["rank"], e["pid"], e["seq"], e["graph"])
+                != ("capture", "worker", "breakable", launch["dp"], launch["pid"], row["seq"], m["graph"])
+                or e["anchor"][:2] != [row["mono"], row["wall"]]
+                or type(n) is not int or type(breaks) is not int or n < 1 or n != breaks + 1):
+            raise ValueError("inconsistent breakable capture")
+        counts[j] = n
+    return counts
+
+
+def linked_submission(owner, launch, calls, clock, gpus, selected, segments):
     """Associate host submissions, never using device interval proximity or marker duration."""
     _, lo, hi = clock
     host, tid, ranges = launch["host"], launch["tid"], launch["ranges"]
@@ -250,7 +273,7 @@ def linked_submission(owner, launch, calls, clock, gpus, selected):
         issues["incomplete_markers"] += len(ranges) - len(witnesses)
     if agent not in gpus:
         issues["no_marker_agent"] += 1
-    intervals, replays = [], Counter()
+    intervals, replays = [], defaultdict(list)
     for a in local:
         children = a["children"]
         rows = [r for r in children if r["kind"] in ("kernel", "copy")]
@@ -286,7 +309,8 @@ def linked_submission(owner, launch, calls, clock, gpus, selected):
                 check(j in witnesses and all(r["stream"] == witnesses[j][0]["stream"] for r in rows),
                       "replay_stream")
                 a.update(host_generation=ranges[j]["graph"], host_replay=j)
-                replays.update(replay)
+                for index in replay:
+                    replays[index].append(summary["exec_id"])
                 enclosing = [j]
             except Rejected as e:
                 issues[str(e)] += 1
@@ -314,8 +338,15 @@ def linked_submission(owner, launch, calls, clock, gpus, selected):
             else:
                 intervals.append(r)
     for j, m in enumerate(ranges):
-        if "graph" in m and replays[j] != 1:
-            issues["missing_replay" if not replays[j] else "repeated_replay"] += 1
+        if "graph" not in m:
+            continue
+        expected, actual = segments.get(j, 1), replays[j]
+        if len(actual) > expected or len(set(actual)) != len(actual):
+            issues["repeated_replay"] += 1
+        elif len(actual) < expected:
+            issues["missing_replay"] += 1
+        if j in segments:
+            counts["breakable_segments"] += expected
     if launch["live"] and not counts["kernel"]:
         issues["unmatched_launch"] += 1
     doc = dict(launch, calls=local, counts=counts, issues=issues, agent=agent,
@@ -423,7 +454,8 @@ def reduce_pair(owner, db, events, capture, spool, links, unlinked):
                 except Rejected as e:
                     failures[i, dp] = str(e)
                     continue
-                doc, activity = linked_submission(owner, launch, calls, clock, gpus, selected)
+                segments = breakable_segments(db, side, launch) if role == "worker" else {}
+                doc, activity = linked_submission(owner, launch, calls, clock, gpus, selected, segments)
                 if doc["marker_offset_ns"]:
                     bracket_offsets.append(doc["marker_offset_ns"])
                 stats["links"].update(doc["counts"])
