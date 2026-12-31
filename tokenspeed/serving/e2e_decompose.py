@@ -206,6 +206,7 @@ measured points of tok/s, TTFT, TPOT, the acceptance used (with its source), Eva
 beside it, the decode step and step/A.
 """
 import argparse, bisect, collections, csv, datetime as dt, hashlib, itertools, json, math, os, statistics, sys
+from dataclasses import dataclass
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
@@ -1975,12 +1976,34 @@ def _ctx_label(n):
     return "cnone" if n is None else "c" + ctx_bucket(n)
 
 
-def rank_rounds(point, engine, ranks, width, horizon=3640):
+@dataclass(frozen=True, kw_only=True)
+class RankLimits:
+    """One replay configuration for both clock readers and the local scheduler."""
+
+    ranks: int
+    width: int
+    slots: int
+    budget: int
+    chunk: int
+    window: int
+
+    def __post_init__(self):
+        if self.ranks != 8 or self.width != 6:
+            raise ValueError("expected T or V, DP8 and verification width six")
+        if min(self.slots, self.budget, self.chunk) < 1:
+            raise ValueError("requires T or V, five proposals and positive limits")
+
+    def fits(self, live, tokens):
+        return live <= self.slots and tokens <= self.budget
+
+
+def rank_rounds(point, engine, limits, horizon):
     """Extract rank-local dispatch, completion proxy and work from server logs using only the profile origin."""
     from batch_log import (_profile_bounds, ROUND_LINE_KINDS, line_decode_rows, line_prompt_tokens,
                            parse_vllm_steps, indexed_vllm_groups)
 
-    if width != 6 or ranks != 8 or engine not in ("T", "V"):
+    ranks, width = limits.ranks, limits.width
+    if engine not in ("T", "V"):
         raise ValueError("expected T or V, DP8 and verification width six")
     origin = _profile_bounds(point)[0]
     start = origin / 1e9
@@ -2007,7 +2030,7 @@ def rank_rounds(point, engine, ranks, width, horizon=3640):
                 streams[d].append([s["i"], round(s["start"]*1e9)-origin, round(s["end"]*1e9)-origin,
                                    s["gen_reqs"], s["ctx_tokens"], s["ctx_reqs"]])
     for rows in streams:
-        if not rows or any(g+c > 160 or g*width+p > 32768 or p < 0 for _, _, _, g, p, c in rows):
+        if not rows or any(not limits.fits(g+c, g*width+p) or p < 0 for _, _, _, g, p, c in rows):
             raise ValueError("missing rank or incompatible budget")
     return dict(engine=engine, streams=streams)
 
@@ -2021,7 +2044,7 @@ def _ts_profile_indices(db):
     return range(first, last+1)
 
 
-def rank_observations(engine, database, links, credits, path):
+def rank_observations(engine, database, links, credits, path, *, limits):
     """Reduce authenticated request-work joins to profile admissions and local calendars. Keep sparse indices."""
     import sqlite3
     from contextlib import closing
@@ -2040,7 +2063,7 @@ def rank_observations(engine, database, links, credits, path):
         returns = dict(native.execute("select credit,receive_mono_ns from attempts where phase_index=1"))
         admissions = {(d, k): (credit, first, pos, orjson.loads(q), rid) for d, k, credit, first, pos, q, rid in
                       db.execute("select dp,k,credit,first_i,first_row,queue,rid from admission where phase_index=1")}
-        ranks = [dict(requests={}, rounds=[]) for _ in range(8)]
+        ranks = [dict(requests={}, rounds=[]) for _ in range(limits.ranks)]
         counts = collections.Counter()
         with links.open("rb") as src:
             for line in src:
@@ -2093,8 +2116,8 @@ def rank_observations(engine, database, links, credits, path):
                 if live and gate is None:
                     raise ValueError("missing schedule for live launch")
                 g = live - chunks
-                p = tokens - 6*g
-                if p < 0 or (p > 0) != bool(chunks) or live > 160 or tokens > 32768:
+                p = tokens - limits.width*g
+                if p < 0 or (p > 0) != bool(chunks) or not limits.fits(live, tokens):
                     raise ValueError(f"unsupported width or rank budget at {d}/{i}")
                 rank["rounds"].append([i, gate, done, g, p, chunks])
                 counts.update(local=1, observed_rows=g, observed_tokens=p, observed_chunks=chunks)
@@ -2140,11 +2163,11 @@ def rank_observations(engine, database, links, credits, path):
 class RankCalendar:
     """One local stream of observed prompt opportunities with simulated admission, chunking and decode occupancy."""
 
-    def __init__(self, rounds, engine, *, slots=160, budget=32768, width=6, chunk=8192, window=128):
-        if engine not in ("T", "V") or width != 6 or min(slots, budget, chunk) < 1:
+    def __init__(self, rounds, engine, *, limits):
+        if engine not in ("T", "V"):
             raise ValueError("requires T or V, five proposals and positive limits")
-        self.engine, self.slots, self.budget, self.width, self.chunk = engine, slots, budget, width, chunk
-        self.window = window if engine == "T" else 0
+        self.engine, self.limits = engine, limits
+        self.window = limits.window if engine == "T" else 0
         self.rounds = rounds
         self.done = {i: done for i, _, done, *_ in rounds}
         if not rounds or any(a[0] >= b[0] or (a[1] and b[1] and a[1] > b[1]) for a, b in zip(rounds, rounds[1:])):
@@ -2170,10 +2193,10 @@ class RankCalendar:
         while self.ends and self.ends[0] < i:
             heapq.heappop(self.ends)
         active = len(self.ends)
-        space = self.budget - active*self.width
+        space = self.limits.budget - active*self.limits.width
         selected, pending, complete = 0, [], []
         deferred = []
-        while space > 0 and active+selected < self.slots:
+        while space > 0 and active+selected < self.limits.slots:
             if self.partial:
                 row = self.partial.popleft()
             elif self.waiting and self.waiting[0][0] <= t:
@@ -2183,8 +2206,8 @@ class RankCalendar:
             if t < row["ready"]:
                 raise ValueError("served before admission")
             lone = active+selected == 0 and not self.partial and (not self.waiting or self.waiting[0][0] > t)
-            capped = not lone and space > self.chunk
-            take = min(row["left"], self.chunk if capped else space)
+            capped = not lone and space > self.limits.chunk
+            take = min(row["left"], self.limits.chunk if capped else space)
             if self.window:
                 if 0 < row["left"]-take < self.window:
                     take = row["left"]-self.window
@@ -2228,7 +2251,7 @@ class RankCalendar:
         if self.engine == "T":
             pending.sort(key=lambda r: (r["ready"], r["k"]))
         self.partial = collections.deque(pending)
-        self.used[i] = (self.budget-active*self.width-space, selected)
+        self.used[i] = (self.limits.budget-active*self.limits.width-space, selected)
         return complete
 
     def activity(self):
@@ -2239,7 +2262,7 @@ class RankCalendar:
             for j in range(previous+1, i+1):
                 occupied += self.changed[j]
             tokens, used = self.used.get(i, (0, 0))
-            if occupied < 0 or occupied+used > self.slots or tokens+self.width*occupied > self.budget:
+            if occupied < 0 or not self.limits.fits(occupied+used, tokens+self.limits.width*occupied):
                 raise ValueError(f"capacity violation at {i}")
             yield i, gate, (g, p, chunks), (occupied, tokens, used), i-previous-1
             previous = i
@@ -2274,11 +2297,11 @@ class RankCalendar:
         return counts
 
 
-def rank_check(data, *, window=128):
+def rank_check(data, *, limits):
     """Test selection given actual rank admission, hit, number of advances and trailing rows, without client scheduling."""
     out = []
     for rank in data["ranks"]:
-        clock = RankCalendar(rank["rounds"], data["engine"], window=window)
+        clock = RankCalendar(rank["rounds"], data["engine"], limits=limits)
         for r in rank["requests"]:
             clock.add(r)
         order = [] if "prompt_order" in rank else None
