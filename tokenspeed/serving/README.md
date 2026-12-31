@@ -1043,3 +1043,5 @@ After the device and link checks, call `e2e_decompose.rank_observations(engine, 
 On TokenSpeed the first hit must fund replay and at least one new token. A split leaves the final 128 new tokens together, following the scheduler’s PrefillChunkTokens. Defer a non-fitting chunk and try the next. For the unrestricted comparison use `rank_check(data, window=0)`.
 
 For uninstrumented hours use `rank_rounds(point, engine, 8, 6, 3640)`. Only the profile origin from the phase log and local dispatch lines or indexed timers enter these arrays. Each local line is a T opportunity, with the dispatch two lines later as the completion proxy. A vLLM timer supplies start and end. Neither start is a scheduler decision. Use only with every dispatch logged, strict timer alignment and the documented overlap. The arrays carry no client results.
+
+For a stricter support test, `service_prices(..., rank_vectors=True)` matches the complete sorted list of local (decode rows, prompt inputs) pairs in both classes. Use `mixed_minimum=1` for any shared shape. This still leaves context, cache state and operation choice uncontrolled. Zero support means no price on the missing work.

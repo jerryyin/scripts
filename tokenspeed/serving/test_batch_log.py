@@ -5135,3 +5135,19 @@ def test_service_prices_unmatched_rows_and_load_response():
     assert pair["fixed"] == pair["both"]
     assert abs(pair["responsive"]["gain"][0] - (100/.88 - 100)) < 1e-10
     assert abs(pair["fixed"]["residual"][1] - (51 - 50/.9)) < 1e-10
+
+
+def test_service_prices_reject_different_rank_vectors():
+    def row(g, ms):
+        return dict(kind="D", active=3, g=g, p=(0, 0, 0), G=sum(g), gm=max(g), P=0, pm=0, ms=ms)
+    hours = {"a": [row((4, 2, 2), 10)], "b": [row((4, 1, 3), 5)]}
+    rt = {"inputs": [dict(label=k, num_gpus=3, total_tput_per_gpu=100, intvty_p90=50,
+                          session_rule=dict(busy_sessions=5, cycle_s=1, pause_per_request_s=0),
+                          throughput_terms=dict(pooled_ms_per_token=6, ttft_part_s=.4, input_tokens_mean=10,
+                                                output_tokens_mean=101, decode_tokens_per_request=100))
+                     for k in hours]}
+    assert batch_log.service_prices(hours, ["b"], rt, 3, 2)["pairs"][0]["decode_ms"] == 2.5
+    strict = batch_log.service_prices(hours, ["b"], rt, 3, 2, rank_vectors=True)
+    assert strict["support"]["D"]["a"]["covered"] == strict["pairs"][0]["decode_ms"] == 0
+    hours["b"] = [row((2, 4, 2), 5)]
+    assert batch_log.service_prices(hours, ["b"], rt, 3, 2, rank_vectors=True)["pairs"][0]["decode_ms"] == 2.5

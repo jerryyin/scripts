@@ -9045,14 +9045,14 @@ def _shared_intervals(hours, kind, ranks, mode, minimum):
             for label, weights in zip(hours, mass)}
 
 
-def service_prices(hours, reference, rt, ranks, forced, *, mixed_minimum=10):
+def service_prices(hours, reference, rt, ranks, forced, *, mixed_minimum=10, rank_vectors=False):
     """Conditional sensitivities on common elapsed intervals. Keep observed workload and charge no uncovered row."""
     client = _load_request_times_module()
     records = {r["label"]: r for r in rt["inputs"]}
     if not set(reference) < hours.keys() or not reference or forced <= 0 or mixed_minimum < 1:
         raise ValueError("need two sides, positive acceptance and positive coverage threshold")
-    support = {k: _shared_intervals(hours, k, ranks, "exact" if k == "D" else "joint",
-                                    1 if k == "D" else mixed_minimum) for k in "DM"}
+    modes = {"D": "vector", "M": "vector"} if rank_vectors else {"D": "exact", "M": "joint"}
+    support = {k: _shared_intervals(hours, k, ranks, modes[k], 1 if k == "D" else mixed_minimum) for k in "DM"}
     totals, pairs = {}, []
     for label, rows in hours.items():
         timed = [r for r in rows if r["G"] and r["ms"] is not None]
