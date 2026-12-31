@@ -5089,3 +5089,30 @@ def test_ts_native_result_origin_and_terminal_return(tmp_path, capsys):
     assert a["attempt"]["request"] != a["client"]["x_request_id"] == "secondary"
     assert a["totals"]["returned_2"] == a["model"]["short_terminal"] == 1
     assert a["terminal_return"] == 2 and a["model"]["short_interior"] == 0
+
+
+def test_link_late_first_content_and_uncredited_tail():
+    import pytest
+
+    client = dict(phase="profiling", phase_index=0, credit=5, x_request_id="x", start_ns=100, end_ns=7500000100, end=7.5000001,
+                  ttft_s=6.25, osl=3, isl=7, gaps=0, cancelled=False, error=False)
+    req = dict(rid="x", client=client, prompt=7, reason="LENGTH", add_ns=150, receive_ns=140, first_result_ns=200,
+               last_result_ns=220, finish_ns=220, handed=[2, None],
+               totals=dict(rows=2, gen_tokens=12, decode_verified=10, raw=8, after=7, clipped=1,
+                           emitted=3, decode_no_handoff_after=4, decode_missing_emitted=1, prompt=7))
+    a = dict(request="x", result_request="x", response_id="x", cancelled=0, content_count=1, partial=0, included=1,
+             disposition="counted")
+    clock = dict(clocks=dict(start=10, first_chunk=300, first=6250000010, last=6250000010, receive=7500000020), delays_ns={},
+                 gates={}, chunks=2, messages=3, phase="profiling", credit=5, raw_phase_index=0, start_ns=100, usage=3, received_during="grace")
+    windows = [("warmup", 1, 10), ("sending", 11, 7000000000)]
+    work, times, _ = batch_log._link_work(req, "vllm", 6)
+    assert batch_log._link_delivery(req, work, times, a, client, clock, windows) == "drain"
+    assert work["advancing"] == 1 and work["lost"] == 4 and work["fewer"] == 1
+    assert clock["delays_ns"]["service_to_first"] == 6249999900
+    assert clock["delays_ns"]["first_to_export_first"] == 0
+    with pytest.raises(ValueError, match="wrong raw phase"):
+        batch_log._link_delivery(req, work, times, a, client, dict(clock, raw_phase_index=None), windows)
+    with pytest.raises(ValueError, match="unidentified"):
+        batch_log._link_delivery(dict(req, client=None), work, times, None, None, None, windows)
+    with pytest.raises(ValueError, match="incomplete vLLM"):
+        batch_log._link_work(dict(req, totals=dict(req["totals"], after=8)), "vllm", 6)
