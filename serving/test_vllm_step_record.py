@@ -398,7 +398,7 @@ def load_hook():
 
 class StepRecordHookTest(unittest.TestCase):
     def run_driver(self, tmp: Path, switch: str | None, files: dict[str, str] = FAKE,
-                   driver: str = DRIVER, events: bool = False) -> subprocess.CompletedProcess:
+                   driver: str = DRIVER, events: bool = False, device: str | None = None) -> subprocess.CompletedProcess:
         write_tree(tmp / "site", files)
         # the image's own sitecustomize, later on the path: the hook runs it too
         write_tree(tmp / "image", {"sitecustomize.py": "import os\nos.environ['IMAGE_SITECUSTOMIZE'] = 'ran'\n"})
@@ -408,6 +408,8 @@ class StepRecordHookTest(unittest.TestCase):
             env["STEP_RECORD_EVENTS_DIR"] = str(tmp)
         if switch is not None:
             env["VLLM_STEP_RECORD"] = switch
+        if device is not None:
+            env["STEP_RECORD_DEVICE"] = device
         return subprocess.run([sys.executable, "-B", str(tmp / "driver.py")], env=env, text=True, capture_output=True)
 
     def test_event_stream_keeps_generations_and_delayed_indices(self) -> None:
