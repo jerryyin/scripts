@@ -1019,3 +1019,42 @@ def test_hold_history_consensus_join(tmp_path):
             joined(send)
         with pytest.raises(ValueError, match="missing hold"):
             joined(send, sync, sync)
+
+
+def test_ordered_cache(tmp_path):
+    import subprocess
+    from pathlib import Path
+
+    binary = tmp_path / "reader"
+    subprocess.run(["g++", "-std=c++17", "-O2", Path(reader.__file__).with_name("_request_cache.cpp"),
+                    "-o", binary], check=True)
+    events = [
+        "0 empty 1 9 9999 1 256 0 160 160 32768 0 6 4 8192 0 0",
+        "0 group 0 1 64 4 3 1 128 0 1 1 0",
+        "0 group 1 0 128 5 4 1 0 0 0 1 0",
+        "0 group 2 0 64 9 8 1 0 0 0 1 0",
+        "0 group 3 1 2 9 8 1 2 0 1 1 0",
+        "1 submit 257 999 256", "1 page 256 1 2", "1 end 257 5 6",
+        "1 estimate 256", "1 missing 256 256 6", "1 hit 0 0 0", "2 ready 256 1 2",
+    ]
+    for gen in range(1, 7):
+        group, slot = (1, gen-1) if gen <= 2 else (2, gen-3)
+        events.extend([f"2 alloc {gen} {group} 1 {slot}",
+                       f"2 publish {gen} {group} {slot} {slot} 1 1 1 2"])
+    events.extend(["2 refs 1 2", "1 lookup 999 256", "1 missing 256 256 0", "1 hit 256 256 256",
+                   "1 admit 256 128 1 1", "2 refs 1 1", "0 victim 1 1 0 1 0 0 0 0 0 0 0 0 0 0",
+                   "0 evict 1", "0 remove 1", "0 refs 1 0", "3 submit 257 999 256", "3 page 256 1 2",
+                   "3 end 257 5 6", "3 lookup 999 256", "3 missing 256 256 2", "3 hit 0 0 0",
+                   "3 admit 0 0 257 2", "0 close"])
+    raw = "".join(f"{i} {v}\n" for i, v in enumerate(events, 1))
+
+    def run(data):
+        return subprocess.run([binary, "9"], input=data, text=True, capture_output=True)
+
+    result = run(raw)
+    assert result.returncode == 0, result.stderr
+    assert "a 1 1 0 256 0 256 256 256 256 256 256\n" in result.stdout
+    assert "a 3 1 0 0 256 256 256 0 0 256 0\n" in result.stdout
+    for invalid in (raw[:-1], raw.replace("refs 1 1", "refs 1 3"), raw.replace("hit 256", "hit 0"),
+                    raw.replace("missing 256 256 2", "missing 256 256 0"), raw.replace("page 256 1 2", "page 256 1 3")):
+        assert run(invalid).returncode == 2
