@@ -570,3 +570,16 @@ def test_vllm_pooled_over_engines() -> None:
     assert (p["steps_engine0"], p["steps_min"], p["steps_max"], p["steps_per_s_engine0"]) == (50, 40, 50, 5.0)
     assert abs(p["tpot_ms"] - 5.0) < 1e-12 and abs(p["itl_chunk_ms"] - 30.0) < 1e-12 and p["rule"] == EL.VLLM_POOLED_RULE
     assert EL.vllm_pooled({}, parts) is None
+
+
+def test_iteration_coverage():
+    from io import StringIO
+
+    worker = ("vllm-step dp=3 i=0 start=10.000000 end=10.020042 gpu_ms=20.042 "
+              "ctx_reqs=0 ctx_tokens=0 gen_reqs=0 gen_tokens=0 dummy=1 read=11.000000\n")
+    front = ("Engine 003: Iteration(0): 0 context requests, 0 context tokens, 0 generation requests, "
+             "0 generation tokens, iteration elapsed time: 20.04 ms (dummy), GPU KV cache usage: 0.0%\n")
+    for text, label in [(front, "matched"), ("", "absent"), (front * 2, "extra_or_duplicate"),
+                        (front.replace("(dummy)", "").replace("ms ,", "ms,"), "work_mismatch"),
+                        (front.replace("20.04", "20.05"), "duration_mismatch")]:
+        assert batch_log.vllm_iteration_coverage(StringIO(worker), StringIO(text))[3][label] == 1

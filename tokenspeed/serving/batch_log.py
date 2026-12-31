@@ -8090,6 +8090,36 @@ def parse_vllm_steps(lines, holds=None):
     return steps, anchors, delayer
 
 
+def vllm_iteration_coverage(stdout, stderr):
+    """Compare the Rust iteration log to the worker steps checked by request-work, by exact rank and index."""
+    import engine_logs
+    import itertools
+    steps = {}
+    counts = collections.defaultdict(collections.Counter)
+    while lines := list(itertools.islice(stdout, 2048)):
+        for s in parse_vllm_steps(lines)[0]:
+            dp, i = s["dp"], s["i"]
+            if (dp, i) in steps:
+                raise ValueError("duplicate worker step")
+            steps[dp, i] = tuple(s[k] for k in ("ctx_reqs", "ctx_tokens", "gen_reqs", "gen_tokens", "dummy", "gpu_ms"))
+            counts[dp]["worker"] += 1
+    for dp, i, p, tokens, d, rows, ms, dummy in engine_logs.vllm_iterations(stderr):
+        c = counts[dp]
+        c["frontend"] += 1
+        expected = steps.pop((dp, i), None)
+        if expected is None:
+            c["extra_or_duplicate"] += 1
+        elif expected[:5] != (p, tokens, d, rows, dummy):
+            c["work_mismatch"] += 1
+        elif abs(expected[5] - ms) > .005501:
+            c["duration_mismatch"] += 1
+        else:
+            c["matched"] += 1
+    for dp, i in steps:
+        counts[dp]["absent"] += 1
+    return counts
+
+
 def vllm_hold_summary(holds, start, end):
     """The prefill hold's decisions in [start, end) (VLLM_HOLD_RULE)."""
     hs = sorted(holds, key=lambda d: d["t"])

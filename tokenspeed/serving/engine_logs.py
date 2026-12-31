@@ -220,6 +220,22 @@ VLLM_HOLD_RULE = ("hold lines: vLLM's cross-DP prefill hold summary (DP rank 0, 
                   "(means over the lines with w >= 1); and the decisions by reason summed over the lines")
 
 
+VLLM_ITERATION = re.compile(
+    r"Engine (\d+): Iteration\((\d+)\): (\d+) context requests, (\d+) context tokens, "
+    r"(\d+) generation requests, (\d+) generation tokens, iteration elapsed time: ([\d.]+) ms( \(dummy\))?,"
+)
+
+
+def vllm_iterations(lines):
+    """Yield rank, index, prompt and generation sizes, elapsed ms and dummy flag from Rust frontend lines."""
+    for raw in lines:
+        if "Iteration(" in raw:
+            match = VLLM_ITERATION.search(ANSI.sub("", raw))
+            if not match:
+                raise ValueError("malformed Rust iteration: " + raw[:250])
+            yield (*map(int, match.groups()[:6]), float(match[7]), bool(match[8]))
+
+
 def parse_vllm_line(raw, year, offset_s=None):
     """A vLLM periodic stats line (kind "Stats") or SpecDecoding line (kind "Spec") -> event, else None. vLLM stamps
     carry no year: `year` supplies it."""
