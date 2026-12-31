@@ -1975,6 +1975,69 @@ def _ctx_label(n):
     return "cnone" if n is None else "c" + ctx_bucket(n)
 
 
+class ServiceClock:
+    """Profile round completions for an offline client. Check demand against the supplied rounds, never clip it to fit."""
+
+    def __init__(self, rows, origin_ns, lag):
+        self.done = []
+        self.prompt = []
+        self.chunks = []
+        self.capacity = []
+        self.untimed = 0
+        self.totals = collections.Counter()
+        for i, r in enumerate(rows):
+            kind = r["kind"]
+            self.totals[kind + "_rows"] += r["G"]
+            self.totals[kind + "_prompt"] += r["P"]
+            if r["ms"] is None or i + lag >= len(rows):
+                self.untimed += r["G"]
+                continue
+            if len(self.done) != i or r["ms"] < 0:
+                raise ValueError("missing interior or negative interval")
+            self.totals[kind + "_row_ms"] += r["G"] * r["ms"]
+            self.totals[kind + "_ms"] += r["ms"]
+            self.done.append(round(rows[i + lag]["t"] * 1e9) - origin_ns + round(r["ms"] * 1e6))
+            self.capacity.append(r["G"])
+            if r["P"]:
+                self.prompt.append((self.done[-1], i))
+                self.chunks.append(r["chunks"])
+        if not self.prompt or self.done != sorted(self.done):
+            raise ValueError("need ordered round results with prompt work")
+        self.change = [0] * (len(self.done) + 1)
+        self.ends = [0] * len(self.prompt)
+
+    @classmethod
+    def from_point(cls, point, engine, ranks, width, tol_s, horizon_s):
+        """Only the phase origin and round log enter. Discard work beyond the nominal sending and grace horizon."""
+        from batch_log import joint_point, ROUND_LAG
+
+        marks, rows, _, _ = joint_point(point, engine, ranks, width, tol_s)
+        origin = int(marks[0])
+        return cls([r for r in rows if r["t"] < origin / 1e9 + horizon_s], origin, ROUND_LAG if engine == "T" else 0)
+
+    def assign(self, start, expected, steps):
+        """Place first output on a nearby prompt round and advance through consecutive rounds. No invented suffix."""
+        lo = bisect.bisect_left(self.prompt, (start,))
+        if lo == len(self.prompt) or expected > self.done[-1]:
+            return None
+        j = bisect.bisect_left(self.prompt, (expected,), lo)
+        if j == len(self.prompt) or (j > lo and expected - self.prompt[j-1][0] <= self.prompt[j][0] - expected):
+            j -= 1
+        first, i = self.prompt[j]
+        self.ends[j] += 1
+        self.change[i+1] += 1
+        self.change[min(i+steps+1, len(self.done))] -= 1
+        return (first, self.done[i+steps]) if i+steps < len(self.done) else None
+
+    def audit(self):
+        occupied = list(itertools.accumulate(self.change))[:-1]
+        excess = [max(0, n-c) for n, c in zip(occupied, self.capacity)]
+        prompts = [max(0, n-c) for n, c in zip(self.ends, self.chunks)]
+        return dict(self.totals, rounds=len(occupied), timed_rows=sum(self.capacity), untimed_rows=self.untimed,
+                    advancing=sum(occupied), excess_rows=sum(excess), excess_rounds=sum(x > 0 for x in excess),
+                    prompt_excess=sum(prompts), prompt_rounds=len(prompts), prompt_chunks=sum(self.chunks))
+
+
 def step_rounds(events, window, tol_s=0.02, lag=1, verify_rows=6, max_context_age_s=300.0):
     """The attention-DP rounds dispatched in window=(t0, t1), paired and timed by batch_log.dp_rounds (the one owner
     of both: every rank's Prefill/Mix/Decode lines within tol_s of the round's first line; a round's time is the gap
