@@ -1141,27 +1141,7 @@ class Reader:
         prefixes = db.execute("select * from credit.worker_prefixes").fetchall()
         self.qualify("client_worker_prefixes", len(prefixes))
         summary["client_prefixes"] = prefixes
-        bounds = [
-            (self.windows[0][1], None, self.windows[0][2]),
-            (self.windows[1][1], self.windows[1][2], self.windows[-1][2]),
-        ]
-        for phase, expected in enumerate(bounds):
-            marks = dict(
-                db.execute(
-                    """select event,data from credit.events where phase_index=? and credit is null
-                                     and event in ('phase_start','sending_stop','phase_end')""",
-                    (phase,),
-                )
-            )
-            actual = [
-                json.loads(marks[k])[f + "_ns"]
-                for k, f in zip(("phase_start", "sending_stop", "phase_end"), ("start", "stop", "end"))
-            ]
-            require(
-                ordered(*actual) and all(y is None or x == y for x, y in zip(actual, expected)),
-                "native phase boundaries differ",
-            )
-            summary[("warmup", "profile")[phase] + "_ns"] = actual
+        _native_bounds(db, self.windows, summary, "credit")
         with path.open() as f, out.open("x") as dest:
             for line in f:
                 req = json.loads(line)
@@ -1373,8 +1353,32 @@ def ranges(db, events, start, stop):
             yield i, dp, d, r
 
 
+def _native_bounds(db, windows, summary, schema):
+    bounds = [
+        (windows[0][1], None, windows[0][2]),
+        (windows[1][1], windows[1][2], windows[-1][2]),
+    ]
+    for phase, expected in enumerate(bounds):
+        marks = dict(
+            db.execute(
+                f"""select event,data from {schema}.events where phase_index=? and credit is null
+                                 and event in ('phase_start','sending_stop','phase_end')""",
+                (phase,),
+            )
+        )
+        actual = [
+            json.loads(marks[k])[f + "_ns"]
+            for k, f in zip(("phase_start", "sending_stop", "phase_end"), ("start", "stop", "end"))
+        ]
+        require(
+            ordered(*actual) and all(y is None or x == y for x, y in zip(actual, expected)),
+            "native phase boundaries differ",
+        )
+        summary[("warmup", "profile")[phase] + "_ns"] = actual
+
+
 def credit_windows(point, credits, windows, warm):
-    """Return vLLM request windows excluding any final AIPerf warmup scrape."""
+    """Return request windows excluding any final AIPerf warmup scrape."""
     with closing(sqlite3.connect(credits.resolve(strict=True).as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
         ends = db.execute(
             "select data from events where phase_index=0 and credit is null and event='phase_end'"
@@ -1391,7 +1395,10 @@ def credit_windows(point, credits, windows, warm):
                 and sum("Server Metrics: Warmup complete, capturing final warmup metrics" in line for line in log) == 1,
                 "native phase boundaries differ without a final warmup scrape",
             )
-    return [(name, start, end), *windows[1:]]
+    native = [(name, start, end), *windows[1:]]
+    with closing(sqlite3.connect(credits.resolve(strict=True).as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        _native_bounds(db, native, {}, "main")
+    return native
 
 
 def join(owner, a, windows):

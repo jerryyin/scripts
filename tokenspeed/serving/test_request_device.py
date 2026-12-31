@@ -873,8 +873,9 @@ def test_paired_gap_support(tmp_path, damage):
 
 
 @pytest.mark.parametrize("offset,logged,ok", [(1, True, True), (-1, True, False), (1, False, False)])
-def test_final_scrape(tmp_path, capsys, offset, logged, ok):
-    streams = vllm(tmp_path)
+@pytest.mark.parametrize("engine", ["vllm", "tokenspeed"])
+def test_final_scrape(tmp_path, capsys, offset, logged, ok, engine):
+    streams = (ts if engine == "tokenspeed" else vllm)(tmp_path)
     path = tmp_path / "aiperf/server_metrics_export.json"
     metrics = json.loads(path.read_text())
     metrics.update(schema_version="1.1", aiperf_version="1.0.14")
@@ -884,13 +885,14 @@ def test_final_scrape(tmp_path, capsys, offset, logged, ok):
         with (path.parent / "aiperf.log").open("a") as log:
             print("Server Metrics: Warmup complete, capturing final warmup metrics", file=log)
     if ok:
-        assert run(tmp_path, streams, "vllm") == 0
+        assert run(tmp_path, streams, engine) == 0
         report = json.loads(capsys.readouterr().out)
-        assert report["metrics_warmup_end_ns"] == 999900000001
-        assert report["device"]["windows_ns"][0][-1] == 999900000000
+        native = 9 * NS if engine == "tokenspeed" else 999900000000
+        assert report["metrics_warmup_end_ns"] == native + 1
+        assert report["native_warmup_end_ns"] == report["device"]["windows_ns"][0][-1] == native
     else:
         with pytest.raises(SystemExit):
-            run(tmp_path, streams, "vllm")
+            run(tmp_path, streams, engine)
         assert "without a final warmup scrape" in capsys.readouterr().err
 
 
@@ -903,3 +905,13 @@ def test_abort_queue():
     ]
     with pytest.raises(ValueError, match="invalid abort interval"):
         list(reader._abort_rows(4, dict(e, event="dequeue", start_ns=21)))
+
+@pytest.mark.parametrize("phase", [0, 1])
+def test_native_start_mismatch(tmp_path, capsys, phase):
+    streams = ts(tmp_path)
+    with closing(sqlite3.connect(tmp_path / "native")) as db:
+        db.execute("update events set data=json_object('start_ns',1) where phase_index=? and event='phase_start'", (phase,))
+        db.commit()
+    with pytest.raises(SystemExit):
+        run(tmp_path, streams, "tokenspeed", "--qualified-device-tail")
+    assert "native phase boundaries differ" in capsys.readouterr().err
