@@ -2991,7 +2991,10 @@ def _retry_reason(load_window: dict, capacity: dict) -> str | None:
 
 
 def _set_aside_attempt(args: argparse.Namespace, attempt: int) -> dict[str, str]:
-    """Stop the attempt's server and rename its load window and logs with the attempt number."""
+    """Stop the attempt's server and rename its load window, logs and kernel trace directory (PROF_TRACE_OUT of the
+    server's environment, which profiling/prof.sh refuses to capture into again) with the attempt number: a traced
+    start whose load was aborted otherwise failed its retry on "already exists; archive it before the next capture"
+    (r19-trace and r21-trace of run 20261230T144710Z-f9355b889c)."""
     if args.state_file.is_file():
         state = json.loads(args.state_file.read_text(encoding="utf-8"))
         if state.get("status") in ("starting", "running"):
@@ -3007,7 +3010,8 @@ def _set_aside_attempt(args: argparse.Namespace, attempt: int) -> dict[str, str]
         if state.get("process_group") is not None:
             wait_for_process_group_exit(int(state["process_group"]), 30.0)
     moved = {}
-    for path in (args.run_dir / "load-window", args.stdout_log, args.stderr_log):
+    trace = server_environment(args).get("PROF_TRACE_OUT")
+    for path in (args.run_dir / "load-window", args.stdout_log, args.stderr_log, Path(trace) if trace else None):
         if path is not None and path.exists():
             target = path.with_name(f"{path.name}.attempt-{attempt}")
             path.rename(target)
