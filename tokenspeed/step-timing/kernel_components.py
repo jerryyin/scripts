@@ -592,6 +592,71 @@ def parts_classifier(parts):
     return read_parts(parts).get("classifier", "position")
 
 
+def _petit_decode_layers(names):
+    """Return target and draft spans for a complete DP8EP8 Stage12 decode graph, else None."""
+    verify, stop, block = "_verify_chain_target_sampled_kernel", "_apply_stop_conditions_kernel", "_dspark_block_kernel"
+    if any(names.count(n) != 1 for n in ("_mhc_init_kernel", verify, stop, block)):
+        return
+    v, s, d = names.index(verify), names.index(stop), names.index(block)
+    if not v < s < d or "_reference_rmsnorm_kernel" in names[:v]:
+        return
+    if any(n.startswith(("MegaMoE", "_silu_and_mul", "_rmsnorm_fp8")) or RX["mla"].search(n) for n in names[v:d]):
+        return
+
+    # A mega or shifted seam runs twice per layer. Only the one after the routed
+    # exchange and the independently scheduled shared activation closes the layer.
+    post = "gluon_mhc_post_gfx950"
+    seams = {post, "gluon_mega_mhc_gfx950", "gluon_mhc_shifted_post_pre_norm_gfx950"}
+    spans = []
+    for lo, hi, count, norm, attention in (
+            (0, v, 40, "_rmsnorm_fp8_group32_swa_insert", "gluon_dsv41_selected_attention_waves_gfx950"),
+            (d, len(names), 3, "_rmsnorm_fp8_group32_ue8m0", "gluon_dsv41_dense_prefill_sparse_k32_gfx950")):
+        layers = []
+        start, ffn = lo, False
+        anchors = []
+        for i in range(lo + 1, hi):
+            n = names[i]
+            if n in seams:
+                if ffn:
+                    if "_silu_and_mul_fp8_group32_ue8m0" not in anchors:
+                        return
+                    anchors.remove("_silu_and_mul_fp8_group32_ue8m0")
+                    if anchors != ["MegaMoEStage12", "MegaMoECombine"]:
+                        return
+                    layers.append((start, i))
+                    start = i
+                elif anchors != [norm, attention]:
+                    return
+                ffn, anchors = not ffn, []
+            elif n.startswith(("_rmsnorm_fp8", "_silu_and_mul", "MegaMoE")) or RX["mla"].search(n):
+                anchors.append(n)
+        if ffn or anchors or len(layers) != count or names[start] != post:
+            return
+        spans.append(layers)
+    return spans
+
+
+def _label_petit_decode(rows):
+    names = [r["kernel"] for r in rows]
+    if "MegaMoEStage12" not in names or not any(n in names for n in (
+            "_rmsnorm_fp8_group32_swa_insert", "gluon_mega_mhc_gfx950", "gluon_mhc_shifted_post_pre_norm_gfx950")):
+        return
+    # A cut before verification can still have distinct positions from plain posts.
+    # Leave that prefix alone unless a target label already covers multiple consumers.
+    selected = [r["layer"] for r in rows if r["kernel"] == "gluon_dsv41_selected_attention_waves_gfx950"]
+    if len(set(selected)) == len(selected) and "_dspark_block_kernel" not in names:
+        return
+    spans = _petit_decode_layers(names)
+    if not spans:
+        for r in rows:
+            r["layer"], r["layer_ambiguous"] = -1, True
+        return
+    for key, layers in zip(("layer", "draft_layer"), spans):
+        for layer, (lo, hi) in enumerate(layers):
+            for r in rows[lo:hi]:
+                r[key] = layer
+
+
 def classify_by_parts(rows, parts):
     """Classifies rows with the classifier the parts file names (its "regions" for "symbol"; "hybrid": the regions,
     then TokenSpeed's layer state machine (classify) on the rows of each region named in "position_regions", e.g. the
@@ -607,6 +672,8 @@ def classify_by_parts(rows, parts):
             fused = d.get("fused_ep8") and any(r["kernel"].startswith("moe_fused_ep8x") for r in rows)
             if sub:
                 classify(sub, fused)
+                if not fused and d.get("petit_decode") and rows[0]["kernel"] == "fused_decode_input_prep_kernel":
+                    _label_petit_decode(sub)
             if fused:
                 for r in rows:
                     if r["component"] == "prep":
@@ -3012,7 +3079,7 @@ def collective_skew(paths, spec, collectives=None, anchor=None, window_gap_s=1.0
             occ = defaultdict(int)
             for r, k in zip(t["rows"], t["ks"]):
                 c = next((n for n, rx in colls if rx.search(k["kernel"])), None)
-                if r["component"] == "unresolved":
+                if r["component"] == "unresolved" or r.get("layer_ambiguous"):
                     c = None
                 flat.append(dict(start=k["start"], end=k["end"], part=r["part"], layer=r.get("layer", -1), step=si,
                                  kernel=k["kernel"],
