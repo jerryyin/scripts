@@ -32,6 +32,11 @@
 # dsv41-mi355-dep8-rebuild-on-main round 2); give a version (e.g. 1.101.0) to pin it. The stamp records it and
 # `rustc --version` (rust_toolchain, rustc).
 #
+# Kernel extras: INSTALL_KERNEL_EXTRAS=NAME[,NAME...] installs tokenspeed-kernel with those optional extras (its setup.py
+# extras_require, one requirements/rocm-NAME.txt each: `ep8-decode` holds the reference's EP8 decode kernels), adds each
+# file's lines to the dry run's union, and records them in the stamp (kernel_extras); unset, the kernel installs without
+# extras, as before. A name without its requirements file stops the script (exit 2) before anything is installed.
+#
 # Check only: INSTALL_CHECK_ONLY=1 installs and stamps nothing and runs only the check on what the first python3
 # on PATH already has (e.g. a per-build venv made earlier), printing the stamp first (so a failing check still
 # shows what the environment was built from) and then where each package resolves.
@@ -64,6 +69,14 @@ python=python3
 export PIP_BREAK_SYSTEM_PACKAGES=1 MAX_JOBS="${MAX_JOBS:-$(nproc)}"
 rev=$(git -C "$checkout" rev-parse HEAD)
 editable=(--no-build-isolation --config-settings editable_mode=compat --editable)
+extras=${INSTALL_KERNEL_EXTRAS:-}
+[[ $extras =~ ^([a-z0-9][a-z0-9-]*(,[a-z0-9][a-z0-9-]*)*)?$ ]] || {
+    echo "error: INSTALL_KERNEL_EXTRAS=$extras is not a comma list of extra names" >&2; exit 2; }
+for extra in ${extras//,/ }; do
+    [ -f "$checkout/tokenspeed-kernel/python/requirements/rocm-$extra.txt" ] || {
+        echo "error: tokenspeed-kernel has no extra $extra (no requirements/rocm-$extra.txt)" >&2; exit 2; }
+done
+kernel=./tokenspeed-kernel/python${extras:+[$extras]}
 
 # cargo_home_rust CHECKOUT: the CARGO_HOME toolchain of the header (returns 1 when it cannot provide one).
 cargo_home_rust() {
@@ -87,13 +100,14 @@ cargo_home_rust() {
 if [ "${INSTALL_DRY_RUN:-0}" = 1 ]; then  # the dry resolve of the header: nothing installed, no stamp, no Rust
     dry=${INSTALL_DRY_RUN_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/install-dry-run.XXXXXX")}
     mkdir -p "$dry"
-    "$python" - "$checkout" > "$dry/requirements.txt" <<'UNION'
+    "$python" - "$checkout" "$extras" > "$dry/requirements.txt" <<'UNION'
 import pathlib, sys, tomllib
 M = pathlib.Path(sys.argv[1])
 def toml(path):
     return tomllib.loads((M / path).read_text()) if (M / path).is_file() else {}
 out = []
-for f in ("rocm.txt", "rocm-thirdparty.txt"):
+extras = [f"rocm-{name}.txt" for name in sys.argv[2].split(",") if name]
+for f in ("rocm.txt", "rocm-thirdparty.txt", *extras):
     path = M / "tokenspeed-kernel/python/requirements" / f
     for line in (path.read_text().splitlines() if path.is_file() else []):
         line = line.strip()
@@ -196,7 +210,7 @@ set -x
 # tokenspeed-kernel-amd must be present before tokenspeed-kernel resolves its ROCm requirements.
 "$python" -m pip install --force-reinstall --no-deps "${editable[@]}" ./tokenspeed-kernel-amd
 TOKENSPEED_KERNEL_BACKEND=rocm TOKENSPEED_KERNEL_GIT_SHA="$rev" \
-    "$python" -m pip install "${editable[@]}" ./tokenspeed-kernel/python
+    "$python" -m pip install "${editable[@]}" "$kernel"
 "$python" -m pip install ./tokenspeed-scheduler
 "$python" -m pip install --force-reinstall --no-deps ./tokenspeed-scheduler
 # Older checkouts predate tokenspeed-engine.
@@ -212,11 +226,11 @@ rustc_version=$({ command -v rustc > /dev/null && rustc --version; } 2>/dev/null
 # The compiled packages' metadata names no commit, so stamp what they were built from beside them:
 # tokenspeed-build.json in the interpreter's purelib (HEAD and the compiled directories' git status),
 # which manage_server.py run records in run.json as tokenspeed_build.
-"$python" - "$checkout" "$rev" "$RUSTUP_TOOLCHAIN" "$rustc_version" <<'STAMP'
+"$python" - "$checkout" "$rev" "$RUSTUP_TOOLCHAIN" "$rustc_version" "$extras" <<'STAMP'
 import datetime, json, subprocess, sys, sysconfig
 from pathlib import Path
 checkout, rev, *rust = sys.argv[1:]
-toolchain, rustc = (rust + ["", ""])[:2]
+toolchain, rustc, extras = (rust + ["", "", ""])[:3]
 compiled = [d for d in ("tokenspeed-scheduler", "tokenspeed-engine") if (Path(checkout) / d).is_dir()]
 status = subprocess.run(["git", "-C", checkout, "status", "--porcelain", "--", *compiled], check=True,
                         capture_output=True, text=True).stdout.splitlines()
@@ -224,6 +238,7 @@ stamp = Path(sysconfig.get_paths()["purelib"]) / "tokenspeed-build.json"
 stamp.write_text(json.dumps({"schema_version": 1, "checkout": checkout, "head": rev, "compiled": compiled,
                              "compiled_changes": status, "python": sys.executable,
                              "rust_toolchain": toolchain or None, "rustc": rustc or None,
+                             "kernel_extras": [name for name in extras.split(",") if name],
                              "installed_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")},
                             indent=1) + "\n")
 print(f"stamped {stamp}: {rev}, {len(status)} changed path(s) in {', '.join(compiled) or 'no compiled package'}")

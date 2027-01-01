@@ -345,6 +345,59 @@ class DryRunTest(unittest.TestCase):
             self.assertFalse((root / "purelib" / "tokenspeed-build.json").exists())
 
 
+class KernelExtrasTest(unittest.TestCase):
+    """INSTALL_KERNEL_EXTRAS (r23-product of run 20261230T144710Z-f9355b889c: the EP8 decode candidate's
+    tokenspeed-kernel[ep8-decode] extra, which the installer could not install): the kernel installs with the extras,
+    the dry run resolves their requirement files, the stamp records them; an unknown extra stops before any install."""
+
+    def run_install(self, root: Path, extras: str | None, dry: bool) -> tuple[subprocess.CompletedProcess, Path]:
+        checkout = fake_checkout(root, "exit 0\n")
+        (checkout / "tokenspeed-kernel/python/requirements/rocm-ep8-decode.txt").write_text(
+            "amd-aiter==0.1.31.post1\nflydsl==0.5.5\n")
+        env = {**stub_environment(root, checkout), "PIP_INSTALLS_OK": "1"}
+        (root / "stub-bin" / "cargo").write_text('#!/bin/bash\necho "cargo 1.0.0 (stub)"\n')
+        if dry:
+            env.update(INSTALL_DRY_RUN="1", INSTALL_DRY_RUN_DIR=str(root / "dry"))
+        if extras is not None:
+            env["INSTALL_KERNEL_EXTRAS"] = extras
+        done = subprocess.run(["bash", str(HERE / "install.sh"), str(checkout)], env=env, text=True,
+                              capture_output=True)
+        return done, checkout
+
+    def kernel_installs(self, root: Path) -> list[str]:
+        return [c for c in (root / "calls").read_text().splitlines() if "tokenspeed-kernel/python" in c]
+
+    def test_the_kernel_installs_with_its_extras_and_the_stamp_names_them(self) -> None:
+        for extras, spec, stamped in ((None, "./tokenspeed-kernel/python", []),
+                                      ("ep8-decode", "./tokenspeed-kernel/python[ep8-decode]", ["ep8-decode"])):
+            with tempfile.TemporaryDirectory() as name:
+                root = Path(name).resolve()
+                done, _ = self.run_install(root, extras, dry=False)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                installs = self.kernel_installs(root)
+                self.assertEqual(len(installs), 1, installs)
+                self.assertTrue(installs[0].endswith(" " + spec), installs)
+                stamp = json.loads((root / "purelib" / "tokenspeed-build.json").read_text())
+                self.assertEqual(stamp["kernel_extras"], stamped)
+
+    def test_the_dry_run_resolves_the_extras_requirements(self) -> None:
+        with tempfile.TemporaryDirectory() as name:
+            root = Path(name).resolve()
+            done, _ = self.run_install(root, "ep8-decode", dry=True)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            union = (root / "dry" / "requirements.txt").read_text().splitlines()
+            self.assertEqual(union[3:6], ["tokenspeed-triton==1.0", "amd-aiter==0.1.31.post1", "flydsl==0.5.5"])
+
+    def test_an_unknown_extra_stops_before_any_install(self) -> None:
+        for extras in ("ep9-decode", "ep8-decode,,x", "EP8"):
+            with tempfile.TemporaryDirectory() as name:
+                root = Path(name).resolve()
+                done, _ = self.run_install(root, extras, dry=False)
+                self.assertEqual(done.returncode, 2, done.stderr)
+                self.assertFalse((root / "calls").exists() and [c for c in (root / "calls").read_text().splitlines()
+                                                                if c.startswith("python3 -m pip")])
+
+
 class RustToolchainTest(unittest.TestCase):
     """INSTALL_RUST_TOOLCHAIN (default stable): rustup's --default-toolchain and RUSTUP_TOOLCHAIN for the install, and
     the stamp records it and `rustc --version` (the stable channel moved from rustc 1.100.1 to 1.101.0 between two
