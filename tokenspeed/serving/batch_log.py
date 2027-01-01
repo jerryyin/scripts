@@ -15190,6 +15190,8 @@ def _link_delivery(req, work, times, attempt, client, clocks, windows):
         cause = max((k for k in ("deadline", "satisfied", "rollback", "deadline_expired") if k in clocks["gates"]),
                     key=clocks["gates"].get, default="unknown")
         work["join_" + cause] = 1
+    if clocks["received_during"] is None:  # a link-only fixture without lifecycle timing (r8-kit)
+        raise ValueError("credit record lacks received_during: its lifecycle timing is missing")
     work["receive_" + clocks["received_during"]] = 1
     work["admit_" + _observer_window(windows, times["admit"])] = 1
     work["finish_" + _observer_window(windows, times["finish"])] = 1
