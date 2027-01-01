@@ -284,6 +284,14 @@ Check first that timing events survive graph capture on your stack (`profiling/g
 then measure with as few timed layers as possible (`STRIDE`): every timed layer adds its markers'
 cost to the step, so compare the instrumented step with the clean one (`overhead`) before using it.
 
+### DP8EP8 Petit decode traces
+
+Run `kernel_components.py --trace` with `--parts parts-ts-dp8ep8.json`. The map's `petit_decode` check applies to Stage12 decode graphs with mega or shifted mHC seams. The same seam follows both attention and MoE. Between seams the reader requires the model's normalization and attention in order, then Stage12 before Combine and one shared activation in either queue order. The target opens at initialization and closes before chain verification. The draft block must follow stop conditions. Both models end at a plain post. Only complete sequences of 40 selected-attention layers and three dense draft layers receive ordinals.
+
+`classify_by_parts` keeps target `layer` at 0 through 39, with −1 elsewhere. Inside the draft block it adds `draft_layer` 0 through 2. The head and draft tail have neither model's ordinal. In `--skew-json`, each default selector has target launches 0 through 39 and draft launches 40 through 42. Launch 0 keeps its separate first group. A cut before the draft with distinct existing selected-attention positions keeps those positions. When a label spans multiple consumers or the draft block is present, a partial or conflicting sequence leaves the model rows at −1 with `layer_ambiguous` set and excludes those rows from positional skew pairing. The ordinary trace keeps their durations and parts. This check uses each rank's local graph before joint typing, so mixed rounds must still be excluded from decode comparisons.
+
+Run the focused tests from this directory with `python3 -B -m pytest -p no:cacheprovider -q test_kernel_components.py -k 'ts_dp8ep8 or petit_ep or vllm_dep8 or trace_collective_peer_wait or collective_skew_arrival_wait or symbol_booking'`.
+
 ### DP8EP8 fused decode traces
 
 Use `kernel_components.py --trace` with `--parts parts-ts-dp8ep8.json`. The map's `fused_ep8` option enables the EXPERIMENT layout on steps with fused expert symbols. A step starts at preparation. Target layers start at `_mhc_init_kernel` and at a post-MoE mHC seam after the exchange and shared path. This includes the Gluon post, mega and shifted seams and the fused post-mix seam. The same seam after attention stays in the current layer. The collapse with final norm opens the head. Stop conditions belong to verification and the following launches belong to DSpark. The target window builder runs in preparation. The draft's window, router and expert launches stay in DSpark.

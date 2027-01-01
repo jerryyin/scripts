@@ -1625,6 +1625,84 @@ def test_ts_dp8ep8_fused_model_and_collectives(tmp_path):
     assert [(x["collective"], x["layer"]) for x in only["launches"]] == [("mine", -1)]
 
 
+def _petit_decode(seam):
+    names = ["fused_decode_input_prep_kernel", "_mhc_init_kernel"]
+    for draft, count in ((False, 40), (True, 3)):
+        if draft:
+            names += ["_verify_chain_target_sampled_kernel", "_apply_stop_conditions_kernel", "_dspark_block_kernel"]
+        for i in range(count):
+            if i:
+                names.append("gluon_mhc_post_gfx950" if i == 1 and not draft else seam)
+            names += (["_rmsnorm_fp8_group32_ue8m0", "gluon_dsv41_dense_prefill_sparse_k32_gfx950"] if draft else
+                      ["_rmsnorm_fp8_group32_swa_insert", "gluon_dsv41_selected_attention_waves_gfx950"])
+            names += [seam, "_sqrt_softplus_topk_kernel"]
+            # The shared expert runs on a different queue.
+            pair = ["MegaMoEStage12", "_silu_and_mul_fp8_group32_ue8m0"]
+            names += (pair if i % 2 else pair[::-1]) + ["MegaMoECombine"]
+        names.append("gluon_mhc_post_gfx950")
+    return names + ["_block_step_kernel"]
+
+
+@pytest.mark.parametrize("seam", ["gluon_mega_mhc_gfx950", "gluon_mhc_shifted_post_pre_norm_gfx950"])
+def test_ts_dp8ep8_petit_ordinals(seam):
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    names = _petit_decode(seam)
+    rows = _parts(_rows(names), spec)[0]
+    for prefix in ("_rmsnorm_fp8", "gluon_dsv41_", "_silu_and_mul", "MegaMoEStage12", "MegaMoECombine"):
+        anchors = [r for r in rows if r["kernel"].startswith(prefix)]
+        assert [r["layer"] for r in anchors] == list(range(40)) + [-1] * 3
+        assert [r.get("draft_layer") for r in anchors] == [None] * 40 + [0, 1, 2]
+        assert all(r["part"] == "DSpark draft" for r in anchors[-3:])
+    assert [r["layer"] for r in rows if r["kernel"] == seam][:4] == [0, 1, 2, 2]
+    assert all(r["layer"] == -1 for r in rows[names.index("_verify_chain_target_sampled_kernel") - 1:])
+    assert all("draft_layer" not in r for r in rows[-2:])
+    old = _parts(_rows(names), dict(spec, petit_decode=False))[0]
+    for r, o in zip(rows, old, strict=True):
+        assert {k: v for k, v in r.items() if k not in ("layer", "draft_layer")} == {
+            k: v for k, v in o.items() if k != "layer"}
+
+
+@pytest.mark.parametrize("fault", ["missing", "reordered", "duplicate", "unknown", "stop", "partial"])
+def test_ts_dp8ep8_petit_ordinals_ambiguous(fault):
+    names = _petit_decode("gluon_mega_mhc_gfx950")
+    i = names.index("gluon_dsv41_selected_attention_waves_gfx950")
+    if fault == "missing":
+        names.remove("_silu_and_mul_fp8_group32_ue8m0")
+    elif fault == "reordered":
+        names[i - 1], names[i] = names[i], names[i - 1]
+    elif fault == "duplicate":
+        names.insert(i, names[i])
+    elif fault == "unknown":
+        names[i + 1] = "unknown_seam"
+    elif fault == "stop":
+        names.remove("_apply_stop_conditions_kernel")
+    else:
+        names = names[:-4]
+    rows = _parts(_rows(names), os.path.join(HERE, "parts-ts-dp8ep8.json"))[0]
+    assert all(r["layer"] == -1 and "draft_layer" not in r for r in rows)
+    assert all(r["layer_ambiguous"] for r in rows if r["kernel"].startswith("MegaMoE"))
+
+
+def test_ts_dp8ep8_petit_ordinals_skew(tmp_path):
+    names = _petit_decode("gluon_mega_mhc_gfx950")
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    path = tmp_path / "1_kernel_trace.csv"
+    for complete in (True, False):
+        if not complete:
+            names.remove("_verify_chain_target_sampled_kernel")
+        _write_rocprof(path, [(i * 200_000, i * 200_000 + 100_000, n, agent)
+                              for agent in ("Agent 1", "Agent 2") for i, n in enumerate(names + names[:1])])
+        for selectors in (None, ("combine=^MegaMoECombine$",)):
+            skew = kc.collective_skew([str(path)], spec, selectors, min_steps=1)
+            name = "combine" if selectors else "MegaMoECombine"
+            launches = [r for r in skew["launches"] if r["collective"] == name]
+            if complete:
+                assert [r["layer"] for r in launches] == list(range(40)) + [-1] * 3
+                assert [r["launch"] for r in launches[-3:]] == [40, 41, 42]
+            else:
+                assert not launches
+
+
 def test_ts_dp8ep8_parts_mix_round():
     """parts-ts-dp8ep8.json (hybrid): a TokenSpeed DP8EP8 Mix round (one eager forward of prompt and decode rows, symbols as
     traced by r9-c-trace at 8ff75853) opens at compute_position_kernel (its _prep_tape_kernel merges into it), its target
