@@ -298,7 +298,7 @@ def test_sparse_mla_prefill_main_gives_aiter_its_dirs_and_records_it(tmp_path, m
 
 
 def test_wo_a_served_route_and_atoms() -> None:
-    # vLLM's _o_proj: the amd_kernels grouped GEMM with its MXFP8 epilogue at 1-1,024 rows, AITER's batched GEMM
+    # The wo_a-only route: the amd_kernels grouped GEMM with its MXFP8 epilogue at 1-1,024 rows, AITER's batched GEMM
     # (BF16) and wo_b's input quantize above
     assert bench.wo_a_served(1) == bench.wo_a_served(450) == bench.wo_a_served(1024) == "grouped-mxfp8"
     assert bench.wo_a_served(1025) == bench.wo_a_served(22408) == "aiter-bmm+out-quant"
@@ -340,6 +340,164 @@ def test_wo_a_parse_cases_and_layout() -> None:
     assert math.isclose(L["bound_bf16_us"], max(mem, L["flops"] / 2516e12 * 1e6))
     assert math.isclose(L["bound_bf16_achievable_us"], max(mem / 0.79, L["flops"] / 2516e12 * 1e6))
     assert L["bound_bf16_term"] == "hbm" and bench.wo_a_layout(31083)["bound_bf16_term"] == "matrix"
+
+
+def test_o_proj_decode_cases_and_exclusions() -> None:
+    a = bench.parse_args(["o-proj", "--rows", "768,769,786,804"])
+    assert [c["rows"] for c in a.cases] == [768, 769, 786, 804]
+    assert (a.seed, a.samples, a.warmup, a.flush_mib, a.device_time) == (7401, 30, 5, 512, "off")
+    assert bench.describe(a)["case"] == "o-proj-m768"
+    assert a.layout["flops"] == 2 * 768 * (8 * 1024 * 4096 + 5120 * 8192)
+    assert a.layout["attention_codes"] == [768, 32768] and a.layout["attention_scales"] == [768, 1024]
+    assert a.layout["wo_a_scales"] == [8, 32, 128] and a.layout["wo_b_block_scales"] == [160, 256]
+    for args in ("0", "1", "64", "768,1025", "769 --part served", "786 --entry aiter", "804 --no-check"):
+        with pytest.raises(SystemExit):
+            bench.parse_args(["o-proj", "--rows", *args.split()])
+
+
+@pytest.mark.parametrize("m,block,expected", [
+    *[(m, None, ["grouped-mxfp8", "aiter"]) for m in (65, 720, 738, 756, 768)],
+    *[(m, None, ["grouped-bf16", "mxfp8_e4m3_quantize_shuffled", "decode"]) for m in (769, 786, 804, 1024)],
+    (786, "dense", ["grouped-mxfp8", "aiter"]), (804, "prepare", ["grouped-mxfp8", "aiter"]),
+    (786, "grouped", ["aiter-bmm", "out-quant", "aiter"]),
+    (768, "runtime", None), (786, "bf16", None), (768, "tuning", None), (786, "scales", None),
+    (786, "width", None),
+    (768, "dtype", None), (804, "strides", None), (804, "row", None), (804, "output", None),
+])
+def test_o_proj_caller(monkeypatch, m, block, expected) -> None:
+    """Use tensor metadata only. The blocker gets attention codes, the linear gets the grouped result."""
+    torch = pytest.importorskip("torch")
+    fp8, bf16 = torch.float8_e4m3fn, torch.bfloat16
+    calls, queries = [], []
+
+    def tensor(rows, cols, dtype=fp8):
+        return torch.empty((rows, cols), device="meta", dtype=dtype)
+
+    x = tensor(m, 32768, bf16 if block == "dtype" else fp8)
+    if block == "strides":
+        x = tensor(32768, m).T
+    xs = tensor(m, 1023 if block == "scales" else 1024, torch.uint8)
+    wa, wa_sh = tensor(8192, 4096), tensor(8192, 4096)
+    sa = tensor(256, 128, torch.uint8).view(8, 32, 128)
+    wb, wb_sh, sb = tensor(5120, 8192), tensor(5120, 8192), tensor(160, 256, torch.uint8)
+    codes, scales = tensor(m, 8192), tensor(m, 256, torch.uint8)
+    z = tensor(m, 32768 if block == "width" else 8192, bf16)
+    monkeypatch.setattr(bench, "wo_a_inputs", lambda *args: (None, x, xs, wa, wa_sh, sa))
+    monkeypatch.setattr(bench, "mxfp8_block32_weight", lambda *args: (wb, sb))
+
+    class Handle:
+        def __init__(self, name):
+            self.name = name
+
+        def blocker(self, arg, scale=None):
+            assert arg is x and scale is (None if self.name == "dense" else xs)
+            queries.append(self.name)
+            return "declined" if block == self.name else None
+
+        def __call__(self, arg, scale=None):
+            if self.name == "dense":
+                assert arg is z and scale is None
+                calls.append("dense")
+                return tensor(m, 5120, fp8 if block == "output" else bf16)
+            assert arg is x and scale is xs
+            calls.append(self.name)
+            return (codes, scales) if self.name == "grouped" else z
+
+    def prepare(w, s, groups, mxfp8_out=True):
+        assert w is wa_sh and s is sa and groups == 8
+        return Handle("grouped" if mxfp8_out else "bf16")
+
+    def linear(w, s, weight_preshuffled, max_num_tokens):
+        assert w is wb and s is sb and weight_preshuffled is wb_sh and max_num_tokens == 1024
+        return "unavailable" if block == "prepare" else Handle("dense")
+
+    def aiter(c, w, cs, ws, dtype, out):
+        assert c is codes and w is wb_sh and dtype == bf16 and out.shape == (m, 5120)
+        assert cs.dtype == ws.dtype == torch.float8_e8m0fnu and cs.shape == (m, 256) and ws.shape == (160, 256)
+        calls.append("aiter")
+
+    def bmm(c, w, cs, ws, dtype):
+        assert c.shape == (m, 8, 4096) and w.shape == (8, 1024, 4096)
+        assert cs.shape == (m, 8, 128) and ws is sa and dtype == bf16
+        calls.append("bmm")
+        return z.view(m, 8, 1024)
+
+    def quant(t):
+        assert t.shape == (m, 8192) and t.dtype == bf16
+        calls.append("quant")
+        return codes, scales
+
+    def shuffle(w, layout):
+        assert w is wb and layout == (16, 16)
+        return wb_sh
+
+    _stub_module(monkeypatch, "amd_kernels.gemm", available=lambda: block != "runtime",
+                 prepare_mxfp8_grouped_gemm=prepare, prepare_mxfp8_linear=linear)
+    _stub_module(monkeypatch, "amd_kernels.gemm.mxfp8_common", reference=None)
+    _stub_module(monkeypatch, "amd_kernels.gemm.mxfp8_grouped_g8_n1024_k4096", reference=None)
+    row = ("common", 1024, True, ("other" if block == "row" else "decode", 128))
+    _stub_module(monkeypatch, "amd_kernels.gemm.mxfp8_n5120_k8192", kernel=types_ns(
+        LINEAR=[row], row=lambda table, m: table[0], common_config=lambda fields: types_ns(tile_m=fields[1])))
+    _stub_module(monkeypatch, "aiter", gemm_a8w8_blockscale_bpreshuffle=aiter)
+    _stub_module(monkeypatch, "aiter.ops.shuffle", shuffle_weight=shuffle)
+    _stub_module(monkeypatch, "aiter.ops.gemm_op_a8w8", get_mxscale_bpreshuffle_config=lambda *args: {"row": 1})
+    _stub_module(monkeypatch, "aiter.ops.batched_gemm_op_a8w8", batched_gemm_a8w8_mxscale_bpreshuffle=bmm,
+                 lookup_mxscale_bmm_config=lambda *args, **kw: None if block == "tuning" else {"row": 1})
+    _stub_module(monkeypatch, "vllm.model_executor.layers.quantization.utils.mxfp8_utils", mxfp8_e4m3_quantize=quant)
+    monkeypatch.setattr(torch, "Generator", lambda device: types_ns(manual_seed=lambda seed: seed))
+    a = bench.parse_args(["o-proj", "--rows", str(m)])
+    if expected is None:
+        with pytest.raises(ValueError, match="o-proj:"):
+            bench.build_call(a, torch, "meta")[0]()
+        return
+    run, check, record = bench.build_call(a, torch, "meta")
+    assert callable(check) and calls == [] and record["atoms"] == expected
+    intermediate, out = run()
+    assert out.shape == (m, 5120) and out.dtype == bf16
+    if block == "grouped":
+        assert queries == ["grouped"] and calls == ["bmm", "quant", "aiter"]
+        assert record["wo_a_blocker"] == "declined"
+    elif expected[-1] == "aiter":
+        assert queries == (["grouped", "dense"] if block == "dense" else ["grouped"])
+        assert calls == ["grouped", "aiter"] and intermediate[0] is codes
+        assert record["wo_b_blocker"] == {"dense": "declined", "prepare": "unavailable", None: "not queried"}[block]
+    else:
+        assert queries == ["grouped", "dense", "bf16"] and calls == ["bf16", "dense"] and intermediate is z
+        padded = 1024 if m == 1024 else 896
+        assert record["shuffled_codes"] == [padded, 8192] and record["shuffled_scales"] == [padded, 256]
+
+
+@pytest.mark.parametrize("codes", [True, False])
+def test_o_proj_check_uses_independent_chain(codes) -> None:
+    torch = pytest.importorskip("torch")
+    x, weight, scales = torch.tensor([[1., 2.]]), torch.tensor([[1., 3.]]), torch.ones(1, 1)
+
+    def product(t, w, s):
+        assert s.shape == (32, 1)
+        return t @ w.T
+
+    ref = types_ns(COS_MIN=0.99999, REL_L2_MAX=1e-3, QUANT_REL_L2_MAX=5e-3,
+                   grouped_gemm_reference=lambda c, e, w, s: c, quantize_mxfp8=lambda t: (t, scales),
+                   dequantize_mxfp8=lambda c, e: c, mxfp8_linear_reference=product,
+                   mxfp8_gemm_reference=lambda c, e, w, s: product(c, w, s))
+
+    def check(t, result):
+        return bench.o_proj_check(ref, ref, x, scales, weight, scales, weight, scales,
+                                  (t, scales) if codes else t, torch.tensor([[result]]))
+    assert check(x, 7.)["ok"]
+    wrong = check(x * 2, 14.)
+    assert not wrong["ok"] and wrong["wo_b"]["ok"] and wrong["composed"]["max_abs"] == 7.
+    assert not check(x, 8.)["wo_b"]["ok"]
+
+
+def test_o_proj_failed_stage_never_reaches_capture(monkeypatch) -> None:
+    a = bench.parse_args(["o-proj", "--rows", "786", "--warmup", "0"])
+    timing = types_ns(l2_flush=lambda size: None, graph_capture=lambda call: pytest.fail("timed a failed case"))
+    torch = types_ns(cuda=types_ns(synchronize=lambda: None))
+    monkeypatch.setattr(bench, "o_proj_call", lambda *args: (lambda: None, lambda out: {"ok": False}, {"atoms": []}))
+    result = bench.time_one(a, torch, None, timing)
+    assert result["check"] == {"ok": False} and result["timing"].startswith("not timed")
+    assert "samples_us" not in result and "p50_us" not in result
 
 
 def test_wo_a_main_checks_then_times_each_case_eager_or_replayed(tmp_path, monkeypatch) -> None:
@@ -973,9 +1131,11 @@ def test_every_subcommand_help_states_the_images_route() -> None:
         bench.served_route("nothing")
 
 
-# describe() of every case of earlier commands, json.dumps in insertion order, SHA-256 as at toolkit d70cec7e (before
-# the image fa6a0f2b changes): the options added since leave these results byte for byte as they were
+# SHA-256 of describe() in insertion order. The first wo-a case is from 55143fd9 before o-proj, the others
+# from d70cec7e before the image fa6a0f2b changes.
 EARLIER_RESULT_HEADS = [
+    ("41c7c3973b4505809dfe64b8028d3dfaa963f122cf23f378472035b3e8a3bda8",
+     "wo-a --rows 1,720,738,756,768,769,786,804,1024,1025"),
     ("9a15051ef7c9a2b347aa948c3b147d9581d29baf7cb76757d5fd7e4edca6721d",
      "sparse-mla"),
     ("4ab96ef571990e89102bc8d541361edf905438bb2c9254c98ba930c5a52fb882",

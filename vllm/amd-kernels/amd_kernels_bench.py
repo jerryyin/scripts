@@ -31,7 +31,12 @@ to p90, at most 762, in TokenSpeed's served hours: r1-shapes) and what the bench
   wo-a                route wo_a (akr_mla.wo_a -> amd_kernels.gemm.prepare_mxfp8_grouped_gemm, MXFP8 out) at 1-1,024
                       rows; route wo_b replaces wo_a's MXFP8 epilogue + AITER's wo_b with wo_a's BF16 output + the
                       dense entry from 769 rows (WO_B_MIN_ROWS); above 1,024 rows rocm_mxfp8_wo_a_bmm. Timed:
-                      grouped-mxfp8, grouped-bf16, aiter-bmm, the quantizes. Not timed: the wo_b dense entry.
+                      wo_a only ("served" selects grouped-mxfp8 through 1,024), never the wo_b multiply.
+  o-proj              rocm.py _o_proj with wo_a and wo_b enabled, TP=1, no codes request or reduce-scatter.
+                      Timed: synthetic inverse-rotated MXFP8 input through BF16 wo_b. At 65-768 rows grouped
+                      MXFP8 feeds AITER. At 769-1,024 eligible rows grouped BF16 feeds the prepared dense entry
+                      including shuffled quantization. Excludes attention, rotation and input quantization.
+                      Refuses possible fused mhc_wo_b rows (1-64) and non-decode sizes.
   dense-gemm          route dense_gemm (akr_attn.dense_gemm / indexer_wq_b -> akr_routes.mxfp8_linear ->
                       prepare_mxfp8_linear on the stock linear's preshuffled weight) and wq_b, where the prepared
                       linear's blocker (_rows_blocker) takes the rows; else AITER's stock GEMM. Timed: the stock call
@@ -166,7 +171,8 @@ The image ships amd_kernels without its benchmark scripts; this times its entrie
                        _rocm_mxfp8_block32_gemm_quant_impl);
         input-quant    vLLM's mxfp8_e4m3_quantize of the BF16 input [M, 32,768] (vLLM fuses it upstream; the
                        launch a producer without that fusion would add);
-      and "served" is vLLM's sequence at M: grouped-mxfp8 up to 1,024 rows, aiter-bmm+out-quant above (default).
+      and "served" (default) selects the wo_a-only sequence: grouped-mxfp8 up to 1,024 rows, aiter-bmm+out-quant
+      above. It does not model the preceding wo_a_wo_b decision. Use o-proj for the composed projection.
       --timing graph (default) times graph replays, eager one eager call a sample (vLLM's prompt step runs eagerly
       in the served Mix pass), each after the L2 flush. --check compares each SEQ's output (dequantized when MXFP8)
       with two FP32 references on the same inputs, rounded to BF16: "kernel", the product of the dequantized codes
@@ -179,6 +185,14 @@ The image ships amd_kernels without its benchmark scripts; this times its entrie
       wo_a_layout (FLOPs 2 x M x 8 x 4,096 x 1,024; bytes of the BF16 and the FP8 forms) and its bound at the
       peaks and achievable fractions decode_floor.py uses (--hbm-tbps 8.0 x --hbm-achievable 0.79, --bf16-tflops
       2,516, --fp8-tflops 5,033).
+  amd_kernels_bench.py o-proj --rows M[,M...] [common options]
+      The standalone output projection on gfx950. Uses wo-a's prepared input and weight and dense-gemm's seeded
+      block weight (seed + M) for wo_b. The route record names the actual calls and any preparation or row
+      blocker. A declined dense entry leaves grouped codes for AITER. If grouped output itself is declined,
+      the stock batched GEMM, row-major quantizer and AITER run. Only the pinned preshuffled layouts are
+      supported. Every row is checked before timing against the image's grouped and dense torch references.
+      "composed" compares against the independent chain, "wo_b" against the actual intermediate. Only the
+      individual entries have published tolerances. A failed stage check leaves the case untimed.
   amd_kernels_bench.py dense-gemm --n N --k K --rows M[,M...] [--entry aiter|akr-linear|akr-gemm]
                        [--check-rows R] [common options]
       One MXFP8 dense projection of vLLM's DeepSeek V4.1 ROCm model (a 32 x 32 block-scaled E4M3 weight [N, K],
@@ -258,8 +272,8 @@ The image ships amd_kernels without its benchmark scripts; this times its entrie
       is compared by "device". "device" holds "error" instead when a replay count does not match.
 
 Timing (profiling/dist_timing.py), one path for every subcommand (time_one): --warmup eager calls, each after an L2
-flush, then (a subcommand that checks its output: wo-a --check, dense-gemm, router, mhc unless --no-check) one more
-call whose output is checked against the reference ("check" in the JSON), then the call captured as a graph
+flush, then (wo-a --check, o-proj, dense-gemm, router, mhc unless --no-check) one more call whose output is
+checked against the reference ("check" in the JSON), then the call captured as a graph
 (graph_capture) and --samples replays (wo-a --timing eager: --samples eager calls), each after an untimed
 --flush-mib MiB flush (time_calls before=l2_flush()), CUDA/HIP events. A subcommand's comma lists (prefill-indexer
 --start/--part; --rows and the variants of the --rows subcommands) are cases timed one after the other in one
@@ -286,7 +300,8 @@ HEADS, HEAD_DIM = 64, 512          # sparse_mla_decode_fp8kv_h64_d512_rot64
 INDEXER_TOPK, INDEXER_CANDIDATES, INDEXER_PAGE = 512, 2048, 64
 
 
-SUBCOMMANDS = ("sparse-mla", "sparse-mla-prefill", "indexer", "prefill-indexer", "wo-a", "dense-gemm", "router", "mhc")
+SUBCOMMANDS = ("sparse-mla", "sparse-mla-prefill", "indexer", "prefill-indexer", "wo-a", "o-proj", "dense-gemm",
+               "router", "mhc")
 
 
 def served_route(name: str) -> str:
@@ -594,6 +609,9 @@ def mxfp8_block_weight_bytes(n: int, k: int, groups: int = 1) -> int:
 
 
 WO_A_GROUPS, WO_A_N, WO_A_K = 8, 1024, 4096
+WO_B_N, WO_B_K = 5120, WO_A_GROUPS * WO_A_N
+WO_B_MIN_ROWS = 769  # akr_mla.wo_a_wo_b, independent of dense-gemm's own coverage
+WO_B_POSTMIX_MAX_ROWS = 64  # mxfp8_common.postmix._ROWS[(5120, 8192, False)]
 WO_A_ATOMS = ("grouped-mxfp8", "grouped-bf16", "aiter-bmm", "out-quant", "input-quant")
 WO_A_GROUPED_MAX_ROWS = 1024  # amd_kernels' MAX_M and akr_routes.MAX_ROWS (image fa6a0f2b)
 # decode_floor.py's MI355X defaults
@@ -613,7 +631,7 @@ def wo_a_parts(text: str) -> list[str]:
 
 
 def wo_a_served(m: int) -> str:
-    """vLLM's wo_a sequence at m rows (rocm.py _o_proj): the amd_kernels grouped MXFP8 GEMM with its MXFP8 epilogue
+    """The wo_a-only sequence (ignores wo_a_wo_b): the amd_kernels grouped MXFP8 GEMM with its MXFP8 epilogue
     up to 1,024 rows, else AITER's batched GEMM (BF16) and wo_b's input quantize."""
     if m < 1:
         raise ValueError("rows must be >= 1")
@@ -722,6 +740,19 @@ def dense_gemm_layout(m: int, n: int, k: int) -> dict:
     return {"rows": m, "n": n, "k": k, "weight_bytes": w_bytes, "activation_bytes": x_bytes, "out_bytes": out_bytes,
             "bytes": w_bytes + x_bytes + out_bytes, "flops": 2 * m * n * k,
             "weight_scale_shape": [n // MX_BLOCK, k // MX_BLOCK]}
+
+
+def o_proj_layout(m: int) -> dict:
+    """Standalone decode projection, with no attention producer or fused postmix."""
+    if not WO_B_POSTMIX_MAX_ROWS < m <= WO_A_GROUPED_MAX_ROWS:
+        raise ValueError(f"o-proj: unsupported {m} rows (1..{WO_B_POSTMIX_MAX_ROWS} may fuse wo_b into postmix, "
+                         f"above {WO_A_GROUPED_MAX_ROWS} outside decode)")
+    a, b = wo_a_layout(m), dense_gemm_layout(m, WO_B_N, WO_B_K)
+    width = WO_A_GROUPS * WO_A_K
+    return {"rows": m, "attention_codes": [m, width], "attention_scales": [m, width // MX_BLOCK],
+            "wo_a_weight": [WO_B_K, WO_A_K], "wo_a_scales": [WO_A_GROUPS, WO_A_N // MX_BLOCK, WO_A_K // MX_BLOCK],
+            "wo_b_weight": [WO_B_N, WO_B_K], "wo_b_block_scales": b["weight_scale_shape"],
+            "output_bf16": [m, WO_B_N], "flops": a["flops"] + b["flops"]}
 
 
 def router_layout(m: int) -> dict:
@@ -931,6 +962,10 @@ def parse_args(argv=None):
     w.add_argument("--check", dest="reference_check", action="store_true",
                    help="error of each SEQ against the FP32 references")
     common(w, 7401)
+    o = sub.add_parser("o-proj", description=SERVED + served_route("o-proj"),
+                       help="decode wo_a through BF16 wo_b, from prepared attention codes and scales")
+    row_counts(o)
+    common(o, 7401)
     g = sub.add_parser("dense-gemm", description=SERVED + served_route("dense-gemm"),
                         help="vLLM's MXFP8 dense projection (aiter stock call or amd_kernels entry)")
     g.add_argument("--n", type=int, required=True, help="weight rows N (output features)")
@@ -1022,7 +1057,7 @@ def parse_args(argv=None):
     return a
 
 
-ROW_KERNELS = ("wo-a", "dense-gemm", "router", "mhc")
+ROW_KERNELS = ("wo-a", "o-proj", "dense-gemm", "router", "mhc")
 
 
 def prefill_indexer_step_args(ap, a):
@@ -1060,6 +1095,8 @@ def row_cases(a) -> list[dict]:
             raise ValueError(f"--timing takes graph or eager (got {bad or a.timings})")
         return [{"rows": m, "part": seq, "timing_mode": t, "atoms": wo_a_atoms(seq, m), "layout": wo_a_layout(m)}
                 for m in a.rows_list for seq in a.parts for t in a.timings]
+    if a.kernel == "o-proj":
+        return [{"rows": m, "layout": o_proj_layout(m)} for m in a.rows_list]
     if a.kernel in ("dense-gemm", "router"):
         if a.check_rows < 1:
             raise ValueError("--check-rows >= 1")
@@ -1085,6 +1122,8 @@ def case_name(a) -> str:
     r<ratio>-c<chunk>-s<start>[-source]; sparse-mla-prefill's p<ratio>-t<tokens>-n<requests>[-shared][-qbf16]."""
     if a.kernel == "wo-a":
         return f"w{a.rows}-{a.part}-{a.timing_mode}"
+    if a.kernel == "o-proj":
+        return f"o-proj-m{a.rows}"
     if a.kernel == "dense-gemm":
         return f"{a.entry}-m{a.rows}-n{a.n}-k{a.k}"
     if a.kernel == "router":
@@ -1131,6 +1170,7 @@ def describe(a) -> dict:
     are there), "case" for every subcommand but indexer, and the layout. The subcommand's argparse key is also named
     "kernel"; it goes under "subcommand" so it does not overwrite the entry."""
     entry = ("vLLM wo_a: " + " + ".join(a.atoms) if a.kernel == "wo-a" else
+             "vLLM _o_proj (wo_a + wo_b)" if a.kernel == "o-proj" else
              DENSE_ENTRY_NAMES[a.entry] if a.kernel == "dense-gemm" else
              ROUTER_PART_NAMES[a.part] if a.kernel == "router" else
              "amd_kernels.norm.mhc_post_pre_rmsnorm" if a.kernel == "mhc" and a.mhc_path == "seam" else
@@ -1901,6 +1941,130 @@ def dense_gemm_call(a, torch, dev):
     return call, check, record
 
 
+def o_proj_check(grouped_ref, ref, codes, scales, wa, sa, wb, sb, z, out):
+    """Check both entries against their own inputs, and the chain from the original codes independently."""
+    def stage(got, want, limit):
+        stats = error_stats([(got, want)])
+        return {**stats, "cos_min": ref.COS_MIN, "rel_l2_max": limit,
+                "ok": stats["cos"] >= ref.COS_MIN and stats["rel_l2"] <= limit}
+
+    rows = sb.repeat_interleave(MX_BLOCK, dim=0)
+    expected = grouped_ref.grouped_gemm_reference(codes, scales, wa, sa)
+    if isinstance(z, tuple):
+        first = stage(ref.dequantize_mxfp8(*z), ref.dequantize_mxfp8(*ref.quantize_mxfp8(expected)),
+                      grouped_ref.QUANT_REL_L2_MAX)
+        dense = ref.mxfp8_gemm_reference(*z, wb, rows)
+    else:
+        first = stage(z, expected, grouped_ref.REL_L2_MAX)
+        dense = ref.mxfp8_linear_reference(z, wb, rows)
+    second = stage(out, dense, ref.REL_L2_MAX)
+    composed = ref.mxfp8_linear_reference(expected, wb, rows)
+    return {"wo_a": first, "wo_b": second, "ok": first["ok"] and second["ok"],
+            "composed": error_stats([(out, composed)])}
+
+
+def o_proj_call(a, torch, dev):
+    """Pinned _o_proj with both routes enabled, one TP rank, no codes request or reduce-scatter."""
+    import amd_kernels.gemm as gemm
+    from amd_kernels.gemm.mxfp8_common import reference as ref
+    from amd_kernels.gemm.mxfp8_grouped_g8_n1024_k4096 import reference as grouped_ref
+    from aiter import gemm_a8w8_blockscale_bpreshuffle
+    from aiter.ops.batched_gemm_op_a8w8 import lookup_mxscale_bmm_config
+    from aiter.ops.gemm_op_a8w8 import get_mxscale_bpreshuffle_config
+    from aiter.ops.shuffle import shuffle_weight
+
+    m, n, k = a.rows, WO_B_N, WO_B_K
+    layout = a.layout
+    if not gemm.available():
+        raise ValueError("o-proj: unsupported runtime, requires gfx950 with FlyDSL")
+    # rocm_native._flydsl_fallback and rocm_aiter_ops.is_mxfp8_block32_bpreshuffle_gemm_tuned
+    for probe in (1, 8192):
+        if not lookup_mxscale_bmm_config(WO_A_GROUPS, probe, WO_A_N, WO_A_K, w_scale_block="32x32",
+                                          bpreshuffle=True) or not get_mxscale_bpreshuffle_config(probe, n, k, "32x32"):
+            raise ValueError(f"o-proj: unsupported AITER preshuffle (missing 32x32 tuning at M={probe})")
+    _, codes, scales, wa, wa_sh, sa = wo_a_inputs(a, torch, dev)
+    gen = torch.Generator(device=dev).manual_seed(a.seed + m)
+    wb, sb = mxfp8_block32_weight(torch, n, k, gen, dev)
+    wb_sh = shuffle_weight(wb, layout=(16, 16))
+
+    def require(name, value, shape, dtype):
+        if (list(value.shape) != shape or value.dtype != dtype or not value.is_contiguous()
+                or value.device != codes.device):
+            raise ValueError(f"o-proj: expected contiguous {name} {shape} {dtype} on {codes.device}")
+
+    fp8 = torch.float8_e4m3fn
+    require("attention codes", codes, layout["attention_codes"], fp8)
+    require("attention scales", scales, layout["attention_scales"], torch.uint8)
+    require("wo_a weight", wa_sh, layout["wo_a_weight"], fp8)
+    require("wo_a scales", sa, layout["wo_a_scales"], torch.uint8)
+    require("wo_b weight", wb_sh, layout["wo_b_weight"], fp8)
+    require("wo_b scales", sb, layout["wo_b_block_scales"], torch.uint8)
+
+    grouped = gemm.prepare_mxfp8_grouped_gemm(wa_sh, sa, WO_A_GROUPS)
+    reason = grouped if isinstance(grouped, str) else grouped.blocker(codes, scales)
+    record = {"experiment": "isolated output projection", "wo_a_blocker": reason,
+              "wo_b_min_rows": WO_B_MIN_ROWS, "wo_b_blocker": "not queried",
+              "excluded": "attention, inverse RoPE and input quantization"}
+    dense = None
+    if reason is not None:
+        # Both routes decline. With preshuffled weights _o_proj falls through to AITER's batched GEMM.
+        from vllm.model_executor.layers.quantization.utils.mxfp8_utils import mxfp8_e4m3_quantize
+        bmm_row = lookup_mxscale_bmm_config(WO_A_GROUPS, m, WO_A_N, WO_A_K, w_scale_block="32x32", bpreshuffle=True)
+        if not bmm_row:
+            raise ValueError(f"o-proj: unsupported AITER wo_a at {m} rows")
+        record["bmm_row"] = {key: str(value) for key, value in bmm_row.items()}
+        stock = argparse.Namespace(rows=m, seed=a.seed, atoms=["aiter-bmm"], reference_check=False)
+        bmm, _, _ = wo_a_call(stock, torch, dev)
+        grouped = None
+    elif m >= WO_B_MIN_ROWS:
+        dense = gemm.prepare_mxfp8_linear(wb, sb, weight_preshuffled=wb_sh, max_num_tokens=WO_A_GROUPED_MAX_ROWS)
+        # Only the blocker sees the attention width. The call gets [M, 8192].
+        record["wo_b_blocker"] = dense if isinstance(dense, str) else dense.blocker(codes)
+        if record["wo_b_blocker"] is not None:
+            dense = None
+
+    if dense is not None:
+        grouped = gemm.prepare_mxfp8_grouped_gemm(wa_sh, sa, WO_A_GROUPS, mxfp8_out=False)
+        problem = grouped if isinstance(grouped, str) else grouped.blocker(codes, scales)
+        if problem is not None:
+            raise ValueError(f"o-proj: unsupported grouped BF16 entry: {problem}")
+        from amd_kernels.gemm.mxfp8_n5120_k8192 import kernel
+        row = kernel.row(kernel.LINEAR, m)
+        if not row or row[0] != "common" or not row[2] or row[3][0] != "decode":
+            raise ValueError(f"o-proj: unsupported dense row {row}")
+        tile = kernel.common_config(row[3]).tile_m
+        padded = math.ceil(m / tile) * tile
+        record.update(atoms=["grouped-bf16", "mxfp8_e4m3_quantize_shuffled", "decode"],
+                      dense_row=row, shuffled_codes=[padded, k],
+                      shuffled_scales=[math.ceil(padded / 32) * 32, k // MX_BLOCK])
+    else:
+        row = get_mxscale_bpreshuffle_config(m, n, k, "32x32")
+        if not row:
+            raise ValueError(f"o-proj: unsupported AITER wo_b at {m} rows")
+        record["aiter_row"] = {key: str(value) for key, value in row.items()}
+        record["atoms"] = ["grouped-mxfp8", "aiter"] if grouped is not None else ["aiter-bmm", "out-quant", "aiter"]
+
+    def run():
+        z = grouped(codes, scales) if grouped is not None else bmm()
+        if dense is not None or grouped is None:
+            require("wo_a BF16", z, [m, k], torch.bfloat16)
+        if dense is not None:
+            out = dense(z)
+        else:
+            xc, xs = z if grouped is not None else mxfp8_e4m3_quantize(z)
+            require("wo_b codes", xc, [m, k], fp8)
+            require("wo_b scales", xs, [m, k // MX_BLOCK], torch.uint8)
+            out = torch.empty((m, n), dtype=torch.bfloat16, device=dev)
+            gemm_a8w8_blockscale_bpreshuffle(xc, wb_sh, xs.view(torch.float8_e8m0fnu), sb.view(torch.float8_e8m0fnu),
+                                             torch.bfloat16, out=out)
+        require("wo_b BF16", out, layout["output_bf16"], torch.bfloat16)
+        return z, out
+
+    def check(outputs):
+        return o_proj_check(grouped_ref, ref, codes, scales, wa, sa, wb, sb, *outputs)
+    return run, check, record
+
+
 def topk_contract(torch, logits, bias, top_k: int, scale: float):
     """The sqrt-softplus top-k's torch contract: (ids int64 [M, k], weights FP32 [M, k]), ties to the lower id."""
     scores = torch.where(logits > 20.0, logits, torch.nn.functional.softplus(logits)).sqrt()
@@ -2128,9 +2292,9 @@ def mhc_check(a, torch, x, out) -> dict:
 
 BUILDERS = {"sparse-mla": "sparse_mla_call", "sparse-mla-prefill": "sparse_mla_prefill_call",
             "indexer": "indexer_call", "prefill-indexer": "prefill_indexer_call", "wo-a": "wo_a_call",
-            "dense-gemm": "dense_gemm_call", "router": "router_call", "mhc": "mhc_call"}
+            "o-proj": "o_proj_call", "dense-gemm": "dense_gemm_call", "router": "router_call", "mhc": "mhc_call"}
 # the subcommands that import aiter: aiter_private_dirs with --cache-dir
-AITER_KERNELS = ("prefill-indexer", "sparse-mla-prefill", "wo-a", "dense-gemm", "router", "mhc")
+AITER_KERNELS = ("prefill-indexer", "sparse-mla-prefill", "wo-a", "o-proj", "dense-gemm", "router", "mhc")
 
 
 def build_call(a, torch, dev):
@@ -2196,6 +2360,8 @@ def time_one(a, torch, dev, dist_timing):
             torch.cuda.synchronize()
             checked["check"] = check(out)
             del out
+            if a.kernel == "o-proj" and not checked["check"]["ok"]:
+                return {**describe(a), **record, **checked, "timing": "not timed: failed stage check"}
     timing = "graph replay, L2 flush before each, CUDA/HIP events"
     if getattr(a, "timing_mode", "graph") == "eager":
         replay = call
