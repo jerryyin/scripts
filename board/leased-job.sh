@@ -67,7 +67,8 @@
 #   rc                   exit status of gpu-lease: the command's, 75 not admitted, 124 stopped as idle,
 #                        130 stopped by `gpu-lease stop` or a signal; with GPU_LEASE_SETS, the granted set's
 #                        gpu-lease, or with none granted 75 unless a candidate exited with another status
-#                        than 0 or 75 (then the last such)
+#                        than 0 or 75 (then the last such), or 128 + the signal's number when TERM, INT or
+#                        HUP stopped the wait (the candidates are stopped and these records still written)
 #   lease-status-waiting.txt   with GPU_LEASE_WAIT_STATUS_EVERY_S=N only: every N s while the job waits a
 #                        `=== <UTC>` line and `gpu-lease status` (`gpu-lease status exit <n>` after it when it
 #                        fails; `no gpu-lease at <path>` without one), each sample appended whole (one cut short by
@@ -261,12 +262,19 @@ else
             "${lock[@]}" env HIP_VISIBLE_DEVICES="$s" "$here/gpu-job.sh" "$rec" "$@" &
         pids+=("$!"); set_of[$!]=$s; dir_of[$!]=$d
     done
-    trap 'kill -TERM "${pids[@]}" 2>/dev/null || true' TERM INT HUP
+    # A stop while waiting (TERM to the whole process group, as a worker's cutoff sends) ends the candidates and
+    # still writes the records below: the killed sleep must not end the script under errexit (r21-gate of run
+    # 20261230T144710Z-f9355b889c exited 143 with no rc, release or wait file).
+    stopped=""
+    for sig in TERM INT HUP; do
+        # shellcheck disable=SC2064  # the signal's exit status is fixed here, per signal
+        trap "stopped=\$((128 + $(kill -l "$sig"))); kill -TERM \"\${pids[@]}\" 2>/dev/null || true" "$sig"
+    done
     while [ ! -s "$win/gpus" ]; do
         alive=""
         for p in "${pids[@]}"; do kill -0 "$p" 2>/dev/null && alive=1; done
         [ -n "$alive" ] || break
-        sleep "${GPU_LEASE_POLL:-2}"
+        sleep "${GPU_LEASE_POLL:-2}" || true
     done
     if [ -s "$win/gpus" ]; then
         granted=$(cat "$win/gpus"); winner=""
@@ -281,6 +289,7 @@ else
     else
         rc=75
         for p in "${pids[@]}"; do st=0; wait "$p" || st=$?; [ "$st" = 75 ] || [ "$st" = 0 ] || rc=$st; done
+        [ -z "$stopped" ] || rc=$stopped
     fi
     trap - TERM INT HUP
 fi
