@@ -1513,6 +1513,118 @@ TS_DP8EP8_LAYER = [
 ]
 
 
+# DP8EP8 decode. Keep the type and operation tokens that distinguish the two scans, adds and copies.
+FUSED_TARGET = "moe_fused_ep8x48_a8w4_h5120_i2304_bm128_g1_tn256_kw1_pf2_r3_g2_tn256_pf3_r3_nd128_nw256_w8_fp8in"
+FUSED_DRAFT = "moe_fused_ep8x16_top3_a8w4_h5120_i2304_bm64_g1_tn256_kw1_pf2_r4_g2_tn256_pf3_r6_nd128_nw256_w8_fp8in"
+FUSED_INSERT = "rope_fp8_kv_insert_h64_d512_rot64_p64"
+FUSED_MLA = "sparse_mla_decode_hg64_p2_mxfp8"
+SLOT_LIST = [
+    "arange_cuda_out(", "CompareFunctor<long>", "compare_scalar_kernel<int>", "BitwiseAndFunctor<bool>",
+    "direct_copy_kernel_cuda(", "sum_functor<int, int, int>", "scan_config_selector<int>", "FillFunctor<int>",
+    "__amd_rocclr_copyBuffer", "converting_copy_kernel_cuda<bool, long>", "init_lookback_scan_state_kernel<",
+    "scan_config_selector<long>", "CUDAFunctorOnSelf_add<long>", "arange_cuda_out(",
+    "elementwise_kernel_manual_unroll<128, 4, at::native::gpu_kernel_impl<at::native::CUDAFunctor_add<long>",
+    "vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<long>", "where_kernel_impl(",
+    "_cuda_scatter_gather_internal_kernel<true, at::native::OpaqueType<4>, long>::operator()<at::native::TensorAssign>",
+]
+
+
+@pytest.mark.parametrize("seam", ["gluon_mhc_post_gfx950", "gluon_mega_mhc_gfx950",
+                                  "gluon_mhc_shifted_post_pre_norm_gfx950", "mhc_seam_h5120_rt1_ks5_w8_post_mx"])
+def test_ts_dp8ep8_fused_layers(seam):
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    tail = ["grouped_mxfp8_g8_n1024_k4096_t96x128x128_w1x2_nb3_sk1_bd2_xcd2_q", seam,
+            "router_gemm_bf16_h5120_e384_t48x48_s8_w1_c5_x81_ws", "router_sqrtsoftplus_top6_e384_s8_padding",
+            "_dispatch_topk_ids_hashed_kernel", "_record_expert_load_kernel", FUSED_TARGET, "gluon_mm_mxfp8_gfx950",
+            "_silu_and_mul_fp8_group32_ue8m0", "CUDAFunctor_add<c10::BFloat16>"]
+    names = (["fused_decode_input_prep_kernel", "_decode_window_kernel", "_mhc_init_kernel", FUSED_INSERT]
+             + SLOT_LIST + [FUSED_MLA] + tail + [seam, FUSED_INSERT] + SLOT_LIST * 2 + [FUSED_MLA + "_x"] + tail
+             + [seam, "_swa_rope_insert", "gluon_dsv41_selected_attention_waves_gfx950"] + tail
+             + ["mhc_post_collapse_rmsnorm_h5120_post", "_verify_chain_target_sampled_kernel",
+                "_apply_stop_conditions_kernel", "_dspark_anchors_kernel", "_reference_rmsnorm_kernel",
+                "_decode_window_kernel", "_dispatch_topk_ids_hashed_kernel", "_record_expert_load_kernel",
+                FUSED_DRAFT, "_block_step_kernel"])
+    rows = _parts(_rows(names), spec)[0]
+    p = [r["part"] for r in rows]
+    assert [r["layer"] for r in rows if r["kernel"] == FUSED_TARGET] == [0, 1, 2]
+    assert p[1] == "attention" and p[3] == "KV cache writes"
+    assert p[4:22] == ["attention window list"] * 18
+    i = names.index(FUSED_MLA + "_x")
+    assert p[i - 36:i] == ["attention extra list"] * 18 + ["attention window list"] * 18
+    for j in (22, i, names.index("gluon_dsv41_selected_attention_waves_gfx950")):
+        assert p[j:j + 3] == ["attention", "dense projections", "norms+elementwise"]
+        assert p[j + 3:j + 10] == ["router"] * 4 + ["routed experts", "shared expert", "shared expert"]
+    assert p[-10:] == ["norms+elementwise", "sampling+verification", "sampling+verification"] + ["DSpark draft"] * 7
+    assert all(r["layer"] == -1 for r in rows[-10:])
+
+
+@pytest.mark.parametrize("seq", [SLOT_LIST[1:], SLOT_LIST * 2, SLOT_LIST[:8] + ["other"] + SLOT_LIST[9:],
+                                 SLOT_LIST[:14] + SLOT_LIST[14:16][::-1] + SLOT_LIST[16:]])
+def test_ts_dp8ep8_fused_list_needs_complete_sequence(seq):
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    names = (["_mhc_init_kernel", FUSED_INSERT] + seq + [FUSED_MLA, FUSED_INSERT] + SLOT_LIST + [FUSED_MLA + "_x",
+             FUSED_TARGET, "_apply_stop_conditions_kernel", FUSED_DRAFT] + SLOT_LIST)
+    rows = _parts(_rows(names), spec)[0]
+    assert not any(r["part"].endswith(" list") for r in rows)
+    assert all(r["part"] == "other" for r in rows[2:2 + len(seq)])
+    assert all(r["part"] == "DSpark draft" for r in rows[-18:])
+
+
+def test_ts_dp8ep8_fused_list_requires_one_queue_and_identical_passes():
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    names = ["_mhc_init_kernel", FUSED_INSERT] + SLOT_LIST * 2 + [FUSED_MLA + "_x", FUSED_TARGET]
+    for key, value in (("queue", "2"), ("kernel", "other_arange_cuda_out(")):
+        rows = _rows(names)
+        rows[2][key] = value
+        got = _parts(rows, spec)[0]
+        assert {r["part"] for r in got[2:-2]} == {"other"}
+
+
+def test_ts_dp8ep8_fused_interleaved_selection_table():
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    names = (["_mhc_init_kernel", FUSED_INSERT] + SLOT_LIST[:4] + ["_selection_table_active_kernel"]
+             + SLOT_LIST[4:6] + ["direct_copy_kernel_cuda("] + SLOT_LIST[6:] + [FUSED_MLA, FUSED_TARGET])
+    for lane in ("4", "", "2"):
+        rows = _rows(names)
+        for i, row in enumerate(rows):
+            row["queue"] = lane if i in (6, 9) else "2"
+        got = _parts(rows, spec)[0]
+        assert got[6]["part"] == got[9]["part"] == "other"
+        assert [r["kernel"] for r in got if r["part"] == "attention window list"] == (SLOT_LIST if lane == "4" else [])
+
+
+def test_ts_dp8ep8_fused_model_and_collectives(tmp_path):
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    coll = re.compile(spec["collective_kernel"])
+    assert coll.search(FUSED_TARGET) and coll.search(FUSED_DRAFT)
+    assert not any(coll.search(n) for n in ("op_" + FUSED_TARGET, FUSED_TARGET.replace("x48", "x480"),
+                                           FUSED_DRAFT.replace("top3", "top6"), "moe_fused_ep8x49"))
+    names = ["fused_decode_input_prep_kernel", "_mhc_init_kernel", "gluon_dsv41_selected_attention_waves_gfx950",
+             FUSED_TARGET, "_apply_stop_conditions_kernel", "_dspark_anchors_kernel", FUSED_DRAFT]
+    bad = names.copy()
+    bad[3], bad[-1] = bad[-1], bad[3]
+    rows = _parts(_rows(bad), spec)[0]
+    assert rows[3]["part"] == rows[-1]["part"] == "other"
+    path = tmp_path / "1_kernel_trace.csv"
+    ks = []
+    for agent in (1, 2):
+        for j, name in enumerate(names + names[:1]):
+            t = j * 200_000
+            ks.append((t + (agent - 1) * 10_000, t + 100_000, name, f"Agent {agent}"))
+    _write_rocprof(path, ks)
+    res = kc.trace_windows([str(path)], spec, min_steps=1, step_records={"decode-only"})
+    a, b = res["step_records"]
+    assert a["parts"][kc.PEER_WAIT] == pytest.approx(.02)
+    for rec in (a, b):
+        assert sum(rec["parts"].values()) == pytest.approx(rec["kernel_ms"])
+        assert sum(rec["parts_share"].values()) == pytest.approx(rec["busy_ms"])
+    skew = kc.collective_skew([str(path)], spec, min_steps=1)
+    assert {(x["collective"], x["layer"]) for x in skew["launches"]} == {("target", 0), ("draft", -1)}
+    assert skew["chains"] == []
+    only = kc.collective_skew([str(path)], spec, ("mine=^moe_fused_ep8x16_",), min_steps=1)
+    assert [(x["collective"], x["layer"]) for x in only["launches"]] == [("mine", -1)]
+
+
 def test_ts_dp8ep8_parts_mix_round():
     """parts-ts-dp8ep8.json (hybrid): a TokenSpeed DP8EP8 Mix round (one eager forward of prompt and decode rows, symbols as
     traced by r9-c-trace at 8ff75853) opens at compute_position_kernel (its _prep_tape_kernel merges into it), its target

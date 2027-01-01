@@ -361,15 +361,61 @@ def rope_site(prev, phase):
     return "aux: compressor + indexer chain"
 
 
-def classify(rows):
-    """rows: dicts with 'kernel' (in GPU start order). Adds 'component' and 'layer' (-1 outside target layers)."""
+# The EP8 fused exchange includes dispatch, both expert GEMMs and combine. Slot counts and top-k
+# identify the models on this layout. Only the DP8EP8 hybrid map opts in.
+FUSED_EP8 = {
+    name: re.compile(rf"^moe_fused_ep8x{layout}_a8w4_h5120_i2304_bm(?:64|128)_")
+    for name, layout in (("target", "48"), ("draft", "16_top3"))
+}
+FUSED_POST = {"gluon_mega_mhc_gfx950", "gluon_mhc_shifted_post_pre_norm_gfx950", "mhc_seam_h5120_rt1_ks5_w8_post_mx"}
+FUSED_INSERT = "rope_fp8_kv_insert_h64_d512_rot64_p64"
+FUSED_MLA = "sparse_mla_decode_hg64_p2_mxfp8"
+# ragged_slots in amd_reference_decode.py: form the validity mask, scan counts, scan live slots,
+# assign offsets and scatter. The same copies, fills and adds occur outside this sequence.
+SLOT_OPS = (
+    "arange_cuda_out(", "CompareFunctor<long>", "compare_scalar_kernel<int>", "BitwiseAndFunctor<bool>",
+    "direct_copy_kernel_cuda(", "sum_functor<int, int, int>", "scan_config_selector<int>", "FillFunctor<int>",
+    "__amd_rocclr_copyBuffer", "converting_copy_kernel_cuda<bool, long>", "init_lookback_scan_state_kernel<",
+    "scan_config_selector<long>", "CUDAFunctorOnSelf_add<long>", "arange_cuda_out(",
+    "elementwise_kernel_manual_unroll<128, 4, at::native::gpu_kernel_impl<at::native::CUDAFunctor_add<long>",
+    "vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<long>", "where_kernel_impl(",
+    "_cuda_scatter_gather_internal_kernel<true, at::native::OpaqueType<4>, long>::operator()<at::native::TensorAssign>",
+)
+
+
+def _slot_lists(rows, insert, consumer):
+    """Label only a complete insert-to-attention sequence. The optional extra list is packed first."""
+    names = ["attention window list"]
+    if rows[consumer]["kernel"] == FUSED_MLA + "_x":
+        names.insert(0, "attention extra list")
+    span = rows[insert + 1:consumer]
+    queue = rows[consumer].get("queue")
+    if queue != rows[insert].get("queue") or any(bool(r.get("queue")) != bool(queue) for r in span):
+        return
+    # An auxiliary selection-table copy can interleave with the first window conversion.
+    if queue:
+        span = [r for r in span if r["queue"] == queue]
+    ops = SLOT_OPS * len(names)
+    if len(span) != len(ops) or not all(op in r["kernel"] for op, r in zip(ops, span)):
+        return
+    if len(names) == 2 and any(a["kernel"] != b["kernel"] for a, b in zip(span, span[len(SLOT_OPS):])):
+        return
+    for j, r in enumerate(span):
+        r["component"] = names[j // len(SLOT_OPS)]
+
+
+def classify(rows, fused_ep8=False):
+    """Add component and layer (-1 outside target layers) to rows in GPU start order.
+    fused_ep8 selects the DP8EP8 fused decode boundaries and list sequences."""
     region, phase, layer, engram = "glue", None, -1, False
     site = None  # the last GEMM or prompt-row attention of the target region (ROPE_SITE_RULE)
-    for r in rows:
+    insert = None
+    for i, r in enumerate(rows):
         n = r["kernel"]
         if region == "glue" and n.startswith("_mhc_init_kernel"):
             region, phase, layer = "target", "pre_attn", 0
-        elif region == "target" and n.startswith("_reference_rmsnorm_kernel"):
+        elif region == "target" and (n.startswith("_reference_rmsnorm_kernel") or
+                                     (fused_ep8 and n == "mhc_post_collapse_rmsnorm_h5120_post")):
             region = "head"
         elif region == "target" and n.startswith("_apply_stop_conditions_kernel"):
             # TokenSpeed main 0eb81a54 and later: the target's final norm is fused into its last mHC collapse and its
@@ -382,10 +428,17 @@ def classify(rows):
             continue
         # a layer opens at the mHC post after the previous layer's MoE all-reduce, or at K1 (it folds that post in)
         if region == "target" and phase in ("moe_ar", "ep_combined") and (
-                n.startswith("gluon_mhc_post") or RX["k1"].search(n)):
+                n.startswith("gluon_mhc_post") or RX["k1"].search(n) or (fused_ep8 and n in FUSED_POST)):
             layer, phase = layer + 1, "pre_attn"
         comp = None
-        if region == "glue":
+        if fused_ep8 and n.startswith("moe_fused_ep8x"):
+            if region == "target" and FUSED_EP8["target"].match(n):
+                comp, phase = "routed MoE", "ep_combined"
+            elif region == "draft" and FUSED_EP8["draft"].match(n):
+                comp = "DSpark draft (+tail)"
+            else:
+                comp = "unresolved"
+        elif region == "glue":
             comp = "step glue (prep, metadata, embed)"
         elif region == "head":
             comp = "head + sampling/accept glue"
@@ -396,7 +449,17 @@ def classify(rows):
         else:
             if RX["engram_open"].search(n):
                 engram = True
-            if engram or RX["engram"].search(n):
+            if fused_ep8 and n == FUSED_INSERT:
+                comp, phase, insert = "KV write (SWA insert)", "kv", i
+            elif fused_ep8 and n in (FUSED_MLA, FUSED_MLA + "_x"):
+                if insert is not None:
+                    _slot_lists(rows, insert, i)
+                comp, phase, insert = "sparse MLA", "mla", None
+            elif fused_ep8 and n in ("_record_expert_load_kernel", "_dispatch_topk_ids_hashed_kernel") and phase == "moe":
+                comp = "router / top-k"
+            elif fused_ep8 and n in ("_iris_mxfp8_row_gather_kernel", "_normalized_dot_gate_kernel"):
+                comp = "Engram"
+            elif engram or RX["engram"].search(n):
                 comp = "Engram"
                 if RX["engram_close"].search(n):
                     engram = False
@@ -436,6 +499,16 @@ def classify(rows):
                 comp = "post-MoE add + all-reduce"
             elif phase in ("moe", "petit_pre", "ep_combined") and RX["shared"].search(n):
                 comp = "shared expert"
+            elif fused_ep8 and n == "rmsnorm_dual_mxfp8_q1280_kv512":
+                comp, phase = "qkv_a (+q/kv norm)", "qproj"
+            elif fused_ep8 and n == "_index_key_norm_rope_scatter":
+                comp = "aux: compressor + indexer chain"
+            elif fused_ep8 and RX["ar"].search(n):
+                comp = "communication"
+            elif fused_ep8 and not (RX["mhc"].search(n) or n.startswith((
+                    "gluon_mm_", "Cijk_", "flydsl_mxfp8_", "grouped_mxfp8_g8_n1024_k4096_", "_rmsnorm_fp8",
+                    "gluon_rmsnorm_fp8"))):
+                comp = "unresolved"
             elif phase in ("mla", "wo") and not RX["mhc"].search(n):
                 comp, phase = "wo_a/wo_b + attn all-reduce", "wo"
             elif RX["mhc"].search(n):
@@ -453,13 +526,12 @@ def classify(rows):
         r["component"] = comp
         if region == "target" and RX["rope_site"].search(n):
             site = n
-        r["layer"] = layer if comp not in ("step glue (prep, metadata, embed)", "head + sampling/accept glue",
-                                           "DSpark draft (+tail)") else -1
+        r["layer"] = layer if region == "target" else -1
     # the seam after the last layer's all-reduce (mHC post + collapse before the final norm) opens no layer
     with_mla = {r["layer"] for r in rows if r["component"] in ("sparse MLA", K2_MONO)}
     for r in rows:
         if r["layer"] >= 0 and r["layer"] not in with_mla:
-            r["component"], r["layer"] = "head + sampling/accept glue", -1
+            r["component"], r["layer"] = ("unresolved" if fused_ep8 else "head + sampling/accept glue"), -1
     return rows
 
 
@@ -532,8 +604,16 @@ def classify_by_parts(rows, parts):
         classify_symbols(rows, d.get("regions", ()))
         for region in d.get("position_regions", ()):
             sub = [r for r in rows if r["component"] == region]
+            fused = d.get("fused_ep8") and any(r["kernel"].startswith("moe_fused_ep8x") for r in rows)
             if sub:
-                classify(sub)
+                classify(sub, fused)
+            if fused:
+                for r in rows:
+                    if r["component"] == "prep":
+                        if r["kernel"].startswith("moe_fused_ep8x"):
+                            r["component"] = "unresolved"
+                        elif sub and r["kernel"] == "_decode_window_kernel":
+                            r["component"] = "target window"
         return rows
     return classify(rows)
 
@@ -1075,10 +1155,10 @@ def step_rows(kernels):
     """A step's kernels as kernel_components rows (offset from the step's first start, idle gap before each)."""
     t0, last_end, rows = kernels[0]["start"], kernels[0]["start"], []
     for k in kernels:
-        rows.append(dict(kernel=k["kernel"], dur_us=(k["end"] - k["start"]) / 1e3, offset_us=(k["start"] - t0) / 1e3,
-                         gap_us=max(0.0, (k["start"] - last_end) / 1e3), grid_wg=k["grid_wg"], wg_size=k["wg_size"],
-                         vgpr=k["vgpr"], accum_vgpr=k["accum_vgpr"], lds_static_bytes=k["lds_static_bytes"],
-                         scratch_bytes=k["scratch_bytes"]))
+        rows.append(dict(kernel=k["kernel"], queue=k.get("queue"), dur_us=(k["end"] - k["start"]) / 1e3,
+                         offset_us=(k["start"] - t0) / 1e3, gap_us=max(0.0, (k["start"] - last_end) / 1e3),
+                         grid_wg=k["grid_wg"], wg_size=k["wg_size"], vgpr=k["vgpr"], accum_vgpr=k["accum_vgpr"],
+                         lds_static_bytes=k["lds_static_bytes"], scratch_bytes=k["scratch_bytes"]))
         last_end = max(last_end, k["end"])
     return rows
 
@@ -1466,8 +1546,9 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
                     rec["start_utc_epoch"] = ks[0]["start"] / 1e9 + clock_offset
                 records.append(rec)
             for ki, (r, k) in enumerate(zip(rows, ks)):
-                if coll_rx is not None and coll_rx.search(r["kernel"]):
+                if coll_rx is not None and r["component"] != "unresolved" and coll_rx.search(r["kernel"]):
                     colls.append(dict(start=k["start"], end=k["end"], part=r["part"], type=t, kernel=r["kernel"],
+                                      fused=spec.get("fused_ep8") and r["kernel"].startswith("moe_fused_ep8x"),
                                       rec=rec, share=shares[ki] if rec is not None else None))
                 a["parts"][r["part"]] += r["dur_us"] / 1e3
                 a["part_kernels"][r["part"]] += 1
@@ -1521,6 +1602,8 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
         entry["_colls"] = colls
         result.append(entry)
     split_collective_wait(result, peer_tol_us, own_end_rx)
+    if spec.get("fused_ep8"):
+        order = order + sorted({p for w in result for a in w["by_type"].values() for p in a["parts"]} - set(order))
     out = dict(windows=result, parts_rows=order, anchor=anchor, step_types=[t[0] for t in types] + [tdefault])
     if step_records is not None:
         for rec in records:
@@ -1585,7 +1668,8 @@ def split_collective_wait(entries, tol_us=1000.0, per_rank_end=None):
                     best = None
                     while j < len(lst) and lst[j][0] <= c["end"] + tol_us * 1e3:
                         g = f["_colls"][lst[j][1]]
-                        if g["part"] == c["part"] and (not own or g["kernel"] == c["kernel"]) and \
+                        same_symbol = own or c.get("fused") or g.get("fused")
+                        if g["part"] == c["part"] and (not same_symbol or g["kernel"] == c["kernel"]) and \
                                 (best is None or abs(g["end"] - c["end"]) < abs(best["end"] - c["end"])):
                             best = g
                         j += 1
@@ -2860,12 +2944,13 @@ def late_split_markdown(ls, top=12, slope_top=30):
     return L
 
 
-def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_gap_s=1.0, min_steps=3,
+def collective_skew(paths, spec, collectives=None, anchor=None, window_gap_s=1.0, min_steps=3,
                     clock_offset=None, rounds_log=None, tol_us=50.0, windows=None, log_lag=0, agent_ranks=None,
                     verify_rows=6, chunk=None, pad_ladder=None, rows_spread=False, static_split=False, loads=None,
                     launch_layers=False, late_split=False, arrival_ranks=False, late_rank_work=False):
     """--collective-skew: the arrival skew of collective launches across the DP ranks' traces (see the module doc).
-    collectives: ("NAME=REGEX", ...). Pairs each rank's launch with the other ranks' launch it overlaps in time (a
+    collectives: ("NAME=REGEX", ...), replacing the default Petit and map-specific selectors.
+    Pairs each rank's launch with the other ranks' launch it overlaps in time (a
     collective that synchronises the ranks holds all of them at once; tol_us widens each interval for the GPUs' clock
     error), then per instance: arrival skew (last start - first start), each rank's wait for the last arriver (last
     start - own start), its time after the last arrival (own end - last start), split_collective_wait's peer wait
@@ -2899,6 +2984,12 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
     typed, anchor, _ = typed_steps(agents, spec, anchor, window_gap_s, min_steps, "--collective-skew", windows)
     positional = parts_classifier(spec) in ("position", "hybrid")
     tdefault = spec.get("step_type_default", "decode-only")
+    chain_ends = SKEW_DEFAULT if collectives is None else collectives
+    if collectives is None:
+        collectives = SKEW_DEFAULT
+        if spec.get("fused_ep8") and any(k["kernel"].startswith("moe_fused_ep8x")
+                                         for ks in agents.values() for k in ks):
+            collectives = tuple(f"{name}={rx.pattern}" for name, rx in FUSED_EP8.items()) + SKEW_DEFAULT
     colls = [(c.split("=", 1)[0], re.compile(c.split("=", 1)[1])) for c in collectives]
     own_end_rx = re.compile(spec["collective_per_rank_end"]) if spec.get("collective_per_rank_end") else None
     tol = tol_us * 1e3
@@ -2921,6 +3012,8 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
             occ = defaultdict(int)
             for r, k in zip(t["rows"], t["ks"]):
                 c = next((n for n, rx in colls if rx.search(k["kernel"])), None)
+                if r["component"] == "unresolved":
+                    c = None
                 flat.append(dict(start=k["start"], end=k["end"], part=r["part"], layer=r.get("layer", -1), step=si,
                                  kernel=k["kernel"],
                                  coll=c, occ=occ[c] if c else None, stream=k.get("stream", "")))
@@ -3027,7 +3120,9 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                 g["tail"] += mean(lambda a: E[a] - sL)
                 g["late_dur"] += dur[late]
                 g["span_aligned"] += max(E.values()) - sL
-                chain[(wi, c["step"], c["occ"])][name] = (S[early], sL, max(E.values()), t, grp, n * aw)
+                # A fused exchange has no second launch. Never pair target and draft by ordinal.
+                if not (spec.get("fused_ep8") and c["kernel"].startswith("moe_fused_ep8x")):
+                    chain[(wi, c["step"], c["occ"])][name] = (S[early], sL, max(E.values()), t, grp, n * aw)
                 g["skew"].append(sL - S[early])
                 g["sync_gap"].append(min(E.values()) - sL)
                 g["late"][late] += 1
@@ -3156,7 +3251,7 @@ def collective_skew(paths, spec, collectives=SKEW_DEFAULT, anchor=None, window_g
                                            own_part_excess_us_per_instance=g["own_part_excess"] / g["own_end_instances"] / 1e3)
     # the chain from the first collective's last arrival to the last collective's last end, per layer launch (e.g.
     # Petit's Stage1 .. Combine: the whole MoE exchange of the layer once every rank has arrived)
-    first, last = colls[0][0], colls[-1][0]
+    first, last = chain_ends[0].split("=", 1)[0], chain_ends[-1].split("=", 1)[0]
     ch = {}
     for key, v in chain.items():
         if first in v and last in v:
@@ -8010,8 +8105,8 @@ def main():
                     "wait for the last arriver and the last arriver's pre-segment by part, idle and overlap; with "
                     "--rounds-log the late rank against its logged work (--aggregate-windows picks windows)")
     ap.add_argument("--skew-collective", action="append", default=[], metavar="NAME=REGEX",
-                    help="--collective-skew: a collective's launches (repeatable; default Gluon Petit's MegaMoEStage1 and "
-                    "MegaMoECombine)")
+                    help="--collective-skew: replace the defaults (repeatable). Default: Petit's MegaMoEStage1 and "
+                    "MegaMoECombine, plus target and draft fused exchanges on DP8EP8 traces with those kernels")
     ap.add_argument("--skew-tol-us", type=float, default=50.0,
                     help="--collective-skew: widens each launch for pairing across ranks (GPU clock error), us")
     ap.add_argument("--log-lag", type=int, default=0,
@@ -8645,7 +8740,7 @@ def main():
             ap.error("--skew-late-rank-groups NAME=AGENT,...")
         wins = window_set(a.aggregate_windows)
         ar = parse_agent_ranks(a.agent_ranks)
-        res = collective_skew(a.trace, spec, tuple(a.skew_collective) or SKEW_DEFAULT, a.anchor, a.window_gap,
+        res = collective_skew(a.trace, spec, tuple(a.skew_collective) or None, a.anchor, a.window_gap,
                               a.min_steps, a.clock_offset, a.rounds_log, a.skew_tol_us, wins, a.log_lag, ar,
                               chunk=a.chunk,
                               pad_ladder=[int(x) for x in a.pad_ladder.split(",")] if a.pad_ladder else None,
