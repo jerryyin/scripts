@@ -389,10 +389,14 @@ def _slot_lists(rows, insert, consumer):
     if rows[consumer]["kernel"] == FUSED_MLA + "_x":
         names.insert(0, "attention extra list")
     span = rows[insert + 1:consumer]
+    queue = rows[consumer].get("queue")
+    if queue != rows[insert].get("queue") or any(bool(r.get("queue")) != bool(queue) for r in span):
+        return
+    # An auxiliary selection-table copy can interleave with the first window conversion.
+    if queue:
+        span = [r for r in span if r["queue"] == queue]
     ops = SLOT_OPS * len(names)
     if len(span) != len(ops) or not all(op in r["kernel"] for op, r in zip(ops, span)):
-        return
-    if any(r.get("queue") != rows[consumer].get("queue") for r in rows[insert:consumer]):
         return
     if len(names) == 2 and any(a["kernel"] != b["kernel"] for a, b in zip(span, span[len(SLOT_OPS):])):
         return

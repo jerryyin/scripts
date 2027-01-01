@@ -1580,6 +1580,19 @@ def test_ts_dp8ep8_fused_list_requires_one_queue_and_identical_passes():
         assert {r["part"] for r in got[2:-2]} == {"other"}
 
 
+def test_ts_dp8ep8_fused_interleaved_selection_table():
+    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+    names = (["_mhc_init_kernel", FUSED_INSERT] + SLOT_LIST[:4] + ["_selection_table_active_kernel"]
+             + SLOT_LIST[4:6] + ["direct_copy_kernel_cuda("] + SLOT_LIST[6:] + [FUSED_MLA, FUSED_TARGET])
+    for lane in ("4", "", "2"):
+        rows = _rows(names)
+        for i, row in enumerate(rows):
+            row["queue"] = lane if i in (6, 9) else "2"
+        got = _parts(rows, spec)[0]
+        assert got[6]["part"] == got[9]["part"] == "other"
+        assert [r["kernel"] for r in got if r["part"] == "attention window list"] == (SLOT_LIST if lane == "4" else [])
+
+
 def test_ts_dp8ep8_fused_model_and_collectives(tmp_path):
     spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
     coll = re.compile(spec["collective_kernel"])
