@@ -268,4 +268,19 @@ wait "$held" || true
 rc=0; GPU_LEASE_AFTER=x GPU_LEASE_AFTER_POLL_S=1.5 "$here/leased-job.sh" "$t/ra4" true 2> /dev/null || rc=$?
 [ "$rc" -eq 2 ] || fail "A2 usage: rc $rc"
 
+# T1. a set-based request stopped while it waits (TERM to its whole process group, as a worker's cutoff sends) ends
+#     its candidates and still writes its records, exiting 143: r21-gate's stop left no rc, release or wait file
+setsid env FAKE_FREE="" FAKE_WAIT=30 GPU_LEASE_SETS="0,1 2,3" GPU_LEASE_POLL=1 \
+    "$here/leased-job.sh" "$t/rt1" true 2> "$t/errt1" &
+leader=$!
+for _ in $(seq 100); do [ "$(grep -c -- "--job-dir $t/rt1/" "$t/lease.log" || true)" -ge 2 ] && break; sleep 0.1; done
+sleep 0.5
+kill -TERM -- "-$leader"
+rc=0; wait "$leader" || rc=$?
+[ "$rc" -eq 143 ] || fail "T1 exit $rc, expected 143: $(cat "$t/errt1")"
+[ "$(cat "$t/rt1/rc")" = 143 ] || fail "T1 rc file: $(cat "$t/rt1/rc" 2>/dev/null)"
+grep -Eq "$ts_re" "$t/rt1/lock-released-utc" || fail "T1 lock-released-utc missing"
+[ "$(cat "$t/rt1/lock-wait-seconds")" = NA ] || fail "T1 wait: $(cat "$t/rt1/lock-wait-seconds")"
+[ "$(grep -c "stopped 0,1\|stopped 2,3" "$t/lease.log")" -ge 2 ] || fail "T1 candidates not stopped"
+
 echo "test_leased_job.sh: all passed"
