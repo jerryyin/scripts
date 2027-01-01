@@ -921,6 +921,35 @@ def test_trace_windows_step_types(tmp_path):
     assert top[("prefill attention", "prefill")]["dispatches"] == 2
     assert top[("prefill attention", "prefill")]["us_per_dispatch"] == pytest.approx(4.0)
     assert "prefill-carrying" in "\n".join(kc.trace_markdown(res))
+    assert res["dropped_windows"] == []
+
+
+def test_trace_windows_keeps_a_rank_fragment_it_leaves_out(tmp_path):
+    """r13-trace of run 20261230T144710Z-f9355b889c: a dispatch longer than --window-gap split one rank's continuous
+    capture, and the smaller part of it (71197 kernels) was left out of the reduction with only a stderr line."""
+    spec = {"classifier": "symbol", "regions": [{"region": "step", "start": "^prep$"}],
+            "parts": [{"part": "attention", "kernel": "attn"}, {"part": "glue", "kernel": "^prep$"}],
+            "rows": ["attention", "glue"], "default": "other", "anchor": "^prep$"}
+
+    def steps(t, agent, n):
+        out = []
+        for _ in range(n):
+            out += [(t, t + 1000, "prep", agent), (t + 1000, t + 4000, "attn", agent)]
+            t += 10_000
+        return out, t
+
+    ks, _ = steps(0, "Agent 1", 8)
+    first, t = steps(0, "Agent 2", 5)
+    long_end = t + 1_500_000_000                                  # a 1.5 s dispatch, then the rank goes on
+    rest, _ = steps(long_end, "Agent 2", 3)
+    ks += first + [(t, long_end, "attn", "Agent 2")] + rest
+    p = tmp_path / "1_kernel_trace.csv"
+    _write_rocprof(p, sorted(ks))
+    res = kc.trace_windows([str(p)], spec, min_steps=1)
+    assert [(d["agent"], d["window"], d["kernels"]) for d in res["dropped_windows"]] == [("Agent 2", 1, 6)]
+    assert "smaller second window" in res["dropped_windows"][0]["why"]
+    # A window gap longer than the dispatch keeps the capture whole.
+    assert kc.trace_windows([str(p)], spec, window_gap_s=2.0, min_steps=1)["dropped_windows"] == []
 
 
 def test_trace_busy_union_and_aiperf(tmp_path):
