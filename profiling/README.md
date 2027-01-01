@@ -378,15 +378,18 @@ profiling/
 historical and was never updated. If you are reasoning about which compute unit you
 targeted, you are reasoning about the wrong unit.
 
-**ATT traces ONE SIMD of ONE WGP per capture.** Covering all four SIMDs of a single WGP
-therefore takes **four separate captures** (`ATT_SIMD_SELECT=0..3`). A single capture is a
-sample of one SIMD and must not be described as coverage of the WGP.
+**SIMD selection depends on the GPU generation.** On gfx10 and later, `ATT_SIMD_SELECT` is
+the ID of one SIMD in the target WGP. Covering all four takes four separate captures
+with IDs 0 through 3.
 
-On gfx9-family parts (gfx950 included) a capture decoded waves of all four SIMDs of the
-target CU (wave files `se<N>_sm0..3_*`), and an `ATT_SHADER_ENGINE_MASK` with many bits set
-traces the target CU of each of those shader engines in one capture; with many engines the
-decoder may warn `Data Lost ... bandwidth` / `Wave incomplete`, so check those warnings and the
-wave count before trusting totals.
+On gfx9 (including gfx950), the selector is a bitmask for the four SIMDs of the target CU.
+An explicit `ATT_SIMD_SELECT=0` enables none, `1` selects SIMD 0 and `15` enables all four.
+The wrapper exports an explicit value even when it is zero. Leaving it unset lets rocprofv3
+handle the config, so a zero in the archived config alone does not prove that zero was
+exported. Check `ROCPROF_ATT_PARAM_SIMD_SELECT` in `effective_att_environment.txt`.
+Even with all four enabled, the target CU may see no waves. `ATT_SHADER_ENGINE_MASK` selects
+the shader engines whose target CU is traced. With many engines, check for
+`Data Lost ... bandwidth` and `Wave incomplete` warnings before trusting totals.
 
 `ATT_KERNEL_ITERATION_RANGE` counts dispatches per kernel, so `ATT_KERNEL_REGEX='.*'` with one
 range takes that dispatch of every kernel. The rocpd kernel tables of an ATT run can be empty;
@@ -397,19 +400,25 @@ falls through to the gfx10+ default of SIMD 3 even when the config says 0. `prof
 around it by exporting `ROCPROF_ATT_PARAM_SIMD_SELECT` explicitly — if you drive rocprofv3
 yourself, you have to do the same or you will silently decode the wrong SIMD.
 
-**Undecoded dispatches.** rocprofv3 1.4.2 decodes each process's trace inside that process as it
-exits. In some processes every code object then fails to load: the log has
-`disassembly.hpp:246 code: 2 failed: INVALID_ARGUMENT` (`amd_comgr_create_disassembly_info`)
-and `Unable to load codeobj: <dir>/<host>/<pid>_gfx950_code_object_id_N.out`, and that process's
-dispatches are written with `"code": null` in `code.json` and a header-only `stats_*.csv`.
-The wave files of such a dispatch carry no PCs, so nothing can attribute them later; only a new
-capture helps. It is per process, not per file: in a multi-rank capture any number of ranks can
-fail from one run to the next, with byte-identical code objects that decoded in the other ranks
-and that load with `amd_comgr` in a fresh process. The output path's length, a symlinked output
-directory and the comgr cache (`AMD_COMGR_CACHE=0`) do not avoid it. `prof.sh att` lists such dispatches in
-`undecoded_dispatches.txt` and exits 3 (`ATT_ALLOW_UNDECODED=1`: warn and exit 0). Use the
-decoded ranks' dispatches (ranks decode independently, and one steady-state dispatch of a
-symmetric multi-rank kernel is enough for a stage split), or archive the capture and take it again.
+**Undecoded dispatches.** A null `code` in a dispatch's `code.json` and a header-only
+`stats_*.csv` tell you there are no attributed instructions. They do not identify the cause.
+For each null listing, `prof.sh att` reports what it found in that dispatch's UI directory:
+
+- **No wave files** with `"wave_filenames":null` in `filenames.json` means an empty capture.
+  Check placement and SIMD selection. Occupancy and realtime files can still be present.
+- **Wave files present but no instructions attributed** means there is at least one
+  `se*_sm*_sl*_wv*.json`. Check the decoder log. For example, rocprofv3 1.4.2 decodes at
+  process exit and can report `disassembly.hpp:246 code: 2 failed: INVALID_ARGUMENT`
+  (`amd_comgr_create_disassembly_info`) and `Unable to load codeobj`. Those errors can also
+  occur in an empty capture. Waves without program counters cannot be attributed later.
+- **Wave capture unknown** means neither wave files nor an explicit null wave index was found.
+
+`undecoded_dispatches.txt` lists all affected directory names, one per line. The wrapper
+exits 3 by default. `ATT_ALLOW_UNDECODED=1` keeps the warnings and list but exits 0.
+Ranks decode independently. Use the decoded dispatches where representative, or archive
+the capture before trying again. Byte-identical code objects have decoded in other ranks
+and loaded in a fresh process. Changing the output path length, using a symlinked output
+directory and disabling the cache (`AMD_COMGR_CACHE=0`) did not prevent those failures.
 
 **`prof.sh` refuses to start if its output directory already exists.** This is deliberate:
 trace data is never rotated or deleted implicitly. Archive the previous capture before
