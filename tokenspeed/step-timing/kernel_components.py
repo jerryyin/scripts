@@ -103,7 +103,9 @@ by the step types' shares of the side's rank time into one excess share per part
 
 --trace CSV [CSV ...] (instead of STEP_KERNELS.csv) reads rocprofv3 kernel traces (prof.sh trace PROF_TRACE_OUT files,
 <pid>_kernel_trace.csv) of a busy server traced in --collection-period windows: per GPU agent (one DP rank each) it cuts
-the kernels into trace windows (stretches separated by more than --window-gap s without a kernel), each window into
+the kernels into trace windows (stretches separated by more than --window-gap s without a kernel start; a rank window
+left without a joint index, such as the smaller part of a capture a dispatch longer than --window-gap split, is listed
+in the output's "dropped_windows" and on stderr, and a larger --window-gap keeps such a capture whole), each window into
 steps (a step opens at every kernel matching --anchor, else the parts file's "anchor", except within the file's
 "anchor_merge_us" of the previous step's opening), classifies and parts every
 step's kernels as above, and types each step by the parts file's "step_types" (ordered {"type", "kernel" regex}
@@ -1548,13 +1550,15 @@ def joint_step_types(steps_by_agent, default, tol_us=5000.0, peer_type=None):
     return steps_by_agent
 
 
-def typed_steps(agents, spec, anchor=None, window_gap_s=1.0, min_steps=3, mode="--trace", windows=None):
+def typed_steps(agents, spec, anchor=None, window_gap_s=1.0, min_steps=3, mode="--trace", windows=None,
+                dropped_out=None):
     """Pass 1 of a --trace reduction: every rank's windows (split_windows; only window indices in `windows` when given)
     and steps (split_steps, windows with fewer than min_steps dropped), each step's kernels parted (classify_by_parts,
     assign_parts) and typed by the rank's own kernels and shape ("type"), then per window jointly over the ranks with
     the parts file's "step_type_scope": "dp" (joint_step_types), else its own type ("joint_type"). Returns
     ([(agent, window_index, window kernels, steps, [dict(ks, wall, rows, start, type, shape, joint_type)])], the
-    anchor, the step-type rules)."""
+    anchor, the step-type rules). A list `dropped_out` receives each rank window left without a joint window index
+    (aligned_window_indices) as {agent, window, kernels, why}, beside the stderr line each one gets."""
     rules, pdefault, _ = load_parts(spec)
     anchor = anchor or spec.get("anchor")
     if not anchor:
@@ -1572,6 +1576,8 @@ def typed_steps(agents, spec, anchor=None, window_gap_s=1.0, min_steps=3, mode="
     num, dropped = aligned_window_indices(wins, window_gap_s)
     for a, i, nk, why in dropped:
         print(f"{mode}: {a}'s window {i} ({nk} kernels) has no joint window index: {why}", file=sys.stderr)
+        if dropped_out is not None:
+            dropped_out.append(dict(agent=a, window=i, kernels=nk, why=why))
     for agent in sorted(wins):
         for wi, win in zip(num[agent], wins[agent]):
             if wi is None or (windows is not None and wi not in windows):
@@ -1609,7 +1615,9 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
     step_records (a set of joint step types; --step-records): also {"step_records": [...]}, one record per rank-step of
     those types with its own parts (STEP_RECORDS_RULE), the peer wait split as the aggregates split it."""
     _, _, order = load_parts(spec)
-    per, anchor, types = typed_steps(load_rocprof(paths), spec, anchor, window_gap_s, min_steps, "--trace")
+    dropped = []
+    per, anchor, types = typed_steps(load_rocprof(paths), spec, anchor, window_gap_s, min_steps, "--trace",
+                                     dropped_out=dropped)
     coll_rx = re.compile(spec["collective_kernel"]) if spec.get("collective_kernel") else None
     own_end_rx = re.compile(spec["collective_per_rank_end"]) if spec.get("collective_per_rank_end") else None
     tdefault = spec.get("step_type_default", "decode-only")
@@ -1716,6 +1724,10 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
     if spec.get("fused_ep8"):
         order = order + sorted({p for w in result for a in w["by_type"].values() for p in a["parts"]} - set(order))
     out = dict(windows=result, parts_rows=order, anchor=anchor, step_types=[t[0] for t in types] + [tdefault])
+    # Kept with the reduction: a kernel longer than --window-gap splits a continuous capture, and the smaller part of
+    # a rank's window is then left out of every window (r13-trace of run 20261230T144710Z-f9355b889c: 71197 kernels
+    # of one rank, recovered with --window-gap 20). Empty when every rank window has its index.
+    out["dropped_windows"] = dropped
     if step_records is not None:
         for rec in records:
             rec["idle_ms"] = rec["wall_ms"] - rec["busy_ms"]
