@@ -1529,10 +1529,21 @@ SLOT_LIST = [
 ]
 
 
+@pytest.fixture
+def dp8ep8():
+    return kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+
+
+def _write_dp8ep8(path, names, delay_ns=0):
+    """One closed step on two agents with a common end for each pair of launches."""
+    _write_rocprof(path, [(i * 200_000 + delay, i * 200_000 + 100_000, n, agent)
+                          for agent, delay in (("Agent 1", 0), ("Agent 2", delay_ns))
+                          for i, n in enumerate(names + names[:1])])
+
+
 @pytest.mark.parametrize("seam", ["gluon_mhc_post_gfx950", "gluon_mega_mhc_gfx950",
                                   "gluon_mhc_shifted_post_pre_norm_gfx950", "mhc_seam_h5120_rt1_ks5_w8_post_mx"])
-def test_ts_dp8ep8_fused_layers(seam):
-    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+def test_ts_dp8ep8_fused_layers(dp8ep8, seam):
     tail = ["grouped_mxfp8_g8_n1024_k4096_t96x128x128_w1x2_nb3_sk1_bd2_xcd2_q", seam,
             "router_gemm_bf16_h5120_e384_t48x48_s8_w1_c5_x81_ws", "router_sqrtsoftplus_top6_e384_s8_padding",
             "_dispatch_topk_ids_hashed_kernel", "_record_expert_load_kernel", FUSED_TARGET, "gluon_mm_mxfp8_gfx950",
@@ -1544,7 +1555,7 @@ def test_ts_dp8ep8_fused_layers(seam):
                 "_apply_stop_conditions_kernel", "_dspark_anchors_kernel", "_reference_rmsnorm_kernel",
                 "_decode_window_kernel", "_dispatch_topk_ids_hashed_kernel", "_record_expert_load_kernel",
                 FUSED_DRAFT, "_block_step_kernel"])
-    rows = _parts(_rows(names), spec)[0]
+    rows = _parts(_rows(names), dp8ep8)[0]
     p = [r["part"] for r in rows]
     assert [r["layer"] for r in rows if r["kernel"] == FUSED_TARGET] == [0, 1, 2]
     assert p[1] == "attention" and p[3] == "KV cache writes"
@@ -1560,42 +1571,38 @@ def test_ts_dp8ep8_fused_layers(seam):
 
 @pytest.mark.parametrize("seq", [SLOT_LIST[1:], SLOT_LIST * 2, SLOT_LIST[:8] + ["other"] + SLOT_LIST[9:],
                                  SLOT_LIST[:14] + SLOT_LIST[14:16][::-1] + SLOT_LIST[16:]])
-def test_ts_dp8ep8_fused_list_needs_complete_sequence(seq):
-    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+def test_ts_dp8ep8_fused_list_needs_complete_sequence(dp8ep8, seq):
     names = (["_mhc_init_kernel", FUSED_INSERT] + seq + [FUSED_MLA, FUSED_INSERT] + SLOT_LIST + [FUSED_MLA + "_x",
              FUSED_TARGET, "_apply_stop_conditions_kernel", FUSED_DRAFT] + SLOT_LIST)
-    rows = _parts(_rows(names), spec)[0]
+    rows = _parts(_rows(names), dp8ep8)[0]
     assert not any(r["part"].endswith(" list") for r in rows)
     assert all(r["part"] == "other" for r in rows[2:2 + len(seq)])
     assert all(r["part"] == "DSpark draft" for r in rows[-18:])
 
 
-def test_ts_dp8ep8_fused_list_requires_one_queue_and_identical_passes():
-    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+def test_ts_dp8ep8_fused_list_requires_one_queue_and_identical_passes(dp8ep8):
     names = ["_mhc_init_kernel", FUSED_INSERT] + SLOT_LIST * 2 + [FUSED_MLA + "_x", FUSED_TARGET]
     for key, value in (("queue", "2"), ("kernel", "other_arange_cuda_out(")):
         rows = _rows(names)
         rows[2][key] = value
-        got = _parts(rows, spec)[0]
+        got = _parts(rows, dp8ep8)[0]
         assert {r["part"] for r in got[2:-2]} == {"other"}
 
 
-def test_ts_dp8ep8_fused_interleaved_selection_table():
-    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+def test_ts_dp8ep8_fused_interleaved_selection_table(dp8ep8):
     names = (["_mhc_init_kernel", FUSED_INSERT] + SLOT_LIST[:4] + ["_selection_table_active_kernel"]
              + SLOT_LIST[4:6] + ["direct_copy_kernel_cuda("] + SLOT_LIST[6:] + [FUSED_MLA, FUSED_TARGET])
     for lane in ("4", "", "2"):
         rows = _rows(names)
         for i, row in enumerate(rows):
             row["queue"] = lane if i in (6, 9) else "2"
-        got = _parts(rows, spec)[0]
+        got = _parts(rows, dp8ep8)[0]
         assert got[6]["part"] == got[9]["part"] == "other"
         assert [r["kernel"] for r in got if r["part"] == "attention window list"] == (SLOT_LIST if lane == "4" else [])
 
 
-def test_ts_dp8ep8_fused_model_and_collectives(tmp_path):
-    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
-    coll = re.compile(spec["collective_kernel"])
+def test_ts_dp8ep8_fused_model_and_collectives(dp8ep8, tmp_path):
+    coll = re.compile(dp8ep8["collective_kernel"])
     assert coll.search(FUSED_TARGET) and coll.search(FUSED_DRAFT)
     assert not any(coll.search(n) for n in ("op_" + FUSED_TARGET, FUSED_TARGET.replace("x48", "x480"),
                                            FUSED_DRAFT.replace("top3", "top6"), "moe_fused_ep8x49"))
@@ -1603,25 +1610,24 @@ def test_ts_dp8ep8_fused_model_and_collectives(tmp_path):
              FUSED_TARGET, "_apply_stop_conditions_kernel", "_dspark_anchors_kernel", FUSED_DRAFT]
     bad = names.copy()
     bad[3], bad[-1] = bad[-1], bad[3]
-    rows = _parts(_rows(bad), spec)[0]
+    rows = _parts(_rows(bad), dp8ep8)[0]
     assert rows[3]["part"] == rows[-1]["part"] == "other"
     path = tmp_path / "1_kernel_trace.csv"
-    ks = []
-    for agent in (1, 2):
-        for j, name in enumerate(names + names[:1]):
-            t = j * 200_000
-            ks.append((t + (agent - 1) * 10_000, t + 100_000, name, f"Agent {agent}"))
-    _write_rocprof(path, ks)
-    res = kc.trace_windows([str(path)], spec, min_steps=1, step_records={"decode-only"})
+    _write_dp8ep8(path, names, delay_ns=10_000)
+    res = kc.trace_windows([str(path)], dp8ep8, min_steps=1, step_records={"decode-only"})
     a, b = res["step_records"]
     assert a["parts"][kc.PEER_WAIT] == pytest.approx(.02)
     for rec in (a, b):
         assert sum(rec["parts"].values()) == pytest.approx(rec["kernel_ms"])
         assert sum(rec["parts_share"].values()) == pytest.approx(rec["busy_ms"])
-    skew = kc.collective_skew([str(path)], spec, min_steps=1)
+    skew = kc.collective_skew([str(path)], dp8ep8, min_steps=1)
     assert {(x["collective"], x["layer"]) for x in skew["launches"]} == {("target", 0), ("draft", -1)}
     assert skew["chains"] == []
-    only = kc.collective_skew([str(path)], spec, ("mine=^moe_fused_ep8x16_",), min_steps=1)
+    legacy = dict(dp8ep8)
+    legacy.pop("fused_ep8_layouts", None)
+    assert kc.collective_skew([str(path)], legacy, min_steps=1) == skew
+    assert kc.trace_windows([str(path)], legacy, min_steps=1, step_records={"decode-only"}) == res
+    only = kc.collective_skew([str(path)], dp8ep8, ("mine=^moe_fused_ep8x16_",), min_steps=1)
     assert [(x["collective"], x["layer"]) for x in only["launches"]] == [("mine", -1)]
 
 
@@ -1644,10 +1650,9 @@ def _petit_decode(seam):
 
 
 @pytest.mark.parametrize("seam", ["gluon_mega_mhc_gfx950", "gluon_mhc_shifted_post_pre_norm_gfx950"])
-def test_ts_dp8ep8_petit_ordinals(seam):
-    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
+def test_ts_dp8ep8_petit_ordinals(dp8ep8, seam):
     names = _petit_decode(seam)
-    rows = _parts(_rows(names), spec)[0]
+    rows = _parts(_rows(names), dp8ep8)[0]
     for prefix in ("_rmsnorm_fp8", "gluon_dsv41_", "_silu_and_mul", "MegaMoEStage12", "MegaMoECombine"):
         anchors = [r for r in rows if r["kernel"].startswith(prefix)]
         assert [r["layer"] for r in anchors] == list(range(40)) + [-1] * 3
@@ -1656,14 +1661,17 @@ def test_ts_dp8ep8_petit_ordinals(seam):
     assert [r["layer"] for r in rows if r["kernel"] == seam][:4] == [0, 1, 2, 2]
     assert all(r["layer"] == -1 for r in rows[names.index("_verify_chain_target_sampled_kernel") - 1:])
     assert all("draft_layer" not in r for r in rows[-2:])
-    old = _parts(_rows(names), dict(spec, petit_decode=False))[0]
+    legacy = dict(dp8ep8)
+    legacy.pop("petit_layers", None)
+    assert _parts(_rows(names), legacy)[0] == rows
+    old = _parts(_rows(names), dict(dp8ep8, petit_decode=False))[0]
     for r, o in zip(rows, old, strict=True):
         assert {k: v for k, v in r.items() if k not in ("layer", "draft_layer")} == {
             k: v for k, v in o.items() if k != "layer"}
 
 
-@pytest.mark.parametrize("fault", ["missing", "reordered", "duplicate", "unknown", "stop", "partial"])
-def test_ts_dp8ep8_petit_ordinals_ambiguous(fault):
+@pytest.mark.parametrize("fault", ["missing", "reordered", "duplicate", "unknown", "stop", "partial", "head", "two_stops"])
+def test_ts_dp8ep8_petit_ordinals_ambiguous(dp8ep8, fault):
     names = _petit_decode("gluon_mega_mhc_gfx950")
     i = names.index("gluon_dsv41_selected_attention_waves_gfx950")
     if fault == "missing":
@@ -1676,24 +1684,26 @@ def test_ts_dp8ep8_petit_ordinals_ambiguous(fault):
         names[i + 1] = "unknown_seam"
     elif fault == "stop":
         names.remove("_apply_stop_conditions_kernel")
+    elif fault == "head":
+        names.insert(names.index("_dspark_block_kernel"), "MegaMoECombine")
+    elif fault == "two_stops":
+        names.insert(names.index("_dspark_block_kernel"), "_apply_stop_conditions_kernel")
     else:
         names = names[:-4]
-    rows = _parts(_rows(names), os.path.join(HERE, "parts-ts-dp8ep8.json"))[0]
+    rows = _parts(_rows(names), dp8ep8)[0]
     assert all(r["layer"] == -1 and "draft_layer" not in r for r in rows)
     assert all(r["layer_ambiguous"] for r in rows if r["kernel"].startswith("MegaMoE"))
 
 
-def test_ts_dp8ep8_petit_ordinals_skew(tmp_path):
+def test_ts_dp8ep8_petit_ordinals_skew(dp8ep8, tmp_path):
     names = _petit_decode("gluon_mega_mhc_gfx950")
-    spec = kc.read_parts(os.path.join(HERE, "parts-ts-dp8ep8.json"))
     path = tmp_path / "1_kernel_trace.csv"
     for complete in (True, False):
         if not complete:
             names.remove("_verify_chain_target_sampled_kernel")
-        _write_rocprof(path, [(i * 200_000, i * 200_000 + 100_000, n, agent)
-                              for agent in ("Agent 1", "Agent 2") for i, n in enumerate(names + names[:1])])
+        _write_dp8ep8(path, names)
         for selectors in (None, ("combine=^MegaMoECombine$",)):
-            skew = kc.collective_skew([str(path)], spec, selectors, min_steps=1)
+            skew = kc.collective_skew([str(path)], dp8ep8, selectors, min_steps=1)
             name = "combine" if selectors else "MegaMoECombine"
             launches = [r for r in skew["launches"] if r["collective"] == name]
             if complete:
@@ -1701,6 +1711,27 @@ def test_ts_dp8ep8_petit_ordinals_skew(tmp_path):
                 assert [r["launch"] for r in launches[-3:]] == [40, 41, 42]
             else:
                 assert not launches
+
+
+def test_ts_dp8ep8_model_inputs(dp8ep8, tmp_path):
+    assert dp8ep8["petit_layers"] == {"target": 40, "draft": 3}
+    assert dp8ep8["fused_ep8_layouts"] == {"target": "48", "draft": "16_top3"}
+    for counts in ({"target": 39, "draft": 3}, {"target": 40, "draft": 4}):
+        names = _petit_decode("gluon_mega_mhc_gfx950")
+        rows = _parts(_rows(names), dict(dp8ep8, petit_layers=counts))[0]
+        assert all(r["layer_ambiguous"] for r in rows[1:])
+
+    names = ["fused_decode_input_prep_kernel", "_mhc_init_kernel", "gluon_dsv41_selected_attention_waves_gfx950",
+             FUSED_DRAFT, "_apply_stop_conditions_kernel", FUSED_TARGET]
+    swapped = dict(dp8ep8, fused_ep8_layouts={"draft": "48", "target": "16_top3"})
+    path = tmp_path / "1_kernel_trace.csv"
+    _write_dp8ep8(path, names)
+    rows = _parts(_rows(names), swapped)[0]
+    assert (rows[3]["part"], rows[-1]["part"]) == ("routed experts", "DSpark draft")
+    skew = kc.collective_skew([str(path)], swapped, min_steps=1)
+    assert {(x["collective"], x["layer"]) for x in skew["launches"]} == {("target", 0), ("draft", -1)}
+    with pytest.raises(ValueError, match="distinct"):
+        kc.classify_by_parts(_rows(names), dict(dp8ep8, fused_ep8_layouts={"target": "48", "draft": "48"}))
 
 
 def test_ts_dp8ep8_parts_mix_round():

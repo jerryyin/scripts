@@ -361,13 +361,33 @@ def rope_site(prev, phase):
     return "aux: compressor + indexer chain"
 
 
-# The EP8 fused exchange includes dispatch, both expert GEMMs and combine. Slot counts and top-k
-# identify the models on this layout. Only the DP8EP8 hybrid map opts in.
-FUSED_EP8 = {
-    name: re.compile(rf"^moe_fused_ep8x{layout}_a8w4_h5120_i2304_bm(?:64|128)_")
-    for name, layout in (("target", "48"), ("draft", "16_top3"))
-}
-FUSED_POST = {"gluon_mega_mhc_gfx950", "gluon_mhc_shifted_post_pre_norm_gfx950", "mhc_seam_h5120_rt1_ks5_w8_post_mx"}
+# A family prefix opts the whole step into fused classification, even for an
+# unknown layout. Only a model match in the right region earns an exchange.
+FUSED_PREFIX = "moe_fused_ep8x"
+MHC_SEAMS = {"gluon_mega_mhc_gfx950", "gluon_mhc_shifted_post_pre_norm_gfx950"}
+FUSED_POST = MHC_SEAMS | {"mhc_seam_h5120_rt1_ks5_w8_post_mx"}
+
+
+def _is_fused(kernel):
+    return kernel.startswith(FUSED_PREFIX)
+
+
+def _fused_patterns(target="48", draft="16_top3"):
+    if not target or not draft or target == draft:
+        raise ValueError("fused EP8 requires distinct target and draft layouts")
+    return {name: re.compile(rf"^{FUSED_PREFIX}{re.escape(layout)}_a8w4_h5120_i2304_bm(?:64|128)_")
+            for name, layout in (("target", target), ("draft", draft))}
+
+
+FUSED_EP8 = _fused_patterns()
+
+
+def _fused_exchanges(spec, rows):
+    if spec.get("fused_ep8") and any(_is_fused(r["kernel"]) for r in rows):
+        return _fused_patterns(**spec.get("fused_ep8_layouts", {}))
+    return {}
+
+
 FUSED_INSERT = "rope_fp8_kv_insert_h64_d512_rot64_p64"
 FUSED_MLA = "sparse_mla_decode_hg64_p2_mxfp8"
 # ragged_slots in amd_reference_decode.py: form the validity mask, scan counts, scan live slots,
@@ -407,6 +427,10 @@ def _slot_lists(rows, insert, consumer):
 def classify(rows, fused_ep8=False):
     """Add component and layer (-1 outside target layers) to rows in GPU start order.
     fused_ep8 selects the DP8EP8 fused decode boundaries and list sequences."""
+    return _classify(rows, FUSED_EP8 if fused_ep8 else None)
+
+
+def _classify(rows, fused_ep8):
     region, phase, layer, engram = "glue", None, -1, False
     site = None  # the last GEMM or prompt-row attention of the target region (ROPE_SITE_RULE)
     insert = None
@@ -431,10 +455,10 @@ def classify(rows, fused_ep8=False):
                 n.startswith("gluon_mhc_post") or RX["k1"].search(n) or (fused_ep8 and n in FUSED_POST)):
             layer, phase = layer + 1, "pre_attn"
         comp = None
-        if fused_ep8 and n.startswith("moe_fused_ep8x"):
-            if region == "target" and FUSED_EP8["target"].match(n):
+        if fused_ep8 and _is_fused(n):
+            if region == "target" and fused_ep8["target"].match(n):
                 comp, phase = "routed MoE", "ep_combined"
-            elif region == "draft" and FUSED_EP8["draft"].match(n):
+            elif region == "draft" and fused_ep8["draft"].match(n):
                 comp = "DSpark draft (+tail)"
             else:
                 comp = "unresolved"
@@ -592,61 +616,68 @@ def parts_classifier(parts):
     return read_parts(parts).get("classifier", "position")
 
 
-def _petit_decode_layers(names):
+PETIT_POST = "gluon_mhc_post_gfx950"
+PETIT_SEAMS = MHC_SEAMS | {PETIT_POST}
+PETIT_BLOCK = "_dspark_block_kernel"
+PETIT_TARGET = ("_rmsnorm_fp8_group32_swa_insert", "gluon_dsv41_selected_attention_waves_gfx950")
+PETIT_DRAFT = ("_rmsnorm_fp8_group32_ue8m0", "gluon_dsv41_dense_prefill_sparse_k32_gfx950")
+
+
+def _petit_anchor(n):
+    return n.startswith(("MegaMoE", "_silu_and_mul", "_rmsnorm_fp8")) or bool(RX["mla"].search(n))
+
+
+def _petit_decode_layers(names, target=40, draft=3):
     """Return target and draft spans for a complete DP8EP8 Stage12 decode graph, else None."""
-    verify, stop, block = "_verify_chain_target_sampled_kernel", "_apply_stop_conditions_kernel", "_dspark_block_kernel"
-    if any(names.count(n) != 1 for n in ("_mhc_init_kernel", verify, stop, block)):
+    boundary = ("_verify_chain_target_sampled_kernel", "_apply_stop_conditions_kernel", PETIT_BLOCK)
+    markers = [(i, n) for i, n in enumerate(names) if n in boundary]
+    if names.count("_mhc_init_kernel") != 1 or tuple(n for _, n in markers) != boundary:
         return
-    v, s, d = names.index(verify), names.index(stop), names.index(block)
-    if not v < s < d or "_reference_rmsnorm_kernel" in names[:v]:
-        return
-    if any(n.startswith(("MegaMoE", "_silu_and_mul", "_rmsnorm_fp8")) or RX["mla"].search(n) for n in names[v:d]):
+    verify, _, block = (i for i, _ in markers)
+    if "_reference_rmsnorm_kernel" in names[:verify] or any(map(_petit_anchor, names[verify:block])):
         return
 
-    # A mega or shifted seam runs twice per layer. Only the one after the routed
-    # exchange and the independently scheduled shared activation closes the layer.
-    post = "gluon_mhc_post_gfx950"
-    seams = {post, "gluon_mega_mhc_gfx950", "gluon_mhc_shifted_post_pre_norm_gfx950"}
+    # A seam runs twice per layer. The shared activation can appear anywhere
+    # around Stage12 and Combine, but must occur exactly once before the post.
     spans = []
-    for lo, hi, count, norm, attention in (
-            (0, v, 40, "_rmsnorm_fp8_group32_swa_insert", "gluon_dsv41_selected_attention_waves_gfx950"),
-            (d, len(names), 3, "_rmsnorm_fp8_group32_ue8m0", "gluon_dsv41_dense_prefill_sparse_k32_gfx950")):
+    shared = "_silu_and_mul_fp8_group32_ue8m0"
+    for lo, hi, count, attention in ((0, verify, target, PETIT_TARGET), (block, len(names), draft, PETIT_DRAFT)):
         layers = []
         start, ffn = lo, False
         anchors = []
         for i in range(lo + 1, hi):
             n = names[i]
-            if n in seams:
+            if n in PETIT_SEAMS:
                 if ffn:
-                    if "_silu_and_mul_fp8_group32_ue8m0" not in anchors:
+                    if shared not in anchors:
                         return
-                    anchors.remove("_silu_and_mul_fp8_group32_ue8m0")
+                    anchors.remove(shared)
                     if anchors != ["MegaMoEStage12", "MegaMoECombine"]:
                         return
                     layers.append((start, i))
                     start = i
-                elif anchors != [norm, attention]:
+                elif tuple(anchors) != attention:
                     return
                 ffn, anchors = not ffn, []
-            elif n.startswith(("_rmsnorm_fp8", "_silu_and_mul", "MegaMoE")) or RX["mla"].search(n):
+            elif _petit_anchor(n):
                 anchors.append(n)
-        if ffn or anchors or len(layers) != count or names[start] != post:
+        if ffn or anchors or len(layers) != count or names[start] != PETIT_POST:
             return
         spans.append(layers)
     return spans
 
 
-def _label_petit_decode(rows):
+def _label_petit_decode(rows, counts=None):
     names = [r["kernel"] for r in rows]
-    if "MegaMoEStage12" not in names or not any(n in names for n in (
-            "_rmsnorm_fp8_group32_swa_insert", "gluon_mega_mhc_gfx950", "gluon_mhc_shifted_post_pre_norm_gfx950")):
+    if "MegaMoEStage12" not in names or (PETIT_TARGET[0] not in names and MHC_SEAMS.isdisjoint(names)):
         return
     # A cut before verification can still have distinct positions from plain posts.
     # Leave that prefix alone unless a target label already covers multiple consumers.
-    selected = [r["layer"] for r in rows if r["kernel"] == "gluon_dsv41_selected_attention_waves_gfx950"]
-    if len(set(selected)) == len(selected) and "_dspark_block_kernel" not in names:
-        return
-    spans = _petit_decode_layers(names)
+    if PETIT_BLOCK not in names:
+        selected = [r["layer"] for r in rows if r["kernel"] == PETIT_TARGET[1]]
+        if len(set(selected)) == len(selected):
+            return
+    spans = _petit_decode_layers(names, **(counts or {}))
     if not spans:
         for r in rows:
             r["layer"], r["layer_ambiguous"] = -1, True
@@ -667,17 +698,17 @@ def classify_by_parts(rows, parts):
         return classify_symbols(rows, d.get("regions", ()))
     if kind == "hybrid":
         classify_symbols(rows, d.get("regions", ()))
+        fused = _fused_exchanges(d, rows)
         for region in d.get("position_regions", ()):
             sub = [r for r in rows if r["component"] == region]
-            fused = d.get("fused_ep8") and any(r["kernel"].startswith("moe_fused_ep8x") for r in rows)
             if sub:
-                classify(sub, fused)
+                _classify(sub, fused)
                 if not fused and d.get("petit_decode") and rows[0]["kernel"] == "fused_decode_input_prep_kernel":
-                    _label_petit_decode(sub)
+                    _label_petit_decode(sub, d.get("petit_layers"))
             if fused:
                 for r in rows:
                     if r["component"] == "prep":
-                        if r["kernel"].startswith("moe_fused_ep8x"):
+                        if _is_fused(r["kernel"]):
                             r["component"] = "unresolved"
                         elif sub and r["kernel"] == "_decode_window_kernel":
                             r["component"] = "target window"
@@ -1615,7 +1646,7 @@ def trace_windows(paths, spec, anchor=None, window_gap_s=1.0, min_steps=3, clock
             for ki, (r, k) in enumerate(zip(rows, ks)):
                 if coll_rx is not None and r["component"] != "unresolved" and coll_rx.search(r["kernel"]):
                     colls.append(dict(start=k["start"], end=k["end"], part=r["part"], type=t, kernel=r["kernel"],
-                                      fused=spec.get("fused_ep8") and r["kernel"].startswith("moe_fused_ep8x"),
+                                      fused=spec.get("fused_ep8") and _is_fused(r["kernel"]),
                                       rec=rec, share=shares[ki] if rec is not None else None))
                 a["parts"][r["part"]] += r["dur_us"] / 1e3
                 a["part_kernels"][r["part"]] += 1
@@ -3053,10 +3084,8 @@ def collective_skew(paths, spec, collectives=None, anchor=None, window_gap_s=1.0
     tdefault = spec.get("step_type_default", "decode-only")
     chain_ends = SKEW_DEFAULT if collectives is None else collectives
     if collectives is None:
-        collectives = SKEW_DEFAULT
-        if spec.get("fused_ep8") and any(k["kernel"].startswith("moe_fused_ep8x")
-                                         for ks in agents.values() for k in ks):
-            collectives = tuple(f"{name}={rx.pattern}" for name, rx in FUSED_EP8.items()) + SKEW_DEFAULT
+        fused = _fused_exchanges(spec, (k for ks in agents.values() for k in ks))
+        collectives = tuple(f"{name}={rx.pattern}" for name, rx in fused.items()) + SKEW_DEFAULT
     colls = [(c.split("=", 1)[0], re.compile(c.split("=", 1)[1])) for c in collectives]
     own_end_rx = re.compile(spec["collective_per_rank_end"]) if spec.get("collective_per_rank_end") else None
     tol = tol_us * 1e3
@@ -3188,7 +3217,7 @@ def collective_skew(paths, spec, collectives=None, anchor=None, window_gap_s=1.0
                 g["late_dur"] += dur[late]
                 g["span_aligned"] += max(E.values()) - sL
                 # A fused exchange has no second launch. Never pair target and draft by ordinal.
-                if not (spec.get("fused_ep8") and c["kernel"].startswith("moe_fused_ep8x")):
+                if not (spec.get("fused_ep8") and _is_fused(c["kernel"])):
                     chain[(wi, c["step"], c["occ"])][name] = (S[early], sL, max(E.values()), t, grp, n * aw)
                 g["skew"].append(sL - S[early])
                 g["sync_gap"].append(min(E.values()) - sL)
