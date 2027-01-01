@@ -3669,6 +3669,9 @@ def test_carried_view_decode_fit_bound_leaves_host_gaps_out_of_the_balance() -> 
     assert batch_log.carried_view(passes, 20.0, fit_max_ms=3000.0)["balance"]["passes"] == 5
 
 
+PETIT_SLOT_BYTES = 20889600
+
+
 def _rebalance_fixture():
     """Two rebalances on two ranks, 4 layers in chunks of 2 (log_fixtures.rebalance_log): rebalance 1's snapshot in round
     101 (+5 ms), commit in 120 (+2 ms), chunks in 121 (+30 ms) and 122 (+20 ms); rebalance 2 the same 1000 forwards
@@ -3720,7 +3723,7 @@ def test_rebalance_table_groups_chunks_and_ties_each_op_to_its_round() -> None:
     """The fixture's two rebalances: window forwards and interval, observed and expected balancedness and inverses,
     moved slots (5 + 3 copies) and bytes, per chunk the slot counts and bytes of both ranks' lines, and the excess of
     the snapshot, commit and chunk rounds over the 50 ms of their neighbours, per rank and max; the cost is their sum."""
-    res = _in_utc(lambda: batch_log.rebalance_table(_rebalance_fixture(), layers_per_chunk=2))
+    res = _in_utc(lambda: batch_log.rebalance_table(_rebalance_fixture(), 2, PETIT_SLOT_BYTES))
     assert res["rounds"] == 400 and abs(res["median_round_ms"] - 50.0) < 1e-3 and len(res["staging"]) == 2
     one, two = res["rebalances"]
     assert one["k"] == 1 and two["k"] == 2 and one["window"]["forward"] == [1000] and one["window"]["copies"] == 2
@@ -3750,7 +3753,8 @@ def test_rebalance_table_groups_chunks_and_ties_each_op_to_its_round() -> None:
     assert "| 1 | target | 1000 | 1000 | 123456 | 0.640 / 0.810 | 1.5625 / 1.2346 | 8 (3,5) | 0.167 |" in md
     # a window keeps the rebalances whose commit falls inside
     t2 = two["models"]["target"]["commit"]["first"]
-    kept = _in_utc(lambda: batch_log.rebalance_table(_rebalance_fixture(), 2, window=(t2 - 1, t2 + 1)))
+    kept = _in_utc(lambda: batch_log.rebalance_table(_rebalance_fixture(), 2, PETIT_SLOT_BYTES,
+                                                     window=(t2 - 1, t2 + 1)))
     assert [r["k"] for r in kept["rebalances"]] == [2]
     # the totals: every rebalance without a window; the kept one, with the net cost's share of the window, with one
     total = res["totals"]
@@ -3773,7 +3777,7 @@ def test_rebalance_reads_the_min_balance_gain_hold_line() -> None:
     assert h == {"ts": T, "event": "hold", "model": "target", "kept": 38, "layers": 40, "min_gain": 0.02}
     assert batch_log.parse_rebalance_line(log_fixtures.eplb_hold(T, 40, 40, 0))["min_gain"] == 0.0
     lines = _in_utc(_rebalance_fixture)
-    plain = _in_utc(lambda: batch_log.rebalance_table(lines, layers_per_chunk=2))
+    plain = _in_utc(lambda: batch_log.rebalance_table(lines, layers_per_chunk=2, slot_bytes=PETIT_SLOT_BYTES))
     assert all(m["hold"] is None for rb in plain["rebalances"] for m in rb["models"].values())
     assert "keep their live rows" not in batch_log.rebalance_markdown(plain)
     assert "kept their live rows" not in batch_log.rebalance_markdown(plain)
@@ -3784,7 +3788,7 @@ def test_rebalance_reads_the_min_balance_gain_hold_line() -> None:
             n += 1
             held.append(log_fixtures.eplb_hold(T, 40 - n, 40, 0.02))
         held.append(line)
-    res = _in_utc(lambda: batch_log.rebalance_table(held, layers_per_chunk=2))
+    res = _in_utc(lambda: batch_log.rebalance_table(held, layers_per_chunk=2, slot_bytes=PETIT_SLOT_BYTES))
     one, two = res["rebalances"]
     assert one["models"]["target"]["hold"]["kept"] == 39 and two["models"]["target"]["hold"]["kept"] == 38
     assert one["models"]["target"]["hold"]["min_gain"] == 0.02 and one["models"]["target"]["hold"]["agree"]
@@ -3849,9 +3853,10 @@ def test_rebalance_of_the_updaters_lines_alone_takes_their_k_and_a_negative_offs
     them (k_from logged; it printed `| None | target | 1 | ...` and "k": null, r2c-eplb-prep), and `--log-utc-offset
     -05:00` given apart (exit 2 before) reads as `--log-utc-offset=-05:00`."""
     log = HERE / "fixtures" / "eplb-cost" / "tokenspeed-updater-lines.log"
+    base = [sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log), "--slot-bytes", str(PETIT_SLOT_BYTES)]
     out = {}
     for words in (["--log-utc-offset", "-05:00"], ["--log-utc-offset=-05:00"]):
-        done = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log), "--json", *words],
+        done = subprocess.run([*base, "--json", *words],
                               capture_output=True, text=True)
         assert done.returncode == 0, done.stderr
         out[len(words)] = json.loads(done.stdout)
@@ -3859,7 +3864,7 @@ def test_rebalance_of_the_updaters_lines_alone_takes_their_k_and_a_negative_offs
     (rb,) = out[2]["rebalances"]
     assert (rb["k"], rb["k_from"], rb["applied"]["copies"]) == (1, "logged", 0)
     assert rb["logged"]["target"]["chunks"][0]["host_ms_max"] == 12.5
-    md = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log), "--log-utc-offset", "-05:00"],
+    md = subprocess.run([*base, "--log-utc-offset", "-05:00"],
                         capture_output=True, text=True, check=True).stdout
     assert "| 1 | target | 1 | 0,1 | 1 | 1 | 1 | 2 | 0 |" in md and "| None |" not in md
     # a group whose cost lines name two k, or a rebalance closed by its 'applied' lines, keeps the applied count
@@ -3867,7 +3872,7 @@ def test_rebalance_of_the_updaters_lines_alone_takes_their_k_and_a_negative_offs
     two = lines + [lines[1].replace("Expert rebalance 1 ", "Expert rebalance 2 ")]
     (mixed,) = batch_log.group_rebalances(batch_log.rebalance_events(two))[1]
     assert mixed["k"] is None and "k_from" not in mixed
-    closed = _in_utc(lambda: batch_log.rebalance_table(_rebalance_fixture(), layers_per_chunk=2))
+    closed = _in_utc(lambda: batch_log.rebalance_table(_rebalance_fixture(), 2, PETIT_SLOT_BYTES))
     assert [r["k"] for r in closed["rebalances"]] == [1, 2] and all("k_from" not in r for r in closed["rebalances"])
     assert batch_log.join_utc_offset(["x", "--log-utc-offset", "-05:00", "--log-utc-offset", "+01:00", "-v"]) == [
         "x", "--log-utc-offset=-05:00", "--log-utc-offset", "+01:00", "-v"]
@@ -3883,7 +3888,7 @@ def test_rebalance_table_reads_the_logged_cost_beside_the_round_excess() -> None
                                                        stalls=stalls, cost_lines=True))
     kinds = __import__("collections").Counter(e["event"] for e in _in_utc(lambda: batch_log.rebalance_events(lines)))
     assert (kinds["snapshot_cost"], kinds["chunk_cost"], kinds["chunk_balance"]) == (4, 8, 4)
-    res = _in_utc(lambda: batch_log.rebalance_table(lines, layers_per_chunk=2))
+    res = _in_utc(lambda: batch_log.rebalance_table(lines, layers_per_chunk=2, slot_bytes=PETIT_SLOT_BYTES))
     one, two = res["rebalances"]
     assert abs(one["cost_ms"] - 57.0) < 1e-3 and abs(two["cost_ms"] - 50.0) < 1e-3
     logged = one["logged"]["target"]
@@ -3905,9 +3910,28 @@ def test_rebalance_table_reads_the_logged_cost_beside_the_round_excess() -> None
            "total 1.5500 -> 1.0100 |" in md
     assert "| 1 | target | observed total | 1.6500 | 1.8000 | 4 |" in md
     # Without cost lines (main's updater) the logged block is empty and no table is printed.
-    plain = _in_utc(lambda: batch_log.rebalance_table(_rebalance_fixture(), layers_per_chunk=2))
+    plain = _in_utc(lambda: batch_log.rebalance_table(_rebalance_fixture(), 2, PETIT_SLOT_BYTES))
     assert plain["rebalances"][0]["logged"] == {}
     assert "busiest rank received" not in batch_log.rebalance_markdown(plain)
+
+
+def test_rebalance_requires_slot_bytes_for_estimates() -> None:
+    import pytest
+    log = HERE / "fixtures" / "eplb-cost" / "tokenspeed-updater-lines.log"
+    missing = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log)],
+                             capture_output=True, text=True)
+    assert missing.returncode == 2 and "required: --slot-bytes" in missing.stderr
+    with pytest.raises(ValueError, match="slot_bytes"):
+        batch_log.rebalance_table(_rebalance_fixture())
+    commit = {"moved_slots": 2}
+    rows = [{"k": 1, "models": {"draft": {"commit": commit}}}]
+    with pytest.raises(ValueError, match="slot_bytes"):
+        batch_log.rebalance_totals(rows)
+    assert batch_log.rebalance_totals(rows, slot_bytes=PETIT_SLOT_BYTES)["moved_gb"] == 41779200 / 1e9
+    commit["moved_bytes"] = None
+    assert batch_log.rebalance_totals(rows)["moved_gb"] is None
+    commit["moved_bytes"] = 12
+    assert batch_log.rebalance_totals(rows)["moved_gb"] == 12 / 1e9
 
 
 def test_rebalance_slot_bytes_by_model_and_historical_fallback() -> None:
@@ -3928,7 +3952,7 @@ def test_rebalance_slot_bytes_by_model_and_historical_fallback() -> None:
         assert (chunk["bytes_received"], chunk["bytes_sent"], chunk["bytes_local"]) == (received, sent, local)
         assert received + local == target + draft
     assert "| 0.038 | 0.032 | 0.014 |" in batch_log.rebalance_markdown(
-        batch_log.rebalance_table(lines + costs + [f.eplb_applied(T, 1)]))
+        batch_log.rebalance_table(lines + costs + [f.eplb_applied(T, 1)], slot_bytes=PETIT_SLOT_BYTES))
 
 
 def test_rebalance_slot_bytes_per_update_and_layer_range() -> None:
@@ -3940,7 +3964,7 @@ def test_rebalance_slot_bytes_per_update_and_layer_range() -> None:
              f.eplb_cost_chunk(T, 1, 1, [0], 0, 1, 1, 0, 0, 5, 1, model="draft"), f.eplb_applied(T, 1),
              f.eplb_commit(T + 1, 2, .9, .95), f.eplb_layer(T + 1, 0, 2, 2, 0, 0),
              f.eplb_cost_chunk(T + 1, 2, 1, [0], 0, 2, 2, 0, 0, 12, 1), f.eplb_applied(T + 1, 2)]
-    table = batch_log.rebalance_table(lines, layers_per_chunk=2)
+    table = batch_log.rebalance_table(lines, layers_per_chunk=2, slot_bytes=PETIT_SLOT_BYTES)
     assert [[c["bytes_received"] for c in r["chunks"]] for r in table["rebalances"]] == [[25, 30], [24]]
     assert table["totals"]["moved_gb"] == 74 / 1e9
 
@@ -3953,7 +3977,7 @@ def test_rebalance_slot_bytes_partial_and_conflicting_records() -> None:
     for extra in ([], [target, f.eplb_cost_chunk(T, 1, 1, [0], 1, 1, 1, 0, 0, 8, 1)],
                   [target, target.replace("10 a slot", "8 a slot")], [target.replace("wrote 20", "wrote 19")],
                   [target.replace("rebalance 1", "rebalance 2")]):
-        table = batch_log.rebalance_table(lines + extra + [f.eplb_applied(T, 1)])
+        table = batch_log.rebalance_table(lines + extra + [f.eplb_applied(T, 1)], slot_bytes=PETIT_SLOT_BYTES)
         rb, = table["rebalances"]
         assert rb["models"]["target"]["commit"]["moved_bytes"] is None
         assert rb["models"]["draft"]["commit"]["moved_bytes"] == 5
@@ -3961,7 +3985,8 @@ def test_rebalance_slot_bytes_partial_and_conflicting_records() -> None:
         assert rb["chunks"][0]["bytes_received"] is None
         assert "2 moved slots (- GB" in batch_log.rebalance_markdown(table)
     # The model sizes are known, but the unnamed layer count cannot be split between them.
-    table = batch_log.rebalance_table(lines + [target, f.eplb_layer(T, 0, 1, 1, 0, 0), f.eplb_applied(T, 1)])
+    table = batch_log.rebalance_table(lines + [target, f.eplb_layer(T, 0, 1, 1, 0, 0), f.eplb_applied(T, 1)],
+                                      slot_bytes=PETIT_SLOT_BYTES)
     rb, = table["rebalances"]
     assert rb["models"]["target"]["commit"]["moved_bytes"] == 20
     assert rb["chunks"][0]["bytes_sent"] is None
@@ -3983,8 +4008,8 @@ def test_rebalance_cost_lines_after_another_ranks_applied_copy_stay_in_their_reb
     assert len(late) == 2
     moved = ([x for i, x in enumerate(lines[:first_applied + 1]) if i not in late] + [lines[i] for i in late]
              + lines[first_applied + 1:])
-    res = _in_utc(lambda: batch_log.rebalance_table(moved, layers_per_chunk=2))
-    reference = _in_utc(lambda: batch_log.rebalance_table(lines, layers_per_chunk=2))
+    res = _in_utc(lambda: batch_log.rebalance_table(moved, layers_per_chunk=2, slot_bytes=PETIT_SLOT_BYTES))
+    reference = _in_utc(lambda: batch_log.rebalance_table(lines, layers_per_chunk=2, slot_bytes=PETIT_SLOT_BYTES))
     assert [r["k"] for r in res["rebalances"]] == [1, 2]
     assert [c["ranks"] for r in res["rebalances"] for c in r["logged"]["target"]["chunks"]] == [2, 2, 2, 2]
     assert [r["interval_forwards"] for r in res["rebalances"]] == [1000, 1000]
@@ -3997,7 +4022,8 @@ def test_rebalance_mode_cli_and_a_log_without_rebalances(tmp_path) -> None:
     log.write_text("".join(_in_utc(_rebalance_fixture)))
     env = {**os.environ, "TZ": "UTC"}
     out = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log), "--layers-per-chunk", "2",
-                          "--json", "--log-utc-offset", "+00:00"], capture_output=True, text=True, env=env, check=True)
+                          "--slot-bytes", str(PETIT_SLOT_BYTES), "--json", "--log-utc-offset", "+00:00"],
+                         capture_output=True, text=True, env=env, check=True)
     res = json.loads(out.stdout)
     assert [r["k"] for r in res["rebalances"]] == [1, 2] and res["slot_bytes"] == 20889600
     md = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log), "--layers-per-chunk", "2",
@@ -4006,11 +4032,11 @@ def test_rebalance_mode_cli_and_a_log_without_rebalances(tmp_path) -> None:
     assert "| 1 | target |" in md and "| 8.000 |" in md
     plain = tmp_path / "plain.log"
     plain.write_text("".join(batch(T + i * 0.05, "Decode", 0, running_req=3) for i in range(10)))
-    empty = batch_log.rebalance_table(plain.read_text().splitlines(True))
+    empty = batch_log.rebalance_table(plain.read_text().splitlines(True), slot_bytes=PETIT_SLOT_BYTES)
     assert empty["rebalances"] == [] and empty["rounds"] == 10
-    bad = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log), "--span", "-1"],
-                         capture_output=True, text=True)
-    assert bad.returncode == 2
+    bad = subprocess.run([sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log),
+                          "--slot-bytes", str(PETIT_SLOT_BYTES), "--span", "-1"], capture_output=True, text=True)
+    assert bad.returncode == 2 and "--span >= 0" in bad.stderr
 
 
 # books (BOOKS_RULE): the pieces add up to the measured gaps, equal work by fits and bins, the P90 model's identity,
@@ -4504,7 +4530,7 @@ def test_rebalance_by_age_cli(tmp_path) -> None:
     log.write_text("".join(lines))
     env = {**os.environ, "TZ": "UTC"}
     base = [sys.executable, str(HERE / "batch_log.py"), "rebalance", str(log), "--layers-per-chunk", "2",
-            "--log-utc-offset", "+00:00"]
+            "--slot-bytes", str(PETIT_SLOT_BYTES), "--log-utc-offset", "+00:00"]
     res = json.loads(subprocess.run(base + ["--json", "--by-age", "1"], capture_output=True, text=True, env=env,
                                     check=True).stdout)
     assert res["by_age"]["from_k"] == 1 and len(res["by_age"]["per_rebalance"]) == 2
@@ -4524,7 +4550,7 @@ def test_rebalance_totals_give_the_plans_balance_medians() -> None:
                                                  "busiest_over_mean_of_mean": 1 / c_mean},
                                       "hold": {"kept": kept, "layers": 40, "min_gain": 0.01}}}}
     t = batch_log.rebalance_totals([rb(1, 0.98, 0.995, 10), rb(2, 0.99, 0.997, 20), rb(3, 0.97, 0.999, 30)],
-                                   (0.0, 100.0))
+                                   (0.0, 100.0), slot_bytes=PETIT_SLOT_BYTES)
     assert t["median_snapshot_mean"] == 0.98 and t["median_commit_mean"] == 0.997 and t["median_layers_kept"] == 20
     assert abs(t["median_snapshot_busiest_over_mean"] - 1 / 0.98) < 1e-12 and t["moved_slots"] == 60
     assert abs(t["net_cost_share_of_window"] - 600.0 / 100000.0) < 1e-12

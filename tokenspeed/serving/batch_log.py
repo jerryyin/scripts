@@ -314,7 +314,7 @@ usage: batch_log.py LOG   prints the count of each kind (a quick check that a lo
            every term, and per group the --repeat pairs' weighted differences and their RMS. --pool NAME=... is a
            pseudo-run of repeats (per bin every member holds, the mean of their medians), usable as a --compare side,
            with its members' pair RMS and the SE of the difference, RMS / sqrt(2) x sqrt(1 + 1/n), beside each pair.
-       batch_log.py rebalance LOG [--slot-bytes 20889600] [--layers-per-chunk 8] [--window START,END] [--span 1]
+       batch_log.py rebalance LOG --slot-bytes N [--layers-per-chunk 8] [--window START,END] [--span 1]
                     [--context-rounds 50] [--size-tol 0.1] [--peer-tol-ms 20] [--log-utc-offset +HH:MM] [--json]
                     [--out-json PATH] [--by-age K]
            TokenSpeed's live expert rebalances (main's --enable-eplb) tied to the rounds they ran in (rebalance_table):
@@ -853,9 +853,6 @@ EPLB_COST_CHUNK_RE = re.compile(r"Expert rebalance (\d+) (\w+) chunk (\d+) layer
 EPLB_COST_BALANCE_RE = re.compile(r"Expert rebalance (\d+) (\w+) chunk (\d+) balance( \(rank-local load\))?, "
                                   r"busiest/mean per layer ([\d,]+): (.*)$")
 EPLB_COST_SERIES_RE = re.compile(r"(observed|expected) (\w+) ([-+\w.,]+)")
-# One slot of Gluon Petit's DeepSeek V4.1 Flash MoE layer: w13 13,107,200 + w13 scale 819,200 + w2 6,553,600 + w2 scale
-# 409,600 bytes (r1-eplb section 2, dsv41-mi355-dep8-rebuild-on-main round 1).
-EPLB_SLOT_BYTES = 20889600
 
 
 def parse_rebalance_line(raw):
@@ -1246,7 +1243,7 @@ def rebalance_block_cost(rounds, a, b, context=50, size_tol=0.1, exclude=()):
             "max_excess_ms": max(own) if own else None}
 
 
-def rebalance_table(log_lines, layers_per_chunk=8, slot_bytes=EPLB_SLOT_BYTES, tol_s=0.02, context=50, size_tol=0.1,
+def rebalance_table(log_lines, layers_per_chunk=8, slot_bytes=None, tol_s=0.02, context=50, size_tol=0.1,
                     span=1, window=None, host_factor=2.0):
     """The `rebalance` mode: group_rebalances over the log's lines, each rebalance tied to the batch-line rounds it ran
     in (dp_rounds at lag 0; every round is logged only at --decode-log-interval 1). Per rebalance: the Snapshot's
@@ -1256,12 +1253,14 @@ def rebalance_table(log_lines, layers_per_chunk=8, slot_bytes=EPLB_SLOT_BYTES, t
     rounds is flagged (chunk_rounds_match false) and each chunk keeps its own rounds' cost; per op rebalance_cost, its
     sum over the ops (max over ranks of each op's span excess) and that sum's share of the rebalance interval
     (interval forwards x the median round). Bytes: every commit copy's moved slots x the model's logged slot size
-    (slot_bytes without chunk costs), per chunk the P2P bytes received and sent and the bytes the same-GPU copies
-    and free-riders write. window (start, end) keeps the rebalances whose commit falls inside. Net of the overlap shift
-    (rebalance_block_cost): per rebalance the snapshot's round and the commit's through the last chunk's as blocks,
+    (slot_bytes is required for updates without chunk costs), per chunk the P2P bytes received and sent and the bytes
+    the same-GPU copies and free-riders write. window (start, end) keeps the rebalances whose commit falls inside.
+    Net of overlap (rebalance_block_cost): the snapshot round and the commit through the last chunk as blocks,
     their summed excess (net_cost_ms) and the ops that ran after a prompt-carrying round; and over the window (the
     whole log without one) the host gaps as itl-budget counts them (decode-only rounds, timed at ROUND_LAG, of
     host_factor x their median or more), with how many lie in a kept rebalance's blocks."""
+    if type(slot_bytes) is not int or slot_bytes < 1:
+        raise ValueError("rebalance_table requires positive slot_bytes")
     lines = list(log_lines)
     events = parse_lines(lines)
     staging, rebalances = group_rebalances(rebalance_events(lines), layers_per_chunk, slot_bytes)
@@ -1346,17 +1345,23 @@ def rebalance_table(log_lines, layers_per_chunk=8, slot_bytes=EPLB_SLOT_BYTES, t
             "host_gaps": host_gaps, "totals": rebalance_totals(out, window, slot_bytes)}
 
 
-def rebalance_totals(rebalances, window=None, slot_bytes=EPLB_SLOT_BYTES):
+def rebalance_totals(rebalances, window=None, slot_bytes=None):
     """The kept rebalances' totals: their count, first and last k, the applied plan's moved slots (the target model's
     commit, else the first model's) summed, in GB and their median, the net cost (rebalance_block_cost) summed over
     those that have one and its median, and with a window (start, end) the net cost's share of it. r3-final and
-    r3-final2 (dsv41-mi355-dep8-rebuild-on-main) computed these for a profile window with an inline one-liner."""
+    r3-final2 (dsv41-mi355-dep8-rebuild-on-main) computed these for a profile window with an inline one-liner.
+    Commit records without a moved_bytes field require slot_bytes. An explicit None stays unknown."""
     slots, moved = [], []
     for rb in rebalances:
         model = rb["models"].get("target") or next(iter(rb["models"].values()), None)
-        commit = model["commit"] if model else {"moved_slots": 0}
+        commit = model["commit"] if model else {"moved_slots": 0, "moved_bytes": 0}
         slots.append(commit["moved_slots"])
-        moved.append(commit.get("moved_bytes", commit["moved_slots"] * slot_bytes))
+        if "moved_bytes" in commit:
+            moved.append(commit["moved_bytes"])
+        else:
+            if type(slot_bytes) is not int or slot_bytes < 1:
+                raise ValueError("rebalance_totals requires positive slot_bytes for slot-only commits")
+            moved.append(commit["moved_slots"] * slot_bytes)
     nets = [rb["net_cost_ms"] for rb in rebalances if rb.get("net_cost_ms") is not None]
     span_ms = (window[1] - window[0]) * 1e3 if window is not None else None
     # the expert balance each plan met and left (r1-books2): the live plan's balance on the window's routes at the
@@ -1620,8 +1625,8 @@ def rebalance_main(argv):
         "their inverses, moved slots and bytes, and the excess time of the Snapshot, Commit and each ApplyChunk round "
         "per rank and its max. Needs every round logged (--decode-log-interval 1) for the round times."))
     ap.add_argument("log")
-    ap.add_argument("--slot-bytes", type=int, default=EPLB_SLOT_BYTES,
-                    help=f"fallback bytes per slot without chunk costs (default {EPLB_SLOT_BYTES}, Gluon Petit)")
+    ap.add_argument("--slot-bytes", type=int, required=True,
+                    help="fallback bytes per slot for updates without chunk costs")
     ap.add_argument("--layers-per-chunk", type=int, default=8,
                     help="the server's --eplb-rebalance-layers-per-chunk (default 8: main's min(8, 40 layers))")
     ap.add_argument("--window", help="START,END: keep the rebalances whose commit falls inside (ISO 8601); the totals "
