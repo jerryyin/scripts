@@ -246,23 +246,30 @@ PY
     return "$ROCPROF_STATUS"
   fi
 
-  # rocprofv3 1.4.2 decodes each process's trace inside that process as it exits. In some
-  # processes of a run (any number of ranks, the same code objects decoding in the other ranks
-  # and offline) every amd_comgr_create_disassembly_info fails ("disassembly.hpp:246 code: 2
-  # failed: INVALID_ARGUMENT", "Unable to load codeobj: <pid>_gfx950_code_object_id_N.out"),
-  # and that process's dispatches are written with "code": null and a header-only stats CSV:
-  # waves without PCs, which no later step can attribute. Name them and fail the capture.
-  local UNDECODED=() DISPATCHES=0 CODE
+  # A null code listing also occurs when no waves were captured. Check each dispatch
+  # separately: other dispatches in the same run may have waves or even decode normally.
+  local UNDECODED=() DISPATCHES=0 CODE UI WAVE REASON
   for CODE in "$OUTBASE"/ui_output_agent_*_dispatch_*/code.json; do
     [[ -f "$CODE" ]] || continue
     DISPATCHES=$((DISPATCHES + 1))
     if grep -q '"code":null' "$CODE"; then
-      UNDECODED+=("$(basename "$(dirname "$CODE")")")
+      UI=${CODE%/*}
+      UNDECODED+=("${UI##*/}")
+      REASON="wave capture unknown"
+      if [[ -f "$UI/filenames.json" ]] && grep -Eq '"wave_filenames"[[:space:]]*:[[:space:]]*null' "$UI/filenames.json"; then
+        REASON="no wave files (empty capture, check placement and SIMD selection)"
+      fi
+      for WAVE in "$UI"/se*_sm*_sl*_wv*.json; do
+        [[ -f "$WAVE" ]] || continue
+        REASON="wave files present but no instructions attributed (check decoder logs)"
+        break
+      done
+      echo "[ATT] ${UI##*/}: $REASON" >&2
     fi
   done
   if [[ ${#UNDECODED[@]} -gt 0 ]]; then
     printf '%s\n' "${UNDECODED[@]}" > "$OUTBASE/undecoded_dispatches.txt"
-    echo "[ATT] ${#UNDECODED[@]} of $DISPATCHES dispatches were not decoded (the decoder could not load the code objects; listed in $OUTBASE/undecoded_dispatches.txt). Use the decoded dispatches, or archive this capture and take it again; see README 'Undecoded dispatches'." >&2
+    echo "[ATT] ${#UNDECODED[@]} of $DISPATCHES dispatches were not decoded (listed in $OUTBASE/undecoded_dispatches.txt). See README 'Undecoded dispatches'." >&2
     if [[ "${ATT_ALLOW_UNDECODED:-0}" != 1 ]]; then
       return 3
     fi
