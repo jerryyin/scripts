@@ -5680,6 +5680,11 @@ set -uo pipefail
 for env_file in @ENV_FILES@; do set -a; . "$env_file"; set +a; done
 OUT=@RUN_DIR@
 mkdir -p "$OUT"
+# PyTorch's kernel cache (PYTORCH_KERNEL_CACHE_PATH, else XDG_CACHE_HOME/torch/kernels, else ~/.cache/torch/kernels)
+# exists before the server's ranks start: they otherwise make it concurrently, PyTorch's recursive mkdir can count a
+# directory another rank made first as a failure, and a rank that fails logs "Specified kernel cache directory could
+# not be created" and runs without the cache (scope-eval and r18-rect of run 20261230T144710Z-f9355b889c).
+mkdir -p "${PYTORCH_KERNEL_CACHE_PATH:-${XDG_CACHE_HOME:-${HOME:-}/.cache}/torch/kernels}" 2>/dev/null || true
 GPUS="${GPU_QUEUE_HIP:-${HIP_VISIBLE_DEVICES:?run under gpu-queue, which sets HIP_VISIBLE_DEVICES}}"
 read -r -a GPU_LIST <<<"${GPUS//,/ }"
 [ "${#GPU_LIST[@]}" -eq @GPU_COUNT@ ] || { echo "job: needs @GPU_COUNT@ GPUs, got $GPUS" >&2; exit 2; }

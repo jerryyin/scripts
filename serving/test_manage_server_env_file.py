@@ -59,6 +59,22 @@ class EnvFileEmissionTest(unittest.TestCase):
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertIn(str(tmp / "job.env"), (tmp / "job.sh").read_text())
 
+    def test_the_job_makes_pytorchs_kernel_cache_before_the_server(self) -> None:
+        """scope-eval and r18-rect of run 20261230T144710Z-f9355b889c: the ranks raced to make XDG_CACHE_HOME's
+        torch/kernels and most ran without PyTorch's kernel cache."""
+        with tempfile.TemporaryDirectory() as name:
+            tmp = Path(name).resolve()
+            cache = tmp / "ws" / ".cache"
+            done = self.emit(tmp, f"export TS_BIN=/x/ts\nexport XDG_CACHE_HOME={cache}\n")
+            self.assertEqual(done.returncode, 0, done.stderr)
+            env = {key: value for key, value in os.environ.items()
+                   if key not in ("HIP_VISIBLE_DEVICES", "GPU_QUEUE_HIP", "PYTORCH_KERNEL_CACHE_PATH")}
+            # Without GPUs the job stops at its GPU check, after the cache is made and before any server.
+            ran = subprocess.run(["bash", str(tmp / "job.sh")], env=env, text=True, capture_output=True)
+            self.assertNotEqual(ran.returncode, 0, ran.stderr)
+            self.assertIn("run under gpu-queue", ran.stderr)
+            self.assertTrue((cache / "torch" / "kernels").is_dir())
+
     def test_sourcing_reports_only_the_files_exports(self) -> None:
         sys.path.insert(0, str(HERE))
         try:
