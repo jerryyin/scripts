@@ -114,6 +114,21 @@ class LoadWindowRerunTest(unittest.TestCase):
         self.assertEqual(self.m._set_aside_attempt(self.args, 1)[str(self.args.stderr_log)],
                          str(self.run_dir / "server.stderr.log.attempt-1"))
 
+    def test_a_retried_traced_start_sets_its_trace_directory_aside(self) -> None:
+        """r19-trace and r21-trace of run 20261230T144710Z-f9355b889c: an aborted traced load kept PROF_TRACE_OUT in
+        place, and the retry's prof.sh refused it ("already exists; archive it before the next capture")."""
+        trace = self.run_dir.parent / "ktrace"
+        trace.mkdir()
+        (trace / "before.json").write_text("[]\n")
+        self.args.server_env = [f"PROF_TRACE_OUT={trace}", "TS_BIN=/toolkit/profiling/prof.sh"]
+        moved = self.m._set_aside_attempt(self.args, 1)
+        self.assertEqual(moved, {str(trace): str(trace.parent / "ktrace.attempt-1")})
+        self.assertFalse(trace.exists())
+        self.assertEqual((trace.parent / "ktrace.attempt-1" / "before.json").read_text(), "[]\n")
+        # An untraced server, or a trace directory not made yet, moves nothing of it.
+        self.args.server_env = []
+        self.assertEqual(self.m._set_aside_attempt(self.args, 2), {})
+
     def test_a_first_run_records_nothing(self) -> None:
         summary = self.start()
         self.assertNotIn("load_window_earlier_run", summary)
