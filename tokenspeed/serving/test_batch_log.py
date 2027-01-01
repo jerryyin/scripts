@@ -5197,6 +5197,9 @@ def test_link_late_first_content_and_uncredited_tail():
         batch_log._link_delivery(req, work, times, a, client, dict(clock, raw_phase_index=None), windows)
     with pytest.raises(ValueError, match="unidentified"):
         batch_log._link_delivery(dict(req, client=None), work, times, None, None, None, windows)
+    # A credit record without lifecycle timing is refused by name, not by a TypeError (r8-kit's link-only fixtures).
+    with pytest.raises(ValueError, match="lacks received_during"):
+        batch_log._link_delivery(req, work, times, a, client, dict(clock, received_during=None), windows)
     with pytest.raises(ValueError, match="incomplete vLLM"):
         batch_log._link_work(dict(req, totals=dict(req["totals"], after=8)), "vllm", 6)
 
