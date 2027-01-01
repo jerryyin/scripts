@@ -372,19 +372,29 @@ def _is_fused(kernel):
     return kernel.startswith(FUSED_PREFIX)
 
 
-def _fused_patterns(target="48", draft="16_top3"):
-    if not target or not draft or target == draft:
+@functools.cache
+def _dp8ep8_parts():
+    return read_parts(os.path.join(os.path.dirname(__file__), "parts-ts-dp8ep8.json"))
+
+
+def _model_pair(spec, key):
+    # Older maps omit the whole pair. Never fill a partial override from another layout.
+    pair = spec[key] if key in spec else _dp8ep8_parts().get(key)
+    if not isinstance(pair, dict) or pair.keys() != {"target", "draft"}:
+        raise ValueError(f"{key} requires target and draft")
+    return pair
+
+
+def _fused_patterns(target, draft):
+    if not all(isinstance(x, str) and x.strip() for x in (target, draft)) or target == draft:
         raise ValueError("fused EP8 requires distinct target and draft layouts")
     return {name: re.compile(rf"^{FUSED_PREFIX}{re.escape(layout)}_a8w4_h5120_i2304_bm(?:64|128)_")
             for name, layout in (("target", target), ("draft", draft))}
 
 
-FUSED_EP8 = _fused_patterns()
-
-
 def _fused_exchanges(spec, rows):
     if spec.get("fused_ep8") and any(_is_fused(r["kernel"]) for r in rows):
-        return _fused_patterns(**spec.get("fused_ep8_layouts", {}))
+        return _fused_patterns(**_model_pair(spec, "fused_ep8_layouts"))
     return {}
 
 
@@ -427,7 +437,8 @@ def _slot_lists(rows, insert, consumer):
 def classify(rows, fused_ep8=False):
     """Add component and layer (-1 outside target layers) to rows in GPU start order.
     fused_ep8 selects the DP8EP8 fused decode boundaries and list sequences."""
-    return _classify(rows, FUSED_EP8 if fused_ep8 else None)
+    patterns = _fused_patterns(**_model_pair({}, "fused_ep8_layouts")) if fused_ep8 else None
+    return _classify(rows, patterns)
 
 
 def _classify(rows, fused_ep8):
@@ -627,8 +638,10 @@ def _petit_anchor(n):
     return n.startswith(("MegaMoE", "_silu_and_mul", "_rmsnorm_fp8")) or bool(RX["mla"].search(n))
 
 
-def _petit_decode_layers(names, target=40, draft=3):
+def _petit_decode_layers(names, target, draft):
     """Return target and draft spans for a complete DP8EP8 Stage12 decode graph, else None."""
+    if any(type(n) is not int or n < 1 for n in (target, draft)):
+        raise ValueError("petit_layers requires positive integer counts")
     boundary = ("_verify_chain_target_sampled_kernel", "_apply_stop_conditions_kernel", PETIT_BLOCK)
     markers = [(i, n) for i, n in enumerate(names) if n in boundary]
     if names.count("_mhc_init_kernel") != 1 or tuple(n for _, n in markers) != boundary:
@@ -667,7 +680,7 @@ def _petit_decode_layers(names, target=40, draft=3):
     return spans
 
 
-def _label_petit_decode(rows, counts=None):
+def _label_petit_decode(rows, counts):
     names = [r["kernel"] for r in rows]
     if "MegaMoEStage12" not in names or (PETIT_TARGET[0] not in names and MHC_SEAMS.isdisjoint(names)):
         return
@@ -677,7 +690,7 @@ def _label_petit_decode(rows, counts=None):
         selected = [r["layer"] for r in rows if r["kernel"] == PETIT_TARGET[1]]
         if len(set(selected)) == len(selected):
             return
-    spans = _petit_decode_layers(names, **(counts or {}))
+    spans = _petit_decode_layers(names, **counts)
     if not spans:
         for r in rows:
             r["layer"], r["layer_ambiguous"] = -1, True
@@ -704,7 +717,7 @@ def classify_by_parts(rows, parts):
             if sub:
                 _classify(sub, fused)
                 if not fused and d.get("petit_decode") and rows[0]["kernel"] == "fused_decode_input_prep_kernel":
-                    _label_petit_decode(sub, d.get("petit_layers"))
+                    _label_petit_decode(sub, _model_pair(d, "petit_layers"))
             if fused:
                 for r in rows:
                     if r["component"] == "prep":

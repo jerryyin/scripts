@@ -1627,6 +1627,9 @@ def test_ts_dp8ep8_fused_model_and_collectives(dp8ep8, tmp_path):
     legacy.pop("fused_ep8_layouts", None)
     assert kc.collective_skew([str(path)], legacy, min_steps=1) == skew
     assert kc.trace_windows([str(path)], legacy, min_steps=1, step_records={"decode-only"}) == res
+    custom = dict(legacy, collective_kernel="^moe_fused_ep8x16_")
+    selected = kc.trace_windows([str(path)], custom, min_steps=1, step_records={"decode-only"})
+    assert selected["step_records"][0]["parts"][kc.PEER_WAIT] == pytest.approx(.01)
     only = kc.collective_skew([str(path)], dp8ep8, ("mine=^moe_fused_ep8x16_",), min_steps=1)
     assert [(x["collective"], x["layer"]) for x in only["launches"]] == [("mine", -1)]
 
@@ -1732,6 +1735,40 @@ def test_ts_dp8ep8_model_inputs(dp8ep8, tmp_path):
     assert {(x["collective"], x["layer"]) for x in skew["launches"]} == {("target", 0), ("draft", -1)}
     with pytest.raises(ValueError, match="distinct"):
         kc.classify_by_parts(_rows(names), dict(dp8ep8, fused_ep8_layouts={"target": "48", "draft": "48"}))
+
+
+def test_ts_dp8ep8_legacy_inputs_follow_the_shipped_map(dp8ep8, monkeypatch):
+    names = ["fused_decode_input_prep_kernel", "_mhc_init_kernel", "gluon_dsv41_selected_attention_waves_gfx950",
+             FUSED_DRAFT, "_apply_stop_conditions_kernel", FUSED_TARGET]
+    legacy = {k: v for k, v in dp8ep8.items() if k not in ("petit_layers", "fused_ep8_layouts")}
+    monkeypatch.setattr(kc, "_dp8ep8_parts", lambda: {
+        "fused_ep8_layouts": {"target": "16_top3", "draft": "48"}, "petit_layers": {"target": 39, "draft": 3}})
+    for rows in (kc.classify(_rows(names), fused_ep8=True), kc.classify_by_parts(_rows(names), legacy)):
+        assert (rows[3]["component"], rows[-1]["component"]) == ("routed MoE", "DSpark draft (+tail)")
+    petit = _petit_decode("gluon_mega_mhc_gfx950")
+    assert all(r["layer_ambiguous"] for r in kc.classify_by_parts(_rows(petit), legacy)[1:])
+    assert kc.classify_by_parts(_rows(names), dp8ep8)[3]["component"] == "unresolved"
+    assert kc.classify_by_parts(_rows(petit), dp8ep8)[1]["layer"] == 0
+
+
+def test_ts_dp8ep8_requires_complete_model_pairs(dp8ep8, monkeypatch):
+    fused = ["fused_decode_input_prep_kernel", "_mhc_init_kernel", FUSED_TARGET]
+    petit = _petit_decode("gluon_mega_mhc_gfx950")
+    for key, names, invalid in (("fused_ep8_layouts", fused, ("", 48)),
+                                ("petit_layers", petit, (0, -1, True, "40"))):
+        pair = dp8ep8[key]
+        for bad in (None, {}, {"target": pair["target"]}, {"draft": pair["draft"]}, dict(pair, extra=1),
+                    *(dict(pair, target=v) for v in invalid)):
+            with pytest.raises(ValueError):
+                kc.classify_by_parts(_rows(names), dict(dp8ep8, **{key: bad}))
+
+    monkeypatch.setattr(kc, "_dp8ep8_parts", lambda: pytest.fail("unexpected DP8EP8 lookup"))
+    disabled = dict(dp8ep8, fused_ep8=False, petit_decode=False)
+    del disabled["petit_layers"], disabled["fused_ep8_layouts"]
+    for names in (fused, petit):
+        assert kc.classify_by_parts(_rows(names), disabled) == kc.classify_by_parts(_rows(names), dict(
+            disabled, petit_layers={}, fused_ep8_layouts={}))
+    assert kc.classify(_rows(fused)) == kc.classify_by_parts(_rows(fused), {})
 
 
 def test_ts_dp8ep8_parts_mix_round():
